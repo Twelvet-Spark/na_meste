@@ -34,8 +34,6 @@ class DetectionResult:
     confidence: Optional[float]
     bbox: tuple[float, float, float, float]
     state: str                      # recognized | unknown | detecting
-    just_confirmed: bool = False    # подтверждён именно на этом кадре
-    global_id: Optional[int] = None # проставляет GlobalIdentityManager (межкамерный слой)
 
 
 @dataclass
@@ -143,7 +141,6 @@ class RecognitionService:
             if track.candidate_count >= self.min_confirmations:
                 track.employee_id = employee_id
                 track.employee_conf = similarity
-                track.best_unknown_sim = None
                 name = self.store.employee_name(employee_id)
                 logger.info(
                     "Camera %d: employee recognized employee=%d name=%s confidence=%.2f",
@@ -151,21 +148,17 @@ class RecognitionService:
                 )
                 outcome.new_recognitions.append((track.track_id, employee_id, similarity))
         else:
-            # ниже порога — Unknown; запоминаем лучший скор для отображения
+            # ниже порога — сбрасываем кандидата
             track.candidate_id = None
             track.candidate_count = 0
-            track.best_unknown_sim = similarity
 
     def _to_result(self, track: Track, frame_w: int, frame_h: int) -> DetectionResult:
         x1, y1, x2, y2 = track.bbox
         if track.employee_id is not None:
             state = "recognized"
             confidence = track.employee_conf
-        elif track.last_recog_attempt > 0:
-            state = "unknown"
-            confidence = track.best_unknown_sim
         else:
-            state = "detecting"
+            state = "unknown" if track.last_recog_attempt > 0 else "detecting"
             confidence = None
         return DetectionResult(
             track_id=track.track_id,

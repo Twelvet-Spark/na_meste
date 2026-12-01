@@ -31,7 +31,7 @@ class Track:
     __slots__ = (
         "track_id", "bbox", "score", "state", "last_seen", "hits", "is_new",
         "employee_id", "employee_conf", "candidate_id", "candidate_count",
-        "last_recog_attempt", "best_unknown_sim", "first_seen",
+        "last_recog_attempt", "first_seen",
     )
 
     def __init__(self, track_id: int, bbox: np.ndarray, score: float, now: float):
@@ -50,7 +50,6 @@ class Track:
         self.candidate_id: Optional[int] = None
         self.candidate_count = 0
         self.last_recog_attempt: float = 0.0
-        self.best_unknown_sim: Optional[float] = None
 
 
 class ByteTracker:

@@ -27,7 +27,7 @@ class TelegramNotifier:
     def __init__(self, token: str, chat_id: str = ""):
         self.token = token.strip()
         self.chat_id = chat_id.strip() or self._load_state()
-        self._queue: queue.Queue = queue.Queue(maxsize=200)
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=200)
         self._stop = threading.Event()
         self._sender: Optional[threading.Thread] = None
         self._warned_full = False
@@ -63,16 +63,10 @@ class TelegramNotifier:
     # ------------------------------------------------------------- отправка
 
     def send_text(self, text: str) -> None:
-        self._enqueue({"kind": "text", "text": text})
-
-    def send_photo(self, jpeg: bytes, caption: str = "") -> None:
-        self._enqueue({"kind": "photo", "jpeg": jpeg, "caption": caption})
-
-    def _enqueue(self, item: dict) -> None:
         if not self.configured:
             return
         try:
-            self._queue.put_nowait(item)
+            self._queue.put_nowait(text)
         except queue.Full:
             if not self._warned_full:
                 self._warned_full = True
@@ -81,19 +75,14 @@ class TelegramNotifier:
     def _run_sender(self) -> None:
         while not self._stop.is_set():
             try:
-                item = self._queue.get(timeout=0.5)
+                text = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             for attempt in range(3):
                 try:
                     if not self.chat_id:
                         raise RuntimeError("chat_id ещё не определён")
-                    if item["kind"] == "text":
-                        self._api("sendMessage", {
-                            "chat_id": self.chat_id, "text": item["text"],
-                        })
-                    else:
-                        self._api_photo(item["jpeg"], item["caption"])
+                    self._api("sendMessage", {"chat_id": self.chat_id, "text": text})
                     break
                 except Exception as exc:
                     if attempt == 2:
@@ -111,28 +100,6 @@ class TelegramNotifier:
         )
         with urllib.request.urlopen(request, timeout=20) as resp:
             return json.loads(resp.read())
-
-    def _api_photo(self, jpeg: bytes, caption: str) -> None:
-        boundary = "----monitor7351"
-        parts = []
-        for name, value in (("chat_id", self.chat_id), ("caption", caption)):
-            parts.append(
-                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
-                f'\r\n\r\n{value}\r\n'.encode("utf-8")
-            )
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
-            f'filename="person.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
-            + jpeg + b"\r\n"
-        )
-        parts.append(f"--{boundary}--\r\n".encode())
-        request = urllib.request.Request(
-            _API.format(token=self.token, method="sendPhoto"),
-            data=b"".join(parts),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        with urllib.request.urlopen(request, timeout=30) as resp:
-            json.loads(resp.read())
 
     def _clean(self, exc: Exception) -> str:
         """Убирает токен из текста ошибки перед логированием."""

@@ -5,10 +5,7 @@
 - **Камеры**: подключение к IP-видеорегистраторам **Dahua** по RTSP, живое превью (MJPEG)
 - **AI**: обнаружение людей (YOLO), трекинг (ByteTrack), распознавание лиц
   сотрудников (InsightFace/ArcFace), сессии присутствия
-- **Telegram**: уведомления в группу — сотрудник пришёл / ушёл,
-  переход человека между камерами (с фото)
-- **Межкамерный трекинг**: один человек = один global_id на всех камерах
-  (Person Re-ID OSNet + composite matching + топология камер)
+- **Telegram**: уведомления в группу о начале и завершении сессий присутствия
 
 RTSP-модуль не зависит от AI; AI получает кадры из его буфера.
 
@@ -127,28 +124,17 @@ python main.py
 
 - **Камеры** (дашборд): карточки со статусом и счётчиками — людей / сотрудников /
   неизвестных
-- **Камера**: живое видео + bounding boxes поверх (зелёный — сотрудник с именем
-  и уверенностью, красный — Unknown, жёлтый пунктир — распознаётся)
+- **Камера**: живое видео с рамками — имя подтверждённого сотрудника,
+  «Не распознан» или «…» (идёт распознавание)
 - **Сотрудники**: список, добавление, страница сотрудника с загрузкой фото
   (шаги: поиск лица → эмбеддинг → сохранение; ошибки: нет лица / несколько
   лиц / лицо слишком маленькое; предупреждение о размытости)
 - **Присутствие**: кто сейчас на камерах + история сессий
-- **Люди**: глобальные личности (межкамерный трекинг) — список с аватарками
-  (последний снимок), фильтрами (статус, камера, поиск по G#id или имени
-  сотрудника); карточка с траекторией (цепочка камер), таймлайном наблюдений
-  со снимками, слиянием лишних global_id; на странице камеры боксы подписаны
-  `T<трек>·G<global_id>`
 
 ## Telegram-уведомления
 
 Уведомления о сотрудниках: «Присутствие началось» и «Сессия закрыта»
-(время начала/конца и длительность). Настраивается `TELEGRAM_NOTIFY_*`.
-
-Уведомления о переходах между камерами (межкамерный трекинг): при смене
-камеры глобальной личностью в группу приходит фото с подписью
-«🔄 G#184 (Иван Петров): «Касса 1» → «Склад», сходство 0.91»
-(`TELEGRAM_NOTIFY_GLOBAL_TRANSITION=true`). Оповещение о каждой новой
-глобальной личности выключено по умолчанию (`TELEGRAM_NOTIFY_GLOBAL_NEW`).
+(время начала/конца и длительность).
 
 ### Настройка Telegram
 
@@ -161,7 +147,6 @@ python main.py
 ```env
 TELEGRAM_BOT_TOKEN=1234567890:AA...
 TELEGRAM_CHAT_ID=          # можно оставить пустым — определится по /start
-TELEGRAM_NOTIFY_UNKNOWN=true
 TELEGRAM_NOTIFY_PRESENCE=true
 ```
 
@@ -170,67 +155,10 @@ TELEGRAM_NOTIFY_PRESENCE=true
 Отправка идёт через очередь в фоновом потоке — проблемы с сетью не влияют
 на AI и превью. Токен никогда не логируется.
 
-## Межкамерный трекинг (Multi-Camera Person Tracking)
-
-Один человек, перемещающийся между камерами, получает единый `global_id`
-на уровне всей системы. Локальный `track_id` остаётся per-camera.
-
-```text
-CAM-01 → track_id=17 ─┐
-                     ├→ global_id=184      (Person Re-ID OSNet + composite score)
-CAM-02 → track_id=42 ─┘
-```
-
-Слой над существующим пайплайном (локальный трекинг не меняется):
-
-1. для устойчивого трека периодически (`REID_EMBEDDING_INTERVAL`, по умолчанию
-   2.5 с) считается appearance-эмбеддинг (OSNet x0_25, 512-d, GPU);
-2. новый локальный трек матчится с активными глобальными личностями по
-   **composite score**:
-
-   `final = W_REID·reid + W_TEMPORAL·время + W_TOPOLOGY·топология
-   + W_ASPECT·пропорции + W_FACE·лицо`
-
-   Лицо — дополнительный сигнал: два трека одного сотрудника (распознаны
-   лицом) — сильный бонус, разных сотрудников — veto;
-3. топология (`topology.json`, см. `topology.json.example`): переход между
-   камерами допустим только за `min_seconds..max_seconds`, иначе матч
-   отклоняется — «человек физически не мог туда попасть»;
-4. **ложное слияние опаснее лишнего ID**: при score ниже порога или
-   неоднозначности (два кандидата ближе `GLOBAL_MATCH_MARGIN`) создаётся
-   новая личность, сомнительный матч пишется как `ambiguous_match`;
-5. события: `person_seen` (появление на камере), `camera_transition`
-   (переход) и `person_lost` (identity истекла по gallery_ttl) — в таблице
-   `global_events`, история эмбеддингов и снимки — в `global_observations`
-   (persistent identity gallery);
-6. **дробление устраняется вручную**: т.к. ложное слияние опаснее лишнего
-   ID, фрагменты накапливаются — на странице личности лишний G#id
-   вливается в нужный (`POST /api/global-persons/{id}/merge/{source}`):
-   наблюдения, события и фиксации посторонних переносятся, галерея
-   эмбеддингов и живые привязки треков объединяются;
-7. ошибки Re-ID/БД изолированы: RTSP → detection → tracking продолжают
-   работать (проверено тестами).
-
-Включение/выключение: `MULTI_CAMERA_TRACKING_ENABLED=false` — система
-работает ровно как раньше. Отладка: `MC_DEBUG=true` выводит
-`[REID]/[MATCH]/[IDENTITY]`-логи.
-
-### Модель Re-ID
-
-`models/osnet_x0_25_msmt17.onnx` (~1 МБ) — скачивается один раз:
-
-```bash
-curl -L -o models/osnet_x0_25_msmt17.onnx \
-  "https://huggingface.co/anriha/osnet_x0_25_msmt17/resolve/main/osnet_x0_25_msmt17.onnx"
-```
-
-### Топология камер
-
-Скопируйте `topology.json.example` → `topology.json`, укажите id камер и
-допустимые времена переходов, затем `TOPOLOGY_CONFIG=topology.json` в .env.
-Без топологии матчи идут только по Re-ID + времени (нейтральная оценка).
-
 ## Как работает распознавание
+
+Камеры распознают сотрудников независимо. Приложение не связывает
+анонимные треки и не строит маршруты.
 
 1. YOLO находит людей; ByteTrack назначает `track_id` (grace period
    `TRACK_LOST_TIMEOUT=3` c — пропавшего ненадолго человека трек не теряет);
@@ -240,9 +168,9 @@ curl -L -o models/osnet_x0_25_msmt17.onnx \
    `MIN_CONFIRMATIONS=2` подряд совпадений ≥ `MIN_RECOGNITION_CONFIDENCE=0.45`
    трек привязывается к сотруднику (защита от false positives);
 4. Пока трек жив — повторное распознавание НЕ выполняется;
-5. Подтверждённый сотрудник → presence-сессия (одна на сотрудника на камеру):
-   `started_at` при первом подтверждении, `last_seen_at` продлевается,
-   `ended_at = last_seen_at` после `PRESENCE_END_TIMEOUT=30` c без наблюдений.
+5. Подтверждение имени открывает или обновляет сессию для пары «сотрудник —
+   камера». Через `PRESENCE_END_TIMEOUT` (30 с по умолчанию) без новых
+   подтверждений сессия закрывается временем последнего подтверждения.
 
 Порог 0.45 подобран под buffalo_l; между разными фото одного человека сходство
 обычно 0.35–0.55 — поэтому сотруднику стоит загружать 3–5 фото с разными
@@ -280,11 +208,6 @@ CUDA_DLL_PATH=                # путь к CUDA/cuDNN DLL (пусто = авт�
 TELEGRAM_BOT_TOKEN=            # токен от @BotFather
 TELEGRAM_CHAT_ID=              # пусто = авто-определение по /start в группе
 TELEGRAM_NOTIFY_PRESENCE=true  # сотрудник пришёл / ушёл
-
-# Межкамерный трекинг
-MULTI_CAMERA_TRACKING_ENABLED=true
-GLOBAL_MATCH_THRESHOLD=0.65
-W_REID=0.55                    # веса composite score (reid+temporal+topology+aspect+face)
 ```
 
 Пароли камер хранятся в SQLite, не в .env; через API не отдаются.
@@ -318,17 +241,6 @@ curl http://localhost:8000/api/employees/1?faces=1
 curl http://localhost:8000/api/presence/active
 curl "http://localhost:8000/api/presence?limit=100"
 curl http://localhost:8000/api/presence/employee/1
-
-# Межкамерный трекинг
-curl http://localhost:8000/api/global-persons
-curl "http://localhost:8000/api/global-persons?status=ACTIVE&search=G#184"
-curl http://localhost:8000/api/global-persons/1
-curl http://localhost:8000/api/global-persons/1/photo          # последний снимок
-curl http://localhost:8000/api/global-persons/1/timeline
-curl http://localhost:8000/api/global-persons/1/trajectory
-curl http://localhost:8000/api/global-persons/1/observations
-curl -X POST http://localhost:8000/api/global-persons/1/merge/2  # G#2 вливается в G#1
-curl http://localhost:8000/api/cameras/1/tracks
 ```
 
 ## Безопасность
@@ -346,29 +258,30 @@ curl http://localhost:8000/api/cameras/1/tracks
 ├── main.py                     # вход: python main.py
 ├── requirements.txt
 ├── .env.example
-├── topology.json.example       # топология камер для межкамерного трекинга
 ├── data/app.db                 # SQLite: cameras, employees, employee_faces,
-│                               # presence_sessions, global_persons,
-│                               # global_observations, global_events
-├── models/                     # yolov8n.onnx, buffalo_l/, osnet_x0_25_msmt17.onnx
+│                               # presence_sessions
+├── models/                     # yolov8n.onnx, buffalo_l/
 ├── app/
 │   ├── config.py               # настройки (.env)
-│   ├── api/                    # cameras.py, employees.py, presence.py,
-│   │                           # global_persons.py
+│   ├── api/                    # cameras.py, employees.py, presence.py
 │   ├── database/               # database.py, models.py
 │   ├── rtsp/                   # dahua.py, reader.py, manager.py (без изменений AI)
 │   ├── ai/                     # detector.py, tracker.py, face_detector.py,
 │   │                           # face_recognition.py, recognition_service.py,
-│   │                           # reid.py, global_tracker.py, worker.py,
-│   │                           # providers.py
+│   │                           # worker.py, providers.py
 │   ├── services/               # camera_service, employee_service, presence_service,
 │   │                           # telegram_service
 │   └── templates/              # index, camera, employees, employee_detail,
-│                               # presence, global_persons, global_person_detail
+│                               # presence
 ├── static/                     # css + vanilla js
-└── tests/                      # test_global_persons.py:
-                                  venv/Scripts/python tests/test_global_persons.py
+└── tests/                      # test_local_recognition.py
 ```
+
+Прежние записи маршрутов не удаляются при обновлении.
+
+Для локальной проверки установите `httpx` в тестовое окружение и выполните
+`python -m unittest discover -s tests -p test_local_recognition.py -v`.
+Тесты используют временную БД и не запускают камеры или модели.
 
 ## Производительность
 

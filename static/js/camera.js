@@ -41,19 +41,8 @@ async function refresh() {
 // ---------- bounding boxes ----------
 
 function labelFor(track) {
-  let base;
-  if (track.state === 'recognized' && track.employee_name) {
-    const conf = track.confidence != null ? track.confidence.toFixed(2) : '';
-    base = `${track.employee_name}${conf ? ' ' + conf : ''}`;
-  } else if (track.state === 'unknown') {
-    const conf = track.confidence != null ? track.confidence.toFixed(2) : '';
-    base = `Unknown${conf ? ' ' + conf : ''}`;
-  } else {
-    base = '…';
-  }
-  // глобальная личность (межкамерный трекинг): локальный трек + global_id
-  const tag = `T${track.track_id}` + (track.global_id ? `·G${track.global_id}` : '');
-  return `${base} [${tag}]`;
+  if (track.state === 'recognized' && track.employee_name) return track.employee_name;
+  return track.state === 'unknown' ? 'Не распознан' : '…';
 }
 
 async function refreshBoxes() {

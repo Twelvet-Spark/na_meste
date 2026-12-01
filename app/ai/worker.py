@@ -49,7 +49,6 @@ class DetectionState:
                 "confidence": d.confidence,
                 "bbox": list(d.bbox),
                 "state": d.state,
-                "global_id": d.global_id,
             }
             for d in detections
         ]
@@ -86,19 +85,16 @@ class AIWorker(threading.Thread):
         service: RecognitionService,
         presence: PresenceManager,
         detection_state: DetectionState,
-        global_manager=None,
     ):
         super().__init__(name="ai-worker", daemon=True)
         self.manager = manager
         self.service = service
         self.presence = presence
         self.state = detection_state
-        self.global_manager = global_manager
         self._stop = threading.Event()
         self._last_seq: dict[int, int] = {}
         self._last_ts: dict[int, float] = {}
         self._last_cleanup = 0.0
-        self._last_global_cleanup = 0.0
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop.set()
@@ -137,18 +133,6 @@ class AIWorker(threading.Thread):
                     logger.exception("Camera %d: ошибка AI-обработки кадра", camera_id)
                     continue
 
-                # межкамерный трекинг: Re-ID + глобальные identity.
-                # Ошибки этого слоя не должны останавливать pipeline —
-                # detection/tracking/presence продолжают работать.
-                if self.global_manager is not None:
-                    try:
-                        self.global_manager.process(camera_id, outcome, frame, now)
-                    except Exception:
-                        logger.exception(
-                            "Camera %d: ошибка глобального трекинга — "
-                            "локальный трекинг продолжается", camera_id,
-                        )
-
                 self.state.update(camera_id, outcome.detections)
                 for _track_id, employee_id, confidence in outcome.new_recognitions:
                     self.presence.on_recognized(camera_id, employee_id, confidence)
@@ -166,11 +150,6 @@ class AIWorker(threading.Thread):
                         self._last_ts.pop(camera_id, None)
                         self.service.drop_camera(camera_id)
                         self.state.drop_camera(camera_id)
-                # раз в час — удалить старые глобальные данные
-                if (self.global_manager is not None
-                        and now - self._last_global_cleanup > 3600.0):
-                    self._last_global_cleanup = now
-                    self.global_manager.cleanup()
 
             if not did_work:
                 self._stop.wait(0.05)
@@ -204,7 +183,6 @@ def build_enroll_engine() -> Optional[FaceEngine]:
 
 def build_ai_worker(
     manager: ReaderManager, presence: PresenceManager, store: EmbeddingStore,
-    session_factory=None, notifier=None,
 ) -> Optional[AIWorker]:
     """Собирает полный AI-стек. None — модели недоступны (приложение работает
     только как RTSP-превью, не падая)."""
@@ -215,30 +193,6 @@ def build_ai_worker(
     if not yolo_path.is_file():
         logger.error("YOLO-модель не найдена: %s — AI отключён (см. README)", yolo_path)
         return None
-
-    # межкамерный трекинг (опциональный слой, не ломает остальное)
-    global_manager = None
-    if settings.multi_camera_tracking_enabled and session_factory is not None:
-        reid_path = BASE_DIR / settings.reid_model
-        if reid_path.is_file():
-            try:
-                from app.ai.global_tracker import CameraTopology, GlobalIdentityManager
-                from app.ai.reid import PersonReID
-
-                reid = PersonReID(str(reid_path), providers)
-                topology = CameraTopology.load(settings.topology_config)
-                global_manager = GlobalIdentityManager(
-                    session_factory, reid, topology, notifier=notifier,
-                )
-                logger.info("Межкамерный трекинг включён (Re-ID: %s)",
-                            reid_path.name)
-            except Exception:
-                logger.exception(
-                    "Межкамерный трекинг не запустился — система работает без него")
-                global_manager = None
-        else:
-            logger.warning("Re-ID модель не найдена: %s — межкамерный трекинг "
-                           "отключён (см. README)", reid_path)
 
     try:
         detector = PersonDetector(
@@ -266,5 +220,4 @@ def build_ai_worker(
     )
     state = DetectionState()
     logger.info("AI Provider: %s", provider_label(detector.session.get_providers()))
-    return AIWorker(manager, service, presence, state,
-                    global_manager=global_manager)
+    return AIWorker(manager, service, presence, state)
