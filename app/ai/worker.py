@@ -23,6 +23,7 @@ from typing import Optional
 
 from app.ai.detector import PersonDetector
 from app.ai.face_detector import FaceEngine
+from app.ai.face_probe import DIRECTORY as FACE_PROBE_DIRECTORY, FaceProbe
 from app.ai.face_recognition import EmbeddingStore
 from app.ai.providers import provider_label, resolve_providers, setup_cuda_dlls
 from app.ai.recognition_service import RecognitionService
@@ -91,6 +92,7 @@ class AIWorker(threading.Thread):
         self.service = service
         self.presence = presence
         self.state = detection_state
+        self._face_probe = FaceProbe(FACE_PROBE_DIRECTORY)
         self._stop = threading.Event()
         self._last_seq: dict[int, int] = {}
         self._last_ts: dict[int, float] = {}
@@ -109,6 +111,7 @@ class AIWorker(threading.Thread):
         while not self._stop.is_set():
             did_work = False
             now = time.monotonic()
+            self._face_probe.tick(now)
 
             for camera_id in self._camera_ids():
                 if self._stop.is_set():
@@ -128,7 +131,9 @@ class AIWorker(threading.Thread):
                 self._last_seq[camera_id] = seq
                 self._last_ts[camera_id] = now
                 try:
-                    outcome = self.service.process_frame(frame, camera_id, now)
+                    outcome = self.service.process_frame(
+                        frame, camera_id, now, probe=self._face_probe.window_for(camera_id),
+                    )
                 except Exception:
                     logger.exception("Camera %d: ошибка AI-обработки кадра", camera_id)
                     continue

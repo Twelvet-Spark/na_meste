@@ -9,18 +9,23 @@
 
 Модуль не зависит ни от FastAPI, ни от RTSP: на входе numpy-кадр.
 """
+from __future__ import annotations
+
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
-from app.ai.detector import PersonDetector
-from app.ai.face_detector import FaceEngine
-from app.ai.face_recognition import EmbeddingStore
 from app.ai.tracker import ByteTracker, Track
+
+if TYPE_CHECKING:
+    from app.ai.detector import PersonDetector
+    from app.ai.face_detector import FaceEngine
+    from app.ai.face_probe import ProbeWindow
+    from app.ai.face_recognition import EmbeddingStore
 
 logger = logging.getLogger("app.ai.service")
 
@@ -70,9 +75,13 @@ class RecognitionService:
         self._lock = threading.Lock()  # на случай нескольких AI-воркеров
 
     def process_frame(
-        self, frame: np.ndarray, camera_id: int, now: Optional[float] = None
+        self, frame: np.ndarray, camera_id: int, now: Optional[float] = None,
+        *, probe: ProbeWindow | None = None,
     ) -> FrameOutcome:
         now = time.monotonic() if now is None else now
+        if probe is not None:
+            probe.frames += 1
+            probe.threshold = self.min_confidence
         h, w = frame.shape[:2]
 
         persons = self.detector.detect(frame)
@@ -96,7 +105,12 @@ class RecognitionService:
                 and (now - track.last_recog_attempt) >= self.retry_interval
             ):
                 track.last_recog_attempt = now
-                self._try_recognize(track, frame, camera_id, now, outcome)
+                try:
+                    self._try_recognize(track, frame, camera_id, outcome, probe)
+                except Exception:
+                    if probe is not None:
+                        probe.failed_attempts += 1
+                    raise
 
             outcome.detections.append(self._to_result(track, w, h))
         return outcome
@@ -110,7 +124,7 @@ class RecognitionService:
 
     def _try_recognize(
         self, track: Track, frame: np.ndarray, camera_id: int,
-        now: float, outcome: FrameOutcome,
+        outcome: FrameOutcome, probe: ProbeWindow | None,
     ) -> None:
         """Кроп области головы → детекция лица → эмбеддинг → сравнение → подтверждение."""
         x1, y1, x2, y2 = track.bbox
@@ -123,11 +137,15 @@ class RecognitionService:
         hy1 = max(0, int(y1))
         hy2 = min(frame.shape[0], int(y1 + box_h * head_ratio))
         if hy2 - hy1 < 40 or hx2 - hx1 < 40:
+            if probe is not None:
+                probe.record("small_crop")
             return  # голова слишком мала для распознавания на этом потоке
 
         crop = frame[hy1:hy2, hx1:hx2]
         faces = self.faces.detect(crop, max_num=1)
         if not faces:
+            if probe is not None:
+                probe.record("no_face")
             return  # лицо не видно (повёрнут/спиной) — попробуем позже
 
         face = faces[0]
@@ -151,6 +169,14 @@ class RecognitionService:
             # ниже порога — сбрасываем кандидата
             track.candidate_id = None
             track.candidate_count = 0
+
+        if probe is not None:
+            if employee_id is None:
+                probe.record("no_match_available", face)
+            elif track.employee_id is not None:
+                probe.record("confirmed", face, similarity)
+            else:
+                probe.record("pending" if track.candidate_count else "below_threshold", face, similarity)
 
     def _to_result(self, track: Track, frame_w: int, frame_h: int) -> DetectionResult:
         x1, y1, x2, y2 = track.bbox

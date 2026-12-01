@@ -7,7 +7,10 @@ rem Автозапуск при входе в Windows — ярлык на это
 rem   shell:startup  (не требует прав администратора).
 rem Вариант без окна консоли (нужен админ):
 rem   schtasks /Create /TN "PALEVO_Server" /TR "\"%~f0\"" /SC ONLOGON /F
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
+call project_python.cmd
+if errorlevel 1 exit /b 1
+if not exist data\ mkdir data || exit /b 1
 :loop
 netstat -ano | findstr ":8000" | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
@@ -16,7 +19,7 @@ if not errorlevel 1 (
   goto loop
 )
 echo === server-restart %date% %time% === >> data\app_run.log
-venv\Scripts\python.exe main.py >> data\app_run.log 2>&1
+call project_python.cmd main.py >> data\app_run.log 2>&1
 echo === exit code %errorlevel%, перезапуск через 5 с === >> data\app_run.log
 timeout /t 5 /nobreak >nul
 goto loop
