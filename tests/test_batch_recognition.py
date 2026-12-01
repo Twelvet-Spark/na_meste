@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 
 from app.ai.recognition_service import RecognitionInput, RecognitionService
+from app.ai.face_probe import ProbeWindow
 from app.rtsp.reader import FramePacket
 from test_attendance_recognition import (
     CHECKER, MODEL_ID, STAMP, database, face, load_store, vector,
@@ -83,6 +84,26 @@ def confirmed(service):
     result = process(service, 3, 11.)
     assert result.detections[0].employee_id == 1
     return result
+
+
+@test
+def test_probe_reports_native_face_metrics_and_confirmation_without_identity():
+    with database() as engine:
+        faces = Faces()
+        service = RecognitionService(Detector(), faces, load_store(engine), min_hits=1)
+        report = ProbeWindow()
+        for seq, now in enumerate((10., 10.5, 11.), 1):
+            outcome = process(service, seq, now)
+            report.observe(outcome, service.min_confidence)
+        result = report.report()
+        assert result["attempts"] == 3
+        assert result["outcomes"]["pending"] == 2
+        assert result["outcomes"]["confirmed"] == 1
+        assert result["metrics"]["width"] == (100., 100.)
+        assert result["metrics"]["det_score"][0] >= .8
+        assert result["metrics"]["similarity"][0] > .6
+        assert outcome.detections[0].employee_name not in str(result)
+        assert len(faces.chunks) == 3
 
 
 @test
@@ -213,11 +234,17 @@ def test_engine_gallery_model_mismatch_never_detects_faces_or_confirms():
         faces = Faces()
         faces.model_id = "b" * 64
         service = RecognitionService(Detector(), faces, load_store(engine), min_hits=1)
+        probe = ProbeWindow()
         for seq in range(1, 5):
-            result = process(service, seq, 10. + seq * .5).detections[0]
+            outcome = process(service, seq, 10. + seq * .5)
+            probe.observe(outcome, service.min_confidence)
+            result = outcome.detections[0]
             assert result.employee_id is None
             assert result.identity_reason_codes == ("FACE_MODEL_MISMATCH",)
         assert faces.crops == [] and faces.chunks == []
+        report = probe.report()
+        assert report["unavailable_frames"] == 4 and report["attempts"] == 0
+        assert report["reasons"] == {"FACE_MODEL_MISMATCH": 4}
 
 
 @test

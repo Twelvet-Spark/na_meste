@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.ai.doorway import DoorwayCalibration, DoorwayDetector
 from app.ai.employee_appearance import LEARN_FACE_SECONDS, REID_VOTES, EmployeeAppearanceGallery
 from app.ai.face_detector import FaceEngine
+from app.ai.face_probe import DIRECTORY as FACE_PROBE_DIRECTORY, FaceProbe
 from app.ai.face_recognition import EmbeddingStore
 from app.ai.recognition_learning import LearningSnapshot, match_body
 from app.ai.model_bundle import ModelBundle
@@ -262,6 +263,7 @@ class AIWorker(threading.Thread):
         self._gallery_revision = service.store.revision if service.store is not None else None
         self.scheduler = DeadlineScheduler(settings.ai_batch_size)
         self.metrics = InferenceMetrics()
+        self._face_probe: FaceProbe | None = None
         self._appearance_retry_at = 0.
         self._appearance_cursor = -1
         self._appearance_seconds_per_crop = None
@@ -469,6 +471,8 @@ class AIWorker(threading.Thread):
 
     def step(self):
         now = time.monotonic()
+        if self._face_probe is not None:
+            self._face_probe.tick(now)
         for key, binding in tuple(self._visit_bindings.items()):
             if now - binding.last_mono > settings.track_lost_timeout + 5.:
                 self._visit_bindings.pop(key)
@@ -547,6 +551,10 @@ class AIWorker(threading.Thread):
             logger.exception("Inference batch unavailable")
             completed = time.monotonic()
             for camera_id, packet, config, _reader, _epoch in submissions:
+                window = self._face_probe.window_for(camera_id) if self._face_probe is not None else None
+                if window is not None:
+                    window.frames += 1
+                    window.unavailable_frames += 1
                 self._reset_camera(camera_id, "AI_UNAVAILABLE")
                 self._retry_after[camera_id] = completed + 1.
                 fps = self._fps(config)
@@ -598,6 +606,12 @@ class AIWorker(threading.Thread):
                 self.metrics.complete(camera_id, packet.received_mono, finished, skipped=skipped,
                                       face_deferred=outcome.face_deferred, started_mono=started,
                                       stage_times_ms=outcome.stage_times_ms)
+                if self._face_probe is not None:
+                    window = self._face_probe.window_for(camera_id)
+                    if window is not None:
+                        threshold = (settings.attendance_face_threshold if config.attendance
+                                     else self.service.min_confidence)
+                        window.observe(outcome, threshold)
 
     def _observe_journal(self, camera_id, packet, outcome):
         if self.journal is None:
@@ -1160,6 +1174,7 @@ def build_ai_worker(
     worker = AIWorker(manager, service, presence, state, global_manager=global_manager,
                       journal=journal, reid=reid, learning_store=learning_store,
                       appearance_gallery=EmployeeAppearanceGallery() if reid is not None else None)
+    worker._face_probe = FaceProbe(FACE_PROBE_DIRECTORY)
     worker.model_ids = {
         "bundle": bundle.bundle_id, "face": bundle.face_model_id,
         "person": bundle.metadata["components"]["person"]["files"][0]["sha256"],

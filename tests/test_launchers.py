@@ -62,6 +62,27 @@ def foreground_uses_preferred_then_fallback_venv_and_preserves_exit():
 
 
 @test
+def probe_reuses_the_running_installation_without_starting_main():
+    with project() as root:
+        (root/"main.py").write_text("from pathlib import Path\nPath('started.txt').touch()\n")
+        ai = root/"app"/"ai"
+        ai.mkdir()
+        (ai/"__init__.py").touch()
+        (ai/"face_probe.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "Path('measured.txt').write_text(Path(sys.prefix).name + ':' + sys.argv[1])\n"
+            "raise SystemExit(23)\n"
+        )
+        process = subprocess.run(
+            ["cmd.exe", "/d", "/c", "start_server.bat", "probe", "3"], cwd=root,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+        assert process.returncode == 23, process.stdout + process.stderr
+        assert (root/"measured.txt").read_text() == ".venv:3"
+        assert not (root/"started.txt").exists()
+
+
+@test
 def missing_venv_fails_both_launchers_without_global_python():
     with project(venv=False) as root:
         for name in ("start_server.bat", "run_server_task.bat"):

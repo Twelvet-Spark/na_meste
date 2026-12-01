@@ -8,6 +8,17 @@ Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-came
 
 **Existing Windows installation:** run `start_server.bat`. It selects `.venv`, then `venv`, and preserves the server's exit code; missing both environments exits with 1. Open **http://localhost:8000** unless `APP_PORT` is changed; API reference: `/docs`.
 
+**Live face check:** from another terminal in the same installation, run
+`start_server.bat probe 3` (replace `3` with the camera ID in `/cameras/3`).
+After the start message, walk past that camera at the usual distance.
+The one-minute report uses existing AI results to show detected face sizes,
+match scores and reason codes. No second server, model runs, recordings or
+environment install. Repeat the command for a separate close-up pass. Reports
+under `data/face-probe/` contain no images, names or embeddings; the operator
+and the running app must both have write access there. The probe does not
+change face thresholds or attendance. An app-code-only update can reuse the
+existing environment, settings, data and models; restart the app once, not Windows.
+
 **Fresh Windows setup**, from Command Prompt at the project root:
 
 ```bat

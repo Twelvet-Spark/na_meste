@@ -1,6 +1,9 @@
 """Deterministic worker admission, deadline and bounded telemetry contracts."""
+import json
 import sys
+import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.ai.employee_appearance import EmployeeAppearanceGallery
+from app.ai.face_probe import FaceProbe
 from app.ai.face_quality import FaceQuality
 from app.ai.recognition_service import FaceEvidence
 from app.ai.scheduler import DeadlineScheduler
@@ -114,10 +118,40 @@ def test_disabled_attendance_camera_still_runs_general_person_tracking():
             assert db.query(DoorCrossing).count() == 0
 
 
-def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings():
-    with database() as (engine, service):
+def test_local_probe_observes_only_the_requested_camera():
+    with TemporaryDirectory() as directory, database() as (engine, service):
+        path = Path(directory)
         clock = Clock()
         worker, manager, observations = worker_for(engine, service, clock)
+        worker._face_probe = FaceProbe(path)
+        (path / "request.json").write_text(json.dumps({
+            "id": "a" * 32, "camera": 2, "expires": time.time() + 5,
+        }), encoding="utf-8")
+        observations.y = .45
+        publish(manager, clock, camera_id=1)
+        publish(manager, clock, camera_id=2)
+        a, b = contexts(clock)
+        with a, b:
+            assert worker.step()
+            assert worker.state.camera(1)["people_count"] == 1
+            assert worker.state.camera(2)["people_count"] == 1
+            clock.advance(60.)
+            worker.step()
+        result = json.loads((path / "reply.json").read_text(encoding="utf-8"))
+        assert result["state"] == "done" and result["camera"] == 2
+        assert result["frames"] == 1 and result["outcomes"]["no_face"] == 1
+        assert result["metrics"] == {}
+
+
+def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings():
+    with TemporaryDirectory() as directory, database() as (engine, service):
+        clock = Clock()
+        worker, manager, observations = worker_for(engine, service, clock)
+        path = Path(directory)
+        worker._face_probe = FaceProbe(path)
+        (path / "request.json").write_text(json.dumps({
+            "id": "b" * 32, "camera": 1, "expires": time.time() + 5,
+        }), encoding="utf-8")
         observations.y = .3
         publish(manager, clock)
         original = worker.service.process_batch
@@ -130,6 +164,11 @@ def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings
         a, b = contexts(clock)
         with a, b, patch.object(worker.service, "process_batch", side_effect=replace_reader):
             assert worker.step()
+            clock.advance(60.)
+            # Close the probe without processing the replacement reader.
+            worker._face_probe.tick(clock.mono)
+        result = json.loads((path / "reply.json").read_text(encoding="utf-8"))
+        assert result["frames"] == 0 and result["attempts"] == 0
         assert worker.state.camera(1) is None
         assert service.snapshot()["pending_crossings"] == 0
         service.flush()
