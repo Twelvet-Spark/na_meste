@@ -7,6 +7,7 @@ import numpy as np
 
 from app.ai.model_bundle import ModelBundle, ModelBundleError
 from app.ai.providers import model_providers
+from app.ai.tracker import iou_xyxy
 
 logger = logging.getLogger("app.ai.face")
 ALIGNMENT_ID = "arcface-5pt-112-v1"
@@ -66,6 +67,7 @@ class FaceInfo:
     native_bbox: np.ndarray | None = None
     landmarks: np.ndarray | None = None
     model_id: str | None = None
+    initial_center: tuple[float, float] | None = None  # Native crop pixels, before a weak-face retry.
 
     def __post_init__(self):
         if self.native_bbox is None:
@@ -107,13 +109,33 @@ class FaceEngine:
         return {"detection": self.detection_session.get_providers(),
                 "recognition": self.recognition_session.get_providers()}
 
-    def detect_faces(self, img_bgr: np.ndarray) -> list[FaceInfo]:
-        """Detect/align only; all boxes/landmarks and size checks remain native."""
+    def detect_faces(self, img_bgr: np.ndarray, *, retry_below: float | None = None) -> list[FaceInfo]:
+        """Live head crops may retry a missed or weak detection; enrollment stays single-pass."""
         if (not isinstance(img_bgr, np.ndarray) or img_bgr.dtype != np.uint8
                 or img_bgr.ndim != 3 or img_bgr.shape[2] != 3 or not img_bgr.size):
             raise ValueError("Expected a nonempty uint8 BGR image")
+        primary = self._detect_at_scale(img_bgr, self.det_size)
+        if (retry_below is None or len(primary) > 1
+                or (primary and primary[0].det_score >= retry_below)):
+            return primary
+        # Tight head crops can magnify a face beyond YuNet's useful scale.
+        # Never resize an aligned chip: both passes map back to the original pixels.
+        smaller = max(32, self.det_size // 2)
+        if smaller == self.det_size:
+            return primary
+        alternate = self._detect_at_scale(img_bgr, smaller)
+        if not primary or len(alternate) > 1:
+            return alternate
+        if (alternate and alternate[0].det_score >= retry_below
+                and iou_xyxy(primary[0].bbox, alternate[0].bbox) >= .5):
+            x1, y1, x2, y2 = primary[0].native_bbox
+            alternate[0].initial_center = (float((x1 + x2) / 2), float((y1 + y2) / 2))
+            return alternate
+        return primary
+
+    def _detect_at_scale(self, img_bgr: np.ndarray, long_edge: int) -> list[FaceInfo]:
         height, width = img_bgr.shape[:2]
-        scale = self.det_size / max(height, width)
+        scale = long_edge / max(height, width)
         resized_width, resized_height = max(1, round(width * scale)), max(1, round(height * scale))
         resized = cv2.resize(img_bgr, (resized_width, resized_height))
         padded_width, padded_height = (resized_width + 31) // 32 * 32, (resized_height + 31) // 32 * 32

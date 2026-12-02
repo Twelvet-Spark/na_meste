@@ -440,14 +440,14 @@ class FailingLiveFaces(Faces):
     def providers(self):
         return {"detection": ["CUDAExecutionProvider"], "recognition": ["CUDAExecutionProvider"]}
 
-    def detect_faces(self, image):
+    def detect_faces(self, image, *, retry_below=None):
         if self.failure == "detect":
             self.failed_detection_calls += 1
             # Leave one camera's selected face pending before another camera
             # throws. No partial result may retain stale shared-session identity.
             if self.failed_detection_calls >= 2:
                 raise RuntimeError("injected YuNet session failure")
-        return super().detect_faces(image)
+        return super().detect_faces(image, retry_below=retry_below)
 
     def embed_aligned(self, crops):
         if self.failure in ("embed", "shape"):

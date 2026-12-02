@@ -554,7 +554,8 @@ class RecognitionService:
         frame = item.packet.frame
         head = self._head_region(track.bbox, frame.shape[1], frame.shape[0])
         hx1, hy1, hx2, hy2 = head
-        faces = (self.faces.detect_faces(frame[hy1:hy2, hx1:hx2])
+        det_floor = settings.attendance_face_det_score if item.attendance else .8
+        faces = (self.faces.detect_faces(frame[hy1:hy2, hx1:hx2], retry_below=det_floor)
                  if hx2 - hx1 >= 40 and hy2 - hy1 >= 40 else [])
         quality = FaceQuality(0., 0., None, False)
         bbox, aligned, jpeg = None, None, None
@@ -572,10 +573,16 @@ class RecognitionService:
                 bbox = (float(raw_box[0] + hx1), float(raw_box[1] + hy1),
                         float(raw_box[2] + hx1), float(raw_box[3] + hy1))
                 center = ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+                owner = self._unique_head(heads, center)
+                initial = face.initial_center
+                if initial is not None:
+                    initial = (initial[0] + hx1, initial[1] + hy1)
                 if (raw_box[0] < 0 or raw_box[1] < 0
                         or raw_box[2] > hx2 - hx1 or raw_box[3] > hy2 - hy1
                         or not self._contains(head, center)
-                        or sum(self._contains(region, center) for region in heads) != 1):
+                        or owner is None
+                        or (initial is not None and (not self._contains(head, initial)
+                                                     or self._unique_head(heads, initial) != owner))):
                     reasons.append("AMBIGUOUS_FACE")
             points = np.asarray(face.landmarks)
             if (points.shape != (5, 2) or not np.isfinite(points).all()
@@ -591,7 +598,7 @@ class RecognitionService:
                 quality,
                 min_size=(settings.attendance_face_min_size if item.attendance else
                           self.live_face_min_size),
-                det_score=settings.attendance_face_det_score if item.attendance else .8,
+                det_score=det_floor,
                 blur_min=settings.attendance_face_blur_min if item.attendance else 20.,
             ))
             if not reasons:
@@ -725,6 +732,16 @@ class RecognitionService:
     @staticmethod
     def _contains(region, point) -> bool:
         return region[0] <= point[0] < region[2] and region[1] <= point[1] < region[3]
+
+    @classmethod
+    def _unique_head(cls, heads, point):
+        owner = None
+        for index, region in enumerate(heads):
+            if cls._contains(region, point):
+                if owner is not None:
+                    return None
+                owner = index
+        return owner
 
     @staticmethod
     def _head_region(bbox, width, height):

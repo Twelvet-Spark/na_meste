@@ -340,6 +340,33 @@ def adapter():
 
 
 @test
+def test_live_scale_recovery_keeps_native_face_and_never_selects_a_neighbour():
+    engine, _detection, _recognition = adapter()
+    image = np.zeros((100, 80, 3), np.uint8)
+    def hit(left, score):
+        return FaceInfo(np.array([left, 10, left + 30, 65]), score, None, None)
+    weak, strong, other = hit(10, .65), hit(12, .92), hit(47, .96)
+    for first, second, expected in (
+        ([], [strong], [strong]),
+        ([], [strong, other], [strong, other]),
+        ([weak], [strong], [strong]),
+        ([weak], [other], [weak]),
+        ([weak], [], [weak]),
+        ([weak], [strong, other], [strong, other]),
+    ):
+        with patch.object(engine, "_detect_at_scale", side_effect=[first, second]) as detect:
+            result = engine.detect_faces(image, retry_below=.8)
+            assert [id(face) for face in result] == [id(face) for face in expected]
+            assert [call.args[1] for call in detect.call_args_list] == [64, 32]
+            if first == [weak] and len(result) == 1 and result[0] is strong:
+                assert strong.initial_center == (25., 37.5)
+    for primary, floor in (([weak], None), ([weak], .65), ([strong, other], .8)):
+        with patch.object(engine, "_detect_at_scale", return_value=primary) as detect:
+            assert engine.detect_faces(image, retry_below=floor) is primary
+            assert detect.call_count == 1
+
+
+@test
 def test_yunet_raw_bgr_heads_native_coordinates_and_detection_only_contract():
     engine, detection, recognition = adapter()
     image = np.full((40, 80, 3), [10, 30, 90], np.uint8)

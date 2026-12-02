@@ -121,7 +121,7 @@ class Faces:
         self.observations = [face()]
         self._vectors = {}
 
-    def detect_faces(self, image):
+    def detect_faces(self, image, *, retry_below=None):
         for observation in self.observations:
             self._vectors[id(observation.aligned)] = observation.embedding
         return [replace(observation, embedding=None) for observation in self.observations]
@@ -361,7 +361,7 @@ def test_gallery_refresh_during_third_face_observation_requires_three_new_revisi
         assert detection(service, 2, 10.25).employee_id is None
         original_detect = faces.detect_faces
 
-        def refresh_then_detect(image):
+        def refresh_then_detect(image, *, retry_below):
             with Session(engine) as db:
                 employee_service.update_employee(
                     db, db.get(Employee, 1),
@@ -369,7 +369,7 @@ def test_gallery_refresh_during_third_face_observation_requires_three_new_revisi
                                                     last_name="First", first_name="revised"),
                 )
                 store.refresh(db)
-            return original_detect(image)
+            return original_detect(image, retry_below=retry_below)
 
         with patch.object(faces, "detect_faces", side_effect=refresh_then_detect):
             result = detection(service, 3, 10.5)
@@ -398,7 +398,7 @@ def test_in_batch_refresh_invalidates_every_track_before_embedding_publication()
         original_detect = faces.detect_faces
         calls = 0
 
-        def refresh_on_second_head(image):
+        def refresh_on_second_head(image, *, retry_below):
             nonlocal calls
             calls += 1
             if calls == 2:
@@ -409,7 +409,7 @@ def test_in_batch_refresh_invalidates_every_track_before_embedding_publication()
                                                         last_name="First", first_name="revised"),
                     )
                     store.refresh(db)
-            return original_detect(image)
+            return original_detect(image, retry_below=retry_below)
 
         with patch.object(faces, "detect_faces", side_effect=refresh_on_second_head):
             outcome = process(service, 4, 10.75)
@@ -437,7 +437,7 @@ def test_in_frame_refresh_clears_other_tracks_cached_confirmation_without_resamp
         original_detect = faces.detect_faces
         refreshed = False
 
-        def refresh_then_detect(image):
+        def refresh_then_detect(image, *, retry_below):
             nonlocal refreshed
             if not refreshed:
                 refreshed = True
@@ -448,7 +448,7 @@ def test_in_frame_refresh_clears_other_tracks_cached_confirmation_without_resamp
                                                         last_name="First", first_name="revised"),
                     )
                     store.refresh(db)
-            return original_detect(image)
+            return original_detect(image, retry_below=retry_below)
 
         with patch.object(faces, "detect_faces", side_effect=refresh_then_detect):
             outcome = process(service, 7, 10.75)

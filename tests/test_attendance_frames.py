@@ -233,7 +233,7 @@ class NoFaces:
     model_id = "a" * 64
     alignment_id = "arcface-5pt-112-v1"
 
-    def detect_faces(self, image):
+    def detect_faces(self, image, *, retry_below=None):
         return []
 
 

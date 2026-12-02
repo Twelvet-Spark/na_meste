@@ -18,6 +18,7 @@ under `data/face-probe/` contain no images, names or embeddings; the operator
 and the running app must both have write access there. The probe does not
 change face thresholds or attendance. An app-code-only update can reuse the
 existing environment, settings, data and models; restart the app once, not Windows.
+Live recognition retries a missing or weak single face once at half the detector input size on the same native crop. Multiple faces are not retried; enrollment, similarity thresholds, and confirmation rules are unchanged.
 
 **Fresh Windows setup**, from Command Prompt at the project root:
 

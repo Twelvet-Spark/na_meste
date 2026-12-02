@@ -59,7 +59,7 @@ class Faces:
         self.after_embed = None
         self.output_vectors = None
 
-    def detect_faces(self, image):
+    def detect_faces(self, image, *, retry_below=None):
         self.crops.append(image)
         return [replace(item, embedding=None) for item in self.observations]
 
@@ -226,6 +226,16 @@ def test_rejected_quality_alignment_ownership_and_models_never_reach_embedding()
         service = RecognitionService(detector, faces, load_store(engine), min_hits=1)
         result = process(service, 1, 10.).detections[0]
         assert "AMBIGUOUS_FACE" in result.identity_reason_codes and faces.chunks == []
+        # First scale sees the centre in both heads (x=181). The better
+        # detection shifts it two pixels left, outside the neighbour's head.
+        recovered = face(bbox=np.array([49., 30., 149., 130.]))
+        faces = Faces([replace(recovered, initial_center=(101., 80.))])
+        service = RecognitionService(detector, faces, load_store(engine), min_hits=1)
+        result = process(service, 1, 10.).detections[0]
+        assert "AMBIGUOUS_FACE" in result.identity_reason_codes and faces.chunks == []
+        faces.observations = [replace(recovered, initial_center=(98., 80.))]
+        result = process(service, 1, 10., camera=2, stream="two").detections[0]
+        assert not result.identity_reason_codes and len(faces.chunks) == 1
 
 
 @test

@@ -46,7 +46,7 @@ class ProductionReplayTests(unittest.TestCase):
                 return [FaceInfo(np.array([20., 20., 100., 100.]), .95, vector, aligned,
                                  model_id=self.model_id)]
 
-            def detect_faces(self, crop):
+            def detect_faces(self, crop, *, retry_below=None):
                 # Native detector boundary: the true face is at (60,40)-(120,100).
                 # Production live head crops expand sideways; GT quality crops do not.
                 shift = (crop.shape[1] - 160) / 2
