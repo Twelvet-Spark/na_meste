@@ -40,11 +40,8 @@
     ['notifications', 'telegram_bot_token', 'Новый токен бота Telegram'],
     ['notifications', 'telegram_chat_id', 'Идентификатор чата Telegram'],
     ['notifications', 'telegram_notify_presence', 'Уведомлять о первом появлении сотрудника за день'],
-    ['notifications', 'telegram_notify_global_transition', 'Уведомлять о переходе человека между камерами'],
-    ['notifications', 'telegram_notify_global_new', 'Уведомлять о новом человеке в архиве наблюдений'],
     ['video', 'recording_retention_days', 'Срок хранения локального видео, дней'],
     ['video', 'recording_max_bytes', 'Общий лимит видео и кеша, ГБ (1 ГБ = 10⁹ байт)'],
-    ['diagnostics', 'mc_debug', 'Подробные сообщения межкамерного трекинга'],
   ];
   const labels = Object.fromEntries(definitions.map(([, key, label]) => [key, label]));
   const sources = { environment: 'Окружение — изменение только администратором', operator: 'Операторский файл', dotenv: 'Настройка развёртывания (.env)', default: 'По умолчанию', file_secret: 'Секрет развёртывания' };

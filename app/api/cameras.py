@@ -29,8 +29,7 @@ from fastapi.routing import APIRoute
 
 from app.config import settings
 from app.database.database import get_db, publication_guard
-from app.database.models import (
-    AttendanceCamera, AttendanceRuntime, CameraProfile, RecognitionLearningRuntime)
+from app.database.models import AttendanceCamera, AttendanceRuntime, CameraProfile
 from app.rtsp.manager import ReaderManager
 from app.rtsp.jpeg_cache import JPEG_QUALITY
 from app.rtsp.reader import CameraStatus, FramePacket, RTSPReader
@@ -41,41 +40,16 @@ from app.services.dahua_service import DahuaSetup
 
 logger = logging.getLogger("app.api.cameras")
 
-def _fence_reid_overlay(data: dict, runtime) -> dict:
-    """Drop cached body-appearance names after a newer committed learning revision.
-
-    Runs under publication_guard before the worker's next pass. Boxes, geometry,
-    face names and the cached state itself stay; only REID-sourced identity and the
-    derived known/unknown counts change. A missing durable revision or token
-    cannot authorize cached REID names.
-    """
-    if (runtime is not None and data.get("learning_revision") == runtime.revision
-            or not any(track.get("identity_source") == "REID" for track in data["tracks"])):
-        return data
-    tracks = []
-    for track in data["tracks"]:
-        if track.get("identity_source") == "REID":
-            track = {**track, "employee_id": None, "employee_name": None,
-                     "identity_source": None, "face_similarity": None}
-        tracks.append(track)
-    known = sum(1 for track in tracks if track["employee_id"])
-    return {**data, "tracks": tracks, "known_count": known,
-            "unknown_count": len(tracks) - known}
-
-
-def _overlay_counts(db: Session, request: Request, camera_ids) -> dict[int, tuple[int, int, int]]:
+def _overlay_counts(request: Request, camera_ids) -> dict[int, tuple[int, int, int]]:
     state = _detection_state(request)
     if state is None:
         return {}
-    with publication_guard(db.get_bind().engine):
-        runtime = db.get(RecognitionLearningRuntime, 1, populate_existing=True)
-        counts = {}
-        for camera_id in camera_ids:
-            data = state.camera(camera_id)
-            if data is not None:
-                visible = _fence_reid_overlay(data, runtime)
-                counts[camera_id] = (visible["people_count"], visible["known_count"], visible["unknown_count"])
-        return counts
+    counts = {}
+    for camera_id in camera_ids:
+        data = state.camera(camera_id)
+        if data is not None:
+            counts[camera_id] = (data["people_count"], data["known_count"], data["unknown_count"])
+    return counts
 
 
 class _CameraRoute(APIRoute):
@@ -131,7 +105,7 @@ def _camera_response(camera, manager: ReaderManager, request: Request, db: Sessi
     data = service.camera_out(db, camera, profiles)
     data.update(manager.status(camera.id))
     if counts is None:
-        counts = _overlay_counts(db, request, (camera.id,)).get(camera.id, (0, 0, 0))
+        counts = _overlay_counts(request, (camera.id,)).get(camera.id, (0, 0, 0))
     data["people_count"], data["known_count"], data["unknown_count"] = counts
     recordings = getattr(request.app.state, "recordings", None)
     sessions = recordings.list_sessions(camera_id=camera.id, limit=1) if recordings is not None else []
@@ -244,7 +218,7 @@ def api_list_cameras(
     cameras = service.list_cameras(db)
     camera_ids = [camera.id for camera in cameras]
     profiles = service.profiles_by_camera(db, camera_ids)
-    counts = _overlay_counts(db, request, camera_ids)
+    counts = _overlay_counts(request, camera_ids)
     return [_camera_response(c, manager, request, db, profiles, counts.get(c.id, (0, 0, 0))) for c in cameras]
 
 
@@ -464,8 +438,6 @@ def api_camera_detections(
                 or data.get("gallery_revision") != runtime.gallery_revision)):
             data = None
         if data is not None:
-            data = _fence_reid_overlay(data, db.get(RecognitionLearningRuntime, 1, populate_existing=True))
-        if data is not None:
             profile = db.get(CameraProfile, camera_id)
             fps = profile.ai_fps if profile is not None and profile.ai_fps is not None else settings.ai_fps
             max_age_ms = max(2000., 3000. / fps)
@@ -485,29 +457,6 @@ def api_camera_detections(
         }
     return data
 
-
-@router.get("/{camera_id}/tracks")
-def api_camera_tracks(
-    camera_id: int,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Активные локальные треки камеры с привязкой к global_id
-    (межкамерный трекинг)."""
-    _camera_or_404(db, camera_id)
-    worker = getattr(request.app.state, "ai_worker", None)
-    global_manager = getattr(worker, "global_manager", None) if worker else None
-    if global_manager is None:
-        return {"camera_id": camera_id, "multi_camera_tracking": False, "tracks": []}
-    live = api_camera_detections(camera_id, request, db)
-    current = {(track["visit_id"], track["track_id"], live.get("tracking_generation"))
-               for track in live["tracks"] if track.get("visit_id") is not None}
-    return {
-        "camera_id": camera_id,
-        "multi_camera_tracking": True,
-        "tracks": [track for track in global_manager.camera_tracks(camera_id)
-                   if (track["visit_id"], track["track_id"], track["tracking_generation"]) in current],
-    }
 
 
 # ------------------------------------------------------------ MJPEG-поток

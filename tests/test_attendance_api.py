@@ -249,7 +249,8 @@ def status_reports_cameras_workers_and_recorder_state():
         status = get(client, "/api/attendance/status")
         assert [(c["camera_id"], c["time_tracking"], c["status"]) for c in status["cameras"]] == [
             (1, False, "OFFLINE"), (2, False, "OFFLINE")]
-        assert (status["worker_alive"], status["appearance_available"], status["face_available"]) == (False, False, False)
+        assert "appearance_available" not in status
+        assert (status["worker_alive"], status["face_available"]) == (False, False)
         assert status["recorder"]["open_segments"] == 0 and status["recorder"]["last_error"] is None
         assert (status["live_gap_minutes"], status["day_gap_minutes"]) == (35, 120)
         assert status["as_of"] == "2026-03-11T15:00:00+05:00"

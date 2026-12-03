@@ -51,7 +51,7 @@
     STARTING: 'Запускается', RECORDING: 'Записывается', STOPPING: 'Останавливается', STOPPED: 'Остановлено', COMPLETED: 'Завершено', FAILED: 'Ошибка', INTERRUPTED: 'Прервано',
     PREPARING: 'Подготовка', READY: 'Готово', ENDED: 'Завершено', CANCELLED: 'Отменено', EXPIRED: 'Истекло' };
   const providerNames = { person_detection: 'Детектор людей', live_face_detection: 'Детектор лиц в потоке', live_face_recognition: 'Распознавание лиц в потоке',
-    enroll_face_detection: 'Детектор лиц при добавлении фото', enroll_face_recognition: 'Распознавание при добавлении фото', reid: 'Межкамерное сопоставление',
+    enroll_face_detection: 'Детектор лиц при добавлении фото', enroll_face_recognition: 'Распознавание при добавлении фото',
     scene_encoder: 'Сегментация сцены — энкодер (CPU)', scene_decoder: 'Сегментация сцены — декодер (CPU)', scene_detector: 'Распознавание сцены' };
   let loading = false, sequence = 0, lastUpdate = null, generation = 0;
   const events = [];
@@ -81,7 +81,7 @@
   function render(view) {
     const tracking = view.time_tracking, recorder = tracking.recorder || {};
     facts($('debug-attendance'), [['Камер с учётом времени', tracking.time_tracking_cameras], ['Из них онлайн', tracking.time_tracking_online],
-      ['Узнавание по лицу', tracking.face_available ? 'Доступно' : 'Недоступно'], ['Узнавание по внешности', tracking.appearance_available ? 'Доступно' : 'Недоступно'],
+      ['Узнавание по лицу', tracking.face_available ? 'Доступно' : 'Недоступно'],
       ['Открытых сегментов', recorder.open_segments], ['Ожидающих проходов', recorder.pending_crossings], ['Потеряно проходов', recorder.dropped_crossings],
       ['Последняя запись', time(recorder.last_flush_at)], ['Ошибка записи', recorder.last_error ? why(recorder.last_error) : 'Нет']]);
     facts($('debug-tools'), [['FFmpeg', view.tools.error_code ? 'Нет данных' : view.tools.ffmpeg_available ? 'Найден' : 'Не найден'], ['ffprobe', view.tools.error_code ? 'Нет данных' : view.tools.ffprobe_available ? 'Найден' : 'Не найден'],
@@ -115,7 +115,7 @@
         `Режим: ${{ cuda: 'CUDA', software: 'программный' }[camera.decoder_mode] || 'нет данных'}. Запрошено: ${camera.decoder_requested || 'нет данных'}.${camera.decoder_warning ? ' ' + why(camera.decoder_warning) : ''}`);
       const inference = camera.inference;
       if (inference) row(cameras, `AI №${camera.id}`,
-        `За 10 с: ${measure(inference.processed_fps_10s)} / ${measure(inference.target_fps)} кадров/с. Задержка p95 за 60 с: ${measure(inference.completion_age_p95_seconds)} с. Ожидает: ${measure(inference.pending_age_seconds)} с. Пропущено кадров: ${text(inference.skipped_frames)}, слотов: ${text(inference.skipped_slots)}; отложено лиц: ${text(inference.face_deferred)}, Re-ID: ${text(inference.reid_deferred)}. ${inference.reason_codes.map(why).join(' ')} Этапы, мс: ${Object.entries(inference.stage_times_ms).map(([key, value]) => `${({ person: 'люди', tracking: 'треки', face_detection: 'детектор лиц', face_recognition: 'эмбеддинг лиц', appearance: 'внешность' })[key] || key}: ${measure(value, 2)}`).join('; ')}.`);
+        `За 10 с: ${measure(inference.processed_fps_10s)} / ${measure(inference.target_fps)} кадров/с. Задержка p95 за 60 с: ${measure(inference.completion_age_p95_seconds)} с. Ожидает: ${measure(inference.pending_age_seconds)} с. Пропущено кадров: ${text(inference.skipped_frames)}, слотов: ${text(inference.skipped_slots)}; отложено лиц: ${text(inference.face_deferred)}. ${inference.reason_codes.map(why).join(' ')} Этапы, мс: ${Object.entries(inference.stage_times_ms).map(([key, value]) => `${({ person: 'люди', tracking: 'треки', face_detection: 'детектор лиц', face_recognition: 'эмбеддинг лиц' })[key] || key}: ${measure(value, 2)}`).join('; ')}.`);
     }
     const media = view.recordings, storage = media.storage;
     $('debug-media-message').textContent = media.error_code ? why(media.error_code) : 'Хранилище доступно. Запись запускается только вручную.';

@@ -44,7 +44,7 @@ CAMERA_STATES = frozenset({"ONLINE", "OFFLINE", "CONNECTING", "RECONNECTING", "E
 SESSION_STATES = frozenset({"STARTING", "RECORDING", "RECONNECTING", "STOPPING", "STOPPED",
                             "COMPLETED", "FAILED", "INTERRUPTED"})
 PLAYBACK_STATES = frozenset({"PREPARING", "READY", "ENDED", "FAILED", "CANCELLED", "EXPIRED"})
-MODEL_COMPONENTS = ("person", "face_detection", "face_recognition", "body", "scene")
+MODEL_COMPONENTS = ("person", "face_detection", "face_recognition", "scene")
 MODEL_STATUSES = frozenset({"READY", "MODEL_MISSING", "MODEL_HASH_MISMATCH", "MODEL_CONTRACT_INVALID"})
 LEGACY_MODEL_SETTINGS = ("YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL")
 _URL = re.compile(r"\b(?:rtsp|rtsps|https?)://[^\s<>\"']+", re.IGNORECASE)
@@ -247,13 +247,11 @@ class DiagnosticsService:
         online = sum(1 for camera_id in tracked
                      if manager is not None and manager.status(camera_id).get("status") == "ONLINE")
         store = getattr(self.state, "embedding_store", None)
-        worker = getattr(self.state, "ai_worker", None)
         presence = getattr(self.state, "presence", None)
         raw = presence.snapshot() if presence is not None else {}
         error = raw.get("last_error")
         return {"cameras": len(rows), "time_tracking_cameras": len(tracked), "time_tracking_online": online,
                 "face_available": store is not None,
-                "appearance_available": worker is not None and getattr(worker, "reid", None) is not None,
                 "recorder": {"open_segments": number(raw.get("open_segments"), integer=True),
                              "pending_crossings": number(raw.get("pending_crossings"), integer=True),
                              "dropped_crossings": number(raw.get("dropped_crossings"), integer=True),
@@ -375,13 +373,13 @@ class DiagnosticsService:
                         key: number(measurement.get(key)) for key in (
                             "processed_fps_10s", "target_fps", "completion_age_p95_seconds", "pending_age_seconds",
                             "queue_age_seconds", "processing_seconds", "completion_age_seconds",
-                            "skipped_slots", "skipped_frames", "face_deferred", "reid_deferred")}
+                            "skipped_slots", "skipped_frames", "face_deferred")}
                     row["inference"].update(
                         reason_codes=[safe_code(code) for code in measurement.get("reason_codes", [])],
                         stage_times_ms={key: number(measurement.get("stage_times_ms", {}).get(key))
-                                        for key in ("person", "face_detection", "face_recognition", "tracking", "appearance", "journal")},
+                                        for key in ("person", "face_detection", "face_recognition", "tracking", "journal")},
                         model_ids={key: model_identifier(measurement.get("model_ids", {}).get(key))
-                                   for key in ("bundle", "person", "face", "body")},
+                                   for key in ("bundle", "person", "face")},
                         providers=provider_summary(measurement.get("providers")))
             except Exception:
                 row = {"id": camera_id, "enabled": bool(enabled), "status": "ERROR", "error": "DIAGNOSTICS_UNAVAILABLE"}
@@ -441,7 +439,6 @@ class DiagnosticsService:
     def status(self):
         time_tracking = self._isolated(self._time_tracking, {
             "cameras": 0, "time_tracking_cameras": 0, "time_tracking_online": 0, "face_available": False,
-            "appearance_available": False,
             "recorder": {"open_segments": None, "pending_crossings": None, "dropped_crossings": None,
                          "last_flush_at": None, "last_error": None}})
         startup_error = getattr(self.state, "ai_startup_error", None)

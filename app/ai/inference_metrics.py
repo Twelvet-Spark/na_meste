@@ -16,7 +16,7 @@ class InferenceMetrics:
                 state = {
                     "samples": deque(maxlen=4096), "bad_since": now,
                     "good_since": None, "degraded": False, "skipped": 0, "skipped_frames": 0,
-                    "last_packet": None, "face_deferred": 0, "reid_deferred": 0, "pending": None,
+                    "last_packet": None, "face_deferred": 0, "pending": None,
                     "stage_times_ms": {}, "error_code": None,
                     "queue_age_seconds": None, "processing_seconds": None, "completion_age_seconds": None,
                 }
@@ -41,10 +41,6 @@ class InferenceMetrics:
             state["completion_age_seconds"] = max(0., completed - received_mono)
             state["queue_age_seconds"] = max(0., started_mono - received_mono) if started_mono is not None else None
             state["processing_seconds"] = max(0., completed - started_mono) if started_mono is not None else None
-
-    def defer_reid(self, camera_id):
-        with self._lock:
-            self._cameras[camera_id]["reid_deferred"] += 1
 
     def drop(self, camera_id):
         with self._lock:
@@ -107,7 +103,7 @@ class InferenceMetrics:
                 "pending_age_seconds": (max(0., now - state["pending"]) if state["pending"] is not None else None),
                 "skipped_slots": state["skipped"], "face_deferred": state["face_deferred"],
                 "skipped_frames": state["skipped_frames"],
-                "reid_deferred": state["reid_deferred"], "stage_times_ms": dict(state["stage_times_ms"]),
+                "stage_times_ms": dict(state["stage_times_ms"]),
                 "reason_codes": (["CAPACITY_DEGRADED"] if state["degraded"] else [])
                     + ([state["error_code"]] if state["error_code"] else []),
             }

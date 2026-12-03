@@ -27,7 +27,6 @@ with patch('app.operator_settings.read_document', side_effect=AssertionError('de
     from app.config import settings
 assert settings.database_url == f'sqlite:///{(root / "evaluation.db").as_posix()}'
 assert settings.recording_root == root / 'media'
-assert settings.topology_config == str(root / 'topology.json')
 assert settings.ai_device == 'cpu'
 assert settings.telegram_enabled is False
 assert settings.telegram_bot_token == ''

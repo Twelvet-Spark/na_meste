@@ -28,7 +28,7 @@ def test_ordinary_one_fps_reaches_display_hits_and_preserves_identity_between_fr
     with database() as (engine, _):
         ordinary(engine)
         clock = Clock()
-        worker, readers, _, faces, _ = tracking_worker(engine, clock)
+        worker, readers, _, faces = tracking_worker(engine, clock)
         worker.service.min_hits = 2
         tick(worker, readers, clock, 1, advance=1.)
         faces.set(1, employee=1)
@@ -49,7 +49,7 @@ def test_real_ambiguous_lifecycle_revokes_sticky_employee_before_recovery():
         ordinary(engine)
         with immediate_session(engine) as db: db.get(CameraProfile, 1).ai_fps = 5.
         clock = Clock()
-        worker, readers, detector, faces, _ = tracking_worker(engine, clock)
+        worker, readers, detector, faces = tracking_worker(engine, clock)
         persons = [(box(0.,100.),.99),(box(10.,110.),.99)]
         detector.detect_batch = lambda frames: [persons for _ in frames]
         faces.set(1, employee=1)
@@ -81,7 +81,7 @@ def test_tentative_person_box_is_visible_without_identity_or_counted_time():
     with database() as (engine, _):
         ordinary(engine)
         clock = Clock()
-        worker, readers, _, _, _ = tracking_worker(engine, clock)
+        worker, readers, _, _ = tracking_worker(engine, clock)
         worker.service.min_hits = 2
         tick(worker, readers, clock, 1)
         people = worker.state.camera(1)['tracks']

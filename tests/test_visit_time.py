@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.api import attendance, human_visits
-from app.api.global_persons import router
+from app.api.human_visits import router
 from app.config import settings
 from app.database.database import get_db, immediate_session
 from app.database.models import HumanVisit, ManualPresenceInterval, PresenceExclusion, PresenceSegment, OperatorRequest
@@ -41,27 +41,24 @@ def fixture(start=local(8), end=local(18), now=local(36)):
         clock = [now]
         presence = PresenceRecorder(engine, now=lambda: clock[0])
         app = FastAPI(); app.state.presence = presence
-        app.include_router(router); app.include_router(attendance.router)
+        app.include_router(router, prefix='/api/global-persons'); app.include_router(attendance.router)
         def isolated_db():
             with Session(engine) as db:
                 yield db
         app.dependency_overrides[get_db] = isolated_db
         client = Client(app)
-        identifier = visit(engine, started_at=start, last_seen_at=end)
+        identifier = visit(engine, started_at=start, last_seen_at=end, employee_id=1, identity_state='FACE_CONFIRMED')
         with patch.object(settings, 'attendance_utc_offset_minutes', 300), \
              patch.object(settings, 'attendance_live_gap_minutes', 35), \
              patch.object(settings, 'attendance_day_gap_minutes', 120), \
              patch.object(human_visits, 'utcnow', side_effect=lambda: clock[0]), \
              patch.object(attendance, '_now', side_effect=lambda: clock[0]):
-            client.json('POST', f'/api/global-persons/visits/{identifier}/identity',
-                        dict(request_id=str(uuid4()), actor='Operator', reason='Recognized employee',
-                             expected_revision=0, mode='EMPLOYEE', employee_id=1))
             yield client, engine, identifier, clock, presence
 
 
 def selection(**changes):
     return dict(request_id=str(uuid4()), actor='Operator', reason='Confirmed observed interval',
-                employee_id=1, expected_identity_revision=1,
+                employee_id=1,
                 started_at=iso(local(9)), ended_at=iso(local(10)), **changes)
 
 
@@ -86,24 +83,18 @@ def counts(engine):
 
 
 class VisitTimeTests(unittest.TestCase):
-    def test_identity_alone_does_not_change_hours_and_confirmed_preview_does(self):
+    def test_preview_does_not_change_hours_and_confirmed_apply_does(self):
         with fixture() as (client, engine, identifier, _, _):
-            self.assertEqual(counts(engine), (0, 0, 1))
+            self.assertEqual(counts(engine), (0, 0, 0))
             preview, payload = prepared(client, identifier, selection())
             self.assertEqual([(r['before_ms'], r['after_ms'], r['delta_ms']) for r in preview['rows']],
                              [(0, 3600000, 3600000)])
-            self.assertEqual(counts(engine), (0, 0, 1))
+            self.assertEqual(counts(engine), (0, 0, 0))
             applied = client.json('POST', url(identifier, 'apply'), payload)
             self.assertEqual(client.json('POST', url(identifier, 'apply'), payload), applied)
-            self.assertEqual(counts(engine), (1, 0, 2))
+            self.assertEqual(counts(engine), (1, 0, 1))
             report = client.json('GET', '/api/attendance/report?from_date=2026-03-10&to_date=2026-03-10&employee_id=1')
             self.assertEqual(report['totals'][0]['worked_ms'], 3600000)
-            # Restoring the AI label must not silently revoke separately confirmed time.
-            client.json('POST', f'/api/global-persons/visits/{identifier}/identity/restore',
-                        dict(request_id=str(uuid4()), actor='Operator', reason='Restore AI',
-                             expected_revision=1, restore_revision=0))
-            with Session(engine) as db:
-                self.assertIsNone(db.query(ManualPresenceInterval).one().revoked_at)
 
     def test_exclusion_keeps_manual_time_and_preview_includes_bridging(self):
         with fixture() as (client, engine, identifier, _, _):
@@ -147,9 +138,8 @@ class VisitTimeTests(unittest.TestCase):
                 if mutation == 'presence': seed(engine, 1, local(9,15), local(9,45))
                 if mutation == 'settings': settings.attendance_day_gap_minutes = 130
                 if mutation == 'identity':
-                    client.json('POST', f'/api/global-persons/visits/{identifier}/identity',
-                                dict(request_id=str(uuid4()), actor='Other', reason='Different identity',
-                                     expected_revision=1, mode='UNKNOWN'))
+                    with immediate_session(engine) as db:
+                        db.get(HumanVisit, identifier).employee_id = None
                 if mutation == 'boundary':
                     with immediate_session(engine) as db:
                         db.get(HumanVisit, identifier).last_seen_at = local(9,30)
@@ -165,7 +155,7 @@ class VisitTimeTests(unittest.TestCase):
                             dict(employee_id=2), dict(exclude_employee_id=1)):
                 data = selection(); data.update(changes)
                 client.json('POST', url(identifier, 'preview'), data, status=422)
-            self.assertEqual(counts(engine), (0, 0, 1))
+            self.assertEqual(counts(engine), (0, 0, 0))
 
     def test_failed_group_rolls_back_all_rows_and_receipt(self):
         with fixture() as (client, engine, identifier, _, _):
@@ -178,7 +168,7 @@ class VisitTimeTests(unittest.TestCase):
                 return original(*args, **kwargs)
             with patch.object(reports, 'insert_correction', side_effect=fail_second):
                 client.json('POST', url(identifier, 'apply'), payload, status=503)
-            self.assertEqual(counts(engine), (0, 0, 1))
+            self.assertEqual(counts(engine), (0, 0, 0))
 
     def test_concurrent_apply_with_same_preview_has_one_effect(self):
         with fixture() as (client, engine, identifier, _, _):
@@ -190,7 +180,7 @@ class VisitTimeTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(submit, [str(uuid4()), str(uuid4())]))
             self.assertEqual(sorted(results), [200, 409])
-            self.assertEqual(counts(engine), (1, 0, 2))
+            self.assertEqual(counts(engine), (1, 0, 1))
 
     def test_failed_recorder_flush_blocks_fresh_preview_but_not_committed_replay(self):
         with fixture() as (client, engine, identifier, _, presence):
@@ -200,7 +190,7 @@ class VisitTimeTests(unittest.TestCase):
             with patch('app.services.presence_recorder.immediate_session', side_effect=SQLAlchemyError('injected recorder failure')):
                 client.json('POST', url(identifier, 'preview'), selection(), status=503)
                 self.assertEqual(client.json('POST', url(identifier, 'apply'), payload), applied)
-            self.assertEqual(counts(engine), (1, 0, 2))
+            self.assertEqual(counts(engine), (1, 0, 1))
 
 
     def test_live_visit_extension_does_not_expand_or_invalidate_fixed_interval(self):
@@ -232,7 +222,7 @@ class VisitTimeTests(unittest.TestCase):
                 totals = {row['employee_id']: row['worked_ms'] for row in report['totals']}
                 for row in preview['rows']:
                     self.assertEqual(totals[row['employee_id']], row['after_ms'] + growth)
-                self.assertEqual(counts(engine), (1, 1, 2))
+                self.assertEqual(counts(engine), (1, 1, 1))
 
     def test_changed_manual_or_exclusion_requires_new_preview_even_with_same_delta(self):
         for kind in ('manual', 'exclusion'):

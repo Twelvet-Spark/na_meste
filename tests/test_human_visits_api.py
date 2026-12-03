@@ -3,7 +3,6 @@
 Run: .venv/Scripts/python.exe tests/test_human_visits_api.py
 Controller owns execution during the shared-checkout integration wave.
 """
-import asyncio
 import base64
 import hashlib
 import json
@@ -18,12 +17,12 @@ from uuid import UUID, uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from sqlalchemy.orm import Session
 
-from app.api.global_persons import router
+from app.api.human_visits import router
 from app.database.database import get_db
-from app.database.models import Camera, Employee, GlobalPerson, HumanVisit, HumanVisitEvent
+from app.database.models import Camera, Employee, HumanVisit, HumanVisitEvent
 from app.time_utils import utcnow
 from operator_test_support import Client
 from test_operator_storage import database, schema
@@ -39,34 +38,8 @@ def test(fn):
     return fn
 
 
-class SampleBoundary:
-    """The separately-owned preparation service boundary, not an inference model."""
-    def __init__(self, error=None):
-        self.error = error
-
-    def model_available(self):
-        return True
-
-    def eligibility(self, visit):
-        return bool(visit.face_thumbnail), None if visit.face_thumbnail else "VISIT_FACE_MISSING"
-
-    def append(self, visit_id, *, employee_id, expected_revision, request_id, face_sha256, actor, reason):
-        # Native preparation must never block FastAPI's event loop.
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("Append preparation ran on the ASGI event loop")
-        assert isinstance(request_id, UUID)
-        if self.error:
-            raise HTTPException(*self.error)
-        return dict(visit_id=visit_id, employee_id=employee_id, expected_revision=expected_revision,
-                    request_id=str(request_id), face_sha256=face_sha256, actor=actor, reason=reason)
-
-
 @contextmanager
-def api(service=None):
+def api():
     with database() as (engine, _root):
         schema.initialize_attendance_schema(engine)
         with Session(engine) as db:
@@ -74,12 +47,10 @@ def api(service=None):
                 Camera(id=1, name="Camera <one>", nvr_host="unused", username="unused", password="secret", channel=1),
                 Camera(id=2, name="Camera two", nvr_host="unused", username="unused", password="secret", channel=2),
                 Employee(id=7, name="Verified employee", revision=4),
-                GlobalPerson(id=99, status="LOST", created_at=STAMP, last_seen_at=STAMP),
             ])
             db.commit()
         app = FastAPI()
-        app.state.visit_sample_service = service
-        app.include_router(router)
+        app.include_router(router, prefix="/api/global-persons")
 
         def isolated_db():
             with Session(engine) as db:
@@ -107,13 +78,6 @@ def visit(engine, number=1, **changes):
     return identifier
 
 
-def payload(**changes):
-    values = dict(employee_id=7, expected_revision=4, request_id=str(uuid4()),
-                  face_sha256=hashlib.sha256(FACE).hexdigest(), actor="Проверяющий", reason="Лицо проверено")
-    values.update(changes)
-    return values
-
-
 @test
 def test_first_hit_unknown_visit_is_listed_without_images_or_vectors():
     with api() as (client, engine):
@@ -129,9 +93,7 @@ def test_first_hit_unknown_visit_is_listed_without_images_or_vectors():
         assert item["photo_status"] == item["face_status"] == "MISSING"
         assert not ({"snapshot", "face_thumbnail", "embedding", "face_quality"} & item.keys())
         assert item["last_seen_at"] == "2026-11-12T12:00:00.123456Z"
-        # The static route must not be swallowed by the historical integer route.
-        old = client.json("GET", "/api/global-persons/99")
-        assert old["global_id"] == 99
+        assert not ({"global_id", "identity_revision", "identity_source", "ai_employee_id"} & item.keys())
 
 
 @test
@@ -182,15 +144,15 @@ def test_invalid_filters_uuid_ranges_and_opaque_cursors_are_rejected():
 
 
 @test
-def test_detail_reports_face_digest_quality_eligibility_and_no_vectors():
-    with api(SampleBoundary()) as (client, engine):
+def test_detail_reports_face_digest_quality_and_no_vectors():
+    with api() as (client, engine):
         identifier = visit(engine, ended_at=STAMP, status="CLOSED", end_reason="PROCESS_RESTART")
         result = client.json("GET", f"/api/global-persons/visits/{identifier}")
         assert result["face_sha256"] == hashlib.sha256(FACE).hexdigest()
         assert result["face_quality"]["min_size"] == 90.
         assert "embedding" not in result["face_quality"]
         assert not ({"snapshot", "face_thumbnail", "embedding"} & result.keys())
-        assert result["employee_sample_eligible"] and result["employee_sample_reason"] is None
+        assert not ({"employee_sample_eligible", "learning_available", "enrollment_available"} & result.keys())
         assert result["ended_at"] == result["last_seen_at"] and result["end_reason"] == "PROCESS_RESTART"
         assert result["photo_status"] == result["face_status"] == "AVAILABLE"
 
@@ -245,42 +207,20 @@ def test_events_stay_visit_scoped_and_omit_internal_vectors():
 
 
 @test
-def test_append_is_operator_same_origin_only_and_prepares_off_event_loop():
-    with api(SampleBoundary()) as (client, engine):
-        identifier = visit(engine)
-        url = f"/api/global-persons/visits/{identifier}/employee-sample"
-        body = payload()
-        client.json("POST", url, body, operator=False, status=403)
-        client.json("POST", url, body, headers={"origin": "http://foreign"}, status=403)
-        result = client.json("POST", url, body, headers={"origin": "http://test"})
-        assert result == {"visit_id": identifier, **body}
-
-
-@test
-def test_append_strict_payload_rejects_coercion_extra_fields_and_bad_digests():
-    bad = [dict(employee_id=0), dict(employee_id=True), dict(employee_id="7"),
-           dict(expected_revision=-1), dict(expected_revision=False), dict(expected_revision=1.5),
-           dict(face_sha256="A" * 64), dict(face_sha256="f" * 63), dict(request_id="not-a-uuid"),
-           dict(unexpected="discard me")]
-    with api(SampleBoundary()) as (client, engine):
-        identifier = visit(engine)
-        for changes in bad:
-            client.json("POST", f"/api/global-persons/visits/{identifier}/employee-sample", payload(**changes), status=422)
-
-
-@test
-def test_unavailable_model_keeps_read_surface_and_append_errors_visible():
+def test_removed_identity_sample_and_learning_routes_are_gone():
     with api() as (client, engine):
         identifier = visit(engine)
-        detail = client.json("GET", f"/api/global-persons/visits/{identifier}")
-        assert detail["employee_sample_eligible"] is False and detail["employee_sample_reason"] == "FACE_MODEL_UNAVAILABLE"
-        error = client.json("POST", f"/api/global-persons/visits/{identifier}/employee-sample", payload(), status=503)
-        assert error["detail"]["code"] == "FACE_MODEL_UNAVAILABLE"
-    for code, status in [("VISIT_FACE_CHANGED", 409), ("VISIT_FACE_EXPIRED", 410), ("FACE_LIMIT_REACHED", 409), ("ENROLLMENT_BUSY", 503)]:
-        with api(SampleBoundary((status, {"code": code}))) as (client, engine):
-            identifier = visit(engine)
-            error = client.json("POST", f"/api/global-persons/visits/{identifier}/employee-sample", payload(), status=status)
-            assert error["detail"]["code"] == code
+        base = f"/api/global-persons/visits/{identifier}"
+        for method, suffix in [("POST", "/identity"), ("POST", "/identity/restore"), ("GET", "/identity/history"),
+                               ("POST", "/employee-sample"), ("POST", "/employee-photo"),
+                               ("POST", "/employee-sample/remove"), ("GET", "/employee-samples"),
+                               ("POST", "/learning/analyze"), ("POST", "/learning/feedback"),
+                               ("GET", "/learning/history")]:
+            status, _headers, _body = client.request(method, base + suffix)
+            assert status in (404, 405), (method, suffix, status)
+        for path in ("/api/global-persons/99", "/api/global-persons", "/api/recognition-learning/examples"):
+            status, _headers, _body = client.request("GET", path)
+            assert status == 404, (path, status)
 
 
 if __name__ == "__main__":

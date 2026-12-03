@@ -161,18 +161,6 @@ class TransactionGate:
                 raise RuntimeError("injected rollback")
 
 
-def link(admission, clock, **changes):
-    values = dict(link_key=str(uuid4()), visit_id=admission.visit_id,
-                  camera_id=admission.camera_id, tracking_generation=admission.tracking_generation,
-                  track_id=admission.track_id, source_revision=admission.source_revision,
-                  stream_id=admission.stream_id, packet_seq=admission.packet_seq,
-                  observed_at=clock.now(), received_mono=clock.mono(), bbox=(.1, .1, .8, .9),
-                  global_id=None, score=.9, employee_id=None,
-                  embedding=np.ones(512, np.float32) / np.sqrt(512))
-    values.update(changes)
-    return SimpleNamespace(**values)
-
-
 @test
 def first_hit_unknown_is_atomic_deterministic_and_survives_restart():
     with database() as engine:
@@ -428,58 +416,6 @@ def close_is_bounded_and_truthful_while_database_call_is_blocked():
 
 
 @test
-def linked_parent_visit_and_receipt_are_atomic_replay_returns_actual_id():
-    with database() as engine:
-        clock = Clock()
-        journal = start(engine, clock)
-        admission = journal.observe(1, packet(clock, 1), outcome(person()))[0]
-        idle(journal)
-        proposal = link(admission, clock, employee_id=1)
-        assert journal.submit_link(proposal)
-        idle(journal)
-        ack = next(a for a in journal.drain_acknowledgements() if a.kind == 'LINK_COMMITTED')
-        assert rows(engine, HumanVisit)[0].global_id == ack.global_id
-        assert rows(engine, HumanVisit)[0].employee_id is None
-        assert rows(engine, GlobalPerson)[0].employee_id is None
-        assert journal.submit_link(proposal)
-        idle(journal)
-        replay = journal.drain_acknowledgements()[0]
-        assert replay.global_id == ack.global_id and replay.link_key == proposal.link_key
-        assert len(rows(engine, GlobalPerson)) == 1
-        assert len([e for e in rows(engine, HumanVisitEvent) if e.type == 'LINKED']) == 1
-        assert not journal.submit_link(link(admission, clock, packet_seq=999))
-        assert not journal.submit_link(link(admission, clock, stream_id=str(uuid4())))
-        assert rows(engine, GlobalObservation) == []
-        finish(journal)
-
-
-@test
-def failed_link_parent_creation_publishes_nothing_and_rolls_back_all_rows():
-    with database() as engine:
-        clock = Clock()
-        journal = start(engine, clock)
-        admission = journal.observe(1, packet(clock, 1), outcome(person()))[0]
-        idle(journal)
-        journal.drain_acknowledgements()
-        gate = TransactionGate(fail=True)
-        with patch.object(module, 'immediate_session', gate):
-            assert journal.submit_link(link(admission, clock))
-            assert gate.entered.wait(5)
-            gate.release.set()
-            with journal._condition:
-                assert journal._condition.wait_for(lambda: journal._error is not None, timeout=5)
-            assert rows(engine, GlobalPerson) == []
-            assert rows(engine, HumanVisit)[0].global_id is None
-            assert not journal.drain_acknowledgements()
-            clock.advance(1)
-            journal.tick(clock.now())
-            idle(journal)
-        assert len(rows(engine, GlobalPerson)) == 1
-        assert rows(engine, HumanVisit)[0].employee_id is None
-        finish(journal)
-
-
-@test
 def image_representative_improves_only_after_five_seconds_and_is_bounded():
     with database() as engine:
         clock = Clock()
@@ -710,62 +646,6 @@ def source_reconnect_closes_old_ids_and_cannot_resume_retired_generation():
 
 
 @test
-def link_rechecks_database_source_and_current_packet_before_creating_parent():
-    for invalidation in ('source', 'disabled', 'packet', 'reset'):
-        with database() as engine:
-            clock = Clock()
-            journal = start(engine, clock, min_hits=1)
-            admission = journal.observe(1, packet(clock, 1), outcome(person()))[0]
-            idle(journal)
-            journal.drain_acknowledgements()
-            gate = TransactionGate()
-            with patch.object(module, 'immediate_session', gate):
-                assert journal.submit_link(link(admission, clock))
-                assert gate.entered.wait(5)
-                if invalidation == 'source':
-                    with immediate_session(engine) as db:
-                        db.get(AttendanceCamera, 1).source_revision = 2
-                elif invalidation == 'disabled':
-                    with immediate_session(engine) as db:
-                        db.get(Camera, 1).enabled = False
-                elif invalidation == 'reset':
-                    journal.reset_camera(1, GEN, 'SOURCE_CHANGED')
-                else:
-                    clock.advance(.1)
-                    journal.observe(1, packet(clock, 2), outcome(person()))
-                gate.release.set()
-                idle(journal)
-            assert rows(engine, GlobalPerson) == []
-            assert rows(engine, HumanVisit)[0].global_id is None
-            assert not any(a.kind == 'LINK_COMMITTED' for a in journal.drain_acknowledgements())
-            finish(journal)
-
-
-@test
-def existing_global_identity_conflict_veto_and_second_link_preserve_committed_parent():
-    with database() as engine:
-        clock = Clock()
-        with immediate_session(engine) as db:
-            db.add(GlobalPerson(id=80, employee_id=2, status='ACTIVE'))
-        journal = start(engine, clock)
-        admission = journal.observe(1, packet(clock, 1), outcome(person()))[0]
-        idle(journal)
-        journal.drain_acknowledgements()
-        assert journal.submit_link(link(admission, clock, global_id=80, employee_id=1))
-        idle(journal)
-        assert rows(engine, HumanVisit)[0].global_id is None
-        assert journal.submit_link(link(admission, clock, global_id=80, employee_id=2))
-        idle(journal)
-        assert journal.drain_acknowledgements()[0].global_id == 80
-        assert journal.submit_link(link(admission, clock))
-        idle(journal)
-        assert journal.drain_acknowledgements()[0].global_id == 80
-        assert len(rows(engine, GlobalPerson)) == 1
-        assert rows(engine, HumanVisit)[0].employee_id is None
-        finish(journal)
-
-
-@test
 def startup_failure_never_blocks_constructor_and_close_reports_pending_recovery():
     with database() as engine:
         clock = Clock()
@@ -796,23 +676,6 @@ def unsorted_first_observations_all_create_visits_and_small_crops_are_not_exclud
         idle(journal)
         assert {v.track_id for v in rows(engine, HumanVisit)} == {3, 7}
         assert all(v.identity_state == 'UNKNOWN' for v in rows(engine, HumanVisit))
-        finish(journal)
-
-
-@test
-def confirmed_visit_face_vetoes_conflicting_global_even_without_proposal_identity_hint():
-    with database() as engine:
-        clock = Clock()
-        with immediate_session(engine) as db:
-            db.add(GlobalPerson(id=80, employee_id=2, status='ACTIVE'))
-        journal = start(engine, clock)
-        admission = journal.observe(1, packet(clock, 1),
-                                    outcome(person(employee=1, evidence=face(clock, 1))))[0]
-        idle(journal)
-        assert journal.submit_link(link(admission, clock, global_id=80))
-        idle(journal)
-        visit = rows(engine, HumanVisit)[0]
-        assert visit.global_id is None and visit.employee_id == 1
         finish(journal)
 
 

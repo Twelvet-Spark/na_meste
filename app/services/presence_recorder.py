@@ -55,7 +55,7 @@ class PresenceRecorder:
 
     # -- worker thread: memory only ------------------------------------------------------------
 
-    def observe(self, camera_id: int, employee_id: int, source: Literal["FACE", "REID"], observed_at) -> None:
+    def observe(self, camera_id: int, employee_id: int, source: Literal["FACE"], observed_at) -> None:
         observed_at = milliseconds(observed_at)
         key = (employee_id, camera_id)
         with self._lock:

@@ -9,9 +9,9 @@
   function label(track) {
     const known = track.employee_id != null;
     const parts = [identityLabel(track)];
-    if (known) parts.push(track.identity_source === 'REID' ? 'по внешности' : 'по лицу');
+    if (known) parts.push('по лицу');
     if (score(track.person_score)) parts.push(`человек ${Math.round(track.person_score * 100)}%`);
-    if (known && track.identity_source !== 'REID' && score(track.face_similarity)) parts.push(`сходство лица ${track.face_similarity.toFixed(2)}`);
+    if (known && score(track.face_similarity)) parts.push(`сходство лица ${track.face_similarity.toFixed(2)}`);
     if (Number.isInteger(track.track_id)) parts.push(`T${track.track_id}`);
     return parts.join(' · ');
   }
@@ -66,10 +66,7 @@
         const lines = track.employee_id != null ? [identityLabel(track)] : [];
         const marker = Number.isInteger(track.track_id) ? `T${track.track_id}` : 'Человек';
         lines.push(`${marker}${score(track.person_score) ? ` · ${Math.round(track.person_score * 100)}%` : ''}`);
-        if (track.employee_id != null) {
-          if (track.identity_source === 'REID') lines.push('по внешности');
-          else if (score(track.face_similarity)) lines.push(`лицо ${track.face_similarity.toFixed(2)}`);
-        }
+        if (track.employee_id != null && score(track.face_similarity)) lines.push(`лицо ${track.face_similarity.toFixed(2)}`);
         for (const line of lines) {
           const row = document.createElement('span'); row.textContent = line; text.append(row);
         }

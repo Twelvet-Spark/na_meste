@@ -98,28 +98,6 @@ class Settings(BaseSettings):
     telegram_bot_token: str = Field(default="", repr=False)
     telegram_chat_id: str = ""              # пусто — авто-определение по /start в группе
     telegram_notify_presence: bool = True   # сотрудник пришёл / ушёл
-    telegram_notify_global_transition: bool = True  # человек перешёл между камерами (с фото)
-    telegram_notify_global_new: bool = False        # уведомление о каждой новой глобальной личности
-
-    # --- Межкамерный трекинг (Multi-Camera Person Tracking) ---
-    multi_camera_tracking_enabled: bool = True
-    reid_embedding_interval: float = 2.5    # сек между обновлениями эмбеддинга трека
-    reid_similarity_threshold: float = 0.80 # мин. косинус OSNet для кандидата
-    reid_employee_threshold: float = Field(default=0.80, gt=0, le=1)
-    reid_employee_margin: float = Field(default=0.05, ge=0, le=1)
-    global_match_threshold: float = 0.65    # мин. composite score для связывания
-    global_match_margin: float = 0.05       # мин. отрыв от второго кандидата (неоднозначность)
-    global_gallery_ttl: float = 600.0       # сек жизни identity в памяти без наблюдений
-    global_history_len: int = 20            # эмбеддингов в истории identity
-    topology_config: str = ""               # topology.json — пусто = без ограничений
-    mc_debug: bool = False                  # подробные логи [REID]/[MATCH]/[IDENTITY]
-
-    # веса composite score (сумма ≈ 1.0)
-    w_reid: float = 0.55
-    w_temporal: float = 0.15
-    w_topology: float = 0.15
-    w_aspect: float = 0.05
-    w_face: float = 0.10
 
     @model_validator(mode="after")
     def attendance_window(self):
@@ -151,7 +129,6 @@ def load_settings(*, path=None, env_file=BASE_DIR / ".env"):
                 _env_file=None,
                 database_url=f"sqlite:///{(root / 'evaluation.db').as_posix()}",
                 recording_root=root / "media",
-                topology_config=str(root / "topology.json"),
                 ai_device=os.environ.get("NA_MESTE_EVALUATION_DEVICE", "cpu"),
                 telegram_enabled=False,
             )

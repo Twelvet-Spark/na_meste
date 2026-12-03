@@ -131,5 +131,5 @@ def provider_label(providers: list[str]) -> str:
 PROVIDER_KEYS = (
     "person_detection", "live_face_detection", "live_face_recognition",
     "enroll_face_detection", "enroll_face_recognition",
-    "reid", "scene_encoder", "scene_decoder", "scene_detector",
+    "scene_encoder", "scene_decoder", "scene_detector",
 )

@@ -9,13 +9,11 @@
   const labels = {
     PROVISIONAL: 'Предварительное', ACTIVE: 'Активное', CLOSED: 'Завершено',
     UNKNOWN: 'Неизвестный человек', FACE_CONFIRMED: 'Подтверждено лицом', CONFLICT: 'Конфликт личности',
-    OPERATOR_CONFIRMED: 'Подтверждено оператором', OPERATOR_UNKNOWN: 'Неизвестный · решение оператора',
     AVAILABLE: 'Сохранено', MISSING: 'Изображение не было сохранено',
     EXPIRED: 'Срок хранения истёк. Данные наблюдения сохранены.',
     PURGED: 'Изображение удалено по сроку хранения. Данные наблюдения сохранены.',
     FIRST_SEEN: 'Первое наблюдение', IDENTIFIED: 'Личность подтверждена лицом',
     IDENTITY_CONFLICT: 'Конфликт личности', LOST: 'Трек потерян', RECOVERED: 'Трек восстановлен',
-    LINKED: 'Межкамерная связь по внешности',
   };
   let visit = null;
   let faceDigest = null;
@@ -23,7 +21,6 @@
   let version = 0;
   const urls = new Map();
   let loading = false;
-  const digests = {};
   const corrections = window.JournalCorrections;
 
   function time(value) { return value ? value.replace('T', ' ').replace(/Z$/, ' UTC') : '—'; }
@@ -54,16 +51,12 @@
     const identity = visit.employee_id
       ? link(`/employees/${visit.employee_id}`, visit.employee_name || `Сотрудник #${visit.employee_id}`)
       : labels[visit.identity_state] || visit.identity_state;
-    const global = visit.global_id ? link(`/global/${visit.global_id}`, `G#${visit.global_id} · связь по внешности`) : 'Нет межкамерной связи';
     facts($('visit-facts'), [
       ['Анонимный ID наблюдения', visit.id], ['Камера', visit.camera_name || `Камера #${visit.camera_id}`],
       ['Первое наблюдение', time(visit.started_at)], ['Последнее наблюдение', time(visit.last_seen_at)],
       ['Длительность наблюдений', duration(visit.duration_seconds)], ['Состояние', labels[visit.status] || visit.status],
       ['Личность', identity], ['Завершено', time(visit.ended_at)], ['Причина завершения', visit.end_reason || '—'],
-      ['Источник личности', visit.identity_source === 'OPERATOR' ? 'Оператор' : 'AI'],
-      ['Исходное решение AI', `${visit.ai_employee_name || 'Без сотрудника'} · ${labels[visit.ai_identity_state] || visit.ai_identity_state}`],
-      ['Версия исправления', visit.identity_revision],
-      ['Межкамерный архив', global], ['Поколение трекера / трек', `${visit.tracking_generation} / ${visit.track_id}`],
+      ['Поколение трекера / трек', `${visit.tracking_generation} / ${visit.track_id}`],
       ['Версия источника / поток', `${visit.source_revision} / ${visit.stream_id}`],
     ]);
     const quality = visit.face_quality || {};
@@ -78,7 +71,6 @@
   function clearImage(kind) {
     const image = $(`visit-${kind}`); image.hidden = true; image.removeAttribute('src');
     if (urls.has(kind)) { URL.revokeObjectURL(urls.get(kind)); urls.delete(kind); }
-    delete digests[kind];
   }
   async function loadImage(kind, ticket) {
     clearImage(kind);
@@ -102,7 +94,6 @@
       await image.decode();
       if (ticket !== version) return;
       image.hidden = false;
-      digests[kind] = digest;
       if (kind === 'face') faceDigest = digest;
       UI.message($(`visit-${kind}-status`), 'Сохранённый снимок · ' + time(visit.image_expires_at) + ' — срок хранения');
     } catch (error) {
@@ -122,7 +113,7 @@
         const row = document.createElement('li');
         const payload = event.payload || {};
         row.textContent = [time(event.occurred_at), labels[event.type] || event.type,
-          payload.reason, payload.global_id ? `G#${payload.global_id}` : '',
+          payload.reason,
           payload.employee_id ? `Сотрудник #${payload.employee_id}` : ''].filter(Boolean).join(' · ');
         $('visit-events').append(row);
       }
@@ -138,18 +129,11 @@
       expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 2147483647));
       return;
     }
-    // Keep the exact already-displayed evidence only while its mutation is unresolved.
-    if (corrections.samplePending()) {
-      expiryTimer = setTimeout(scheduleExpiry, 1000);
-      return;
-    }
     faceDigest = null;
-    visit.employee_sample_eligible = false;
-    visit.employee_sample_reason = 'VISIT_FACE_EXPIRED';
     for (const kind of ['photo', 'face']) {
       clearImage(kind); UI.message($(`visit-${kind}-status`), labels.EXPIRED);
     }
-    renderVisit(); corrections.update(visit, digests, { evidenceOnly: true }); controls();
+    renderVisit(); corrections.update(visit, { evidenceOnly: true }); controls();
   }
 
   async function loadVisit() {
@@ -174,14 +158,11 @@
     } finally {
       if (ticket === version) {
         loading = false; corrections.setLoading(false);
-        if (visit) corrections.update(visit, digests);
+        if (visit) corrections.update(visit);
         controls();
       }
     }
   }
-  root.addEventListener('journal-identity', (event) => {
-    Object.assign(visit, event.detail); renderVisit();
-  });
   root.addEventListener('journal-lock', controls);
   $('visit-refresh').addEventListener('click', loadVisit);
   window.addEventListener('pagehide', (event) => {

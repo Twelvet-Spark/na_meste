@@ -13,7 +13,7 @@ never identity ground truth. Nonempty scene_calibrations await the scene contrac
 Optional --scene-prompts reads private, explicitly reviewed visible-image prompts.
 
 The CLI bootstraps temporary settings before importing application modules, then
-runs the production AIWorker, presence recorder, journal, appearance linker and
+runs the production AIWorker, presence recorder, journal and
 bounded preview cache against independent local FFmpeg readers. Instrumentation
 observes real publication; it never bypasses source/gallery/reset guards. Required
 stages without real work remain NOT_EVALUATED, including unavailable concurrency.
@@ -54,7 +54,6 @@ INTEGRATION_NEEDS = (
     "AI_WORKER_SCHEDULER_NOT_EXERCISED",
     "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED",
     "DOOR_CROSSINGS_NOT_EXERCISED",
-    "BATCHED_BODY_LINKING_NOT_EXERCISED",
     "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED",
     "SCENE_ASSISTANCE_CONCURRENT_IMPACT_NOT_EVALUATED",
     "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED",
@@ -868,8 +867,8 @@ class CameraMeasurements:
                 "processed_frames": len(analyses),
                 "inference_batch_seconds_p95": percentile((sample.completed_mono - sample.started_mono for sample in analyses), .95),
                 "oldest_pending_age_seconds": None,
-                "deferred_face_tasks": None, "deferred_reid_tasks": None,
-                "stage_times": {"person": None, "face": None, "appearance": None, "journal": None}}
+                "deferred_face_tasks": None,
+                "stage_times": {"person": None, "face": None, "journal": None}}
 
 
 def annotation_face_rejections(person, width, height):
@@ -1412,8 +1411,6 @@ class ProductionAccounting:
         self.expected = {}
         self.admission_counts = Counter()
         self.ack_counts = Counter()
-        self.link_keys = set()
-        self.reid_crops = 0
         self.batch_calls = 0
         self.source_metadata_missing = 0
         self.errors = Counter()
@@ -1523,11 +1520,8 @@ class ProductionAccounting:
         return dict(degraded_intervals=intervals, peak_pending=self.peak_pending,
                     persistent_growth=self.persistent_growth)
 
-    def appearance_snapshot(self):
-        return dict(embedded_crops=self.reid_crops, acknowledged_links=self.ack_counts["LINK_COMMITTED"])
 
-
-def instrument_pipeline(service, state, journal, reid, accounting):
+def instrument_pipeline(service, state, journal, accounting):
     """Transparent measurement of real methods; never manufacture their results."""
     process = service.process_batch
     def measured_batch(inputs):
@@ -1545,9 +1539,9 @@ def instrument_pipeline(service, state, journal, reid, accounting):
     service.process_batch = measured_batch
     update = state.update
     def published(camera_id, detections, *, packet=None, generation=None, configuration=None,
-                  identities=None, person_detections=(), learning_revision=None):
+                  identities=None, person_detections=()):
         update(camera_id, detections, packet=packet, generation=generation, configuration=configuration,
-               identities=identities, person_detections=person_detections, learning_revision=learning_revision)
+               identities=identities, person_detections=person_detections)
         if packet is not None:
             accounting.published(camera_id, packet, generation, time.monotonic())
     state.update = published
@@ -1564,30 +1558,6 @@ def instrument_pipeline(service, state, journal, reid, accounting):
         accounting.ack_counts.update(ack.kind for ack in result)
         return result
     journal.drain_acknowledgements = acknowledgements
-    submit = journal.submit_link
-    def link(proposal):
-        accepted = submit(proposal)
-        if accepted:
-            key = (proposal.camera_id, proposal.tracking_generation, proposal.track_id)
-            token = proposal.link_key
-            if token not in accounting.link_keys:
-                accounting.link_keys.add(token)
-                if key in accounting.expected:
-                    accounting.expected[key]["event_budget"] += 1
-        return accepted
-    journal.submit_link = link
-    if reid is not None:
-        embed = reid.embed
-        def measured_embedding(crops):
-            try:
-                vectors = embed(crops)
-            except Exception as exc:
-                accounting.errors["OUT_OF_MEMORY" if isinstance(exc, MemoryError) or
-                                  "out of memory" in str(exc).lower() else "APPEARANCE_FAILED"] += 1
-                raise
-            accounting.reid_crops += len(vectors)
-            return vectors
-        reid.embed = measured_embedding
 
 
 def journal_integrity(db, expected):
@@ -1941,12 +1911,9 @@ class ApprovedInference:
             from app.ai.recognition_service import RecognitionService
             from app.ai.providers import setup_cuda_dlls
             from app.ai.worker import AIWorker, DetectionState, loaded_providers
-            from app.ai.global_tracker import GlobalIdentityManager
-            from app.ai.reid import PersonReID
             from app.ai.scene_segmenter import SceneSegmenter
             from app.services.human_journal import HumanJournal
             from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
-            from app.ai.employee_appearance import EmployeeAppearanceGallery
             from app.services.scene_service import SceneService
             from app.services.scene_assistance import SceneAssistanceService
             from app.database.database import engine, init_db, SessionLocal
@@ -1957,27 +1924,24 @@ class ApprovedInference:
             if device == "cuda" and "CUDAExecutionProvider" not in ort.get_available_providers():
                 raise EvaluationError("CUDA_EXECUTION_PROVIDER_UNAVAILABLE")
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if device == "cuda" else ["CPUExecutionProvider"]
-            self.face_engine = self.enroll_engine = self.reid = None
+            self.face_engine = self.enroll_engine = None
             with self.profiles.capture():
                 self.detector = PersonDetector(self.bundle, providers, confidence=.1)
                 for component, build in (
                     ("face", lambda: (FaceEngine(self.bundle, providers, det_size=640),
                                       FaceEngine(self.bundle, providers, det_size=640))),
-                    ("body", lambda: PersonReID(self.bundle, providers)),
                     ("scene", lambda: SceneSegmenter(self.bundle)),
                 ):
                     try:
                         result = build()
                         if component == "face":
                             self.face_engine, self.enroll_engine = result
-                        elif component == "body":
-                            self.reid = result
                         else:
                             self.segmenter = result
                     except Exception:
                         self.component_errors.append(f"{component.upper()}_MODEL_UNAVAILABLE")
             self.providers = loaded_providers(detector=self.detector, live=self.face_engine,
-                                              enroll=self.enroll_engine, reid=self.reid, scene=self.segmenter)
+                                              enroll=self.enroll_engine, scene=self.segmenter)
             if device == "cuda" and any(value and value[0] != "CUDAExecutionProvider"
                                        for key, value in self.providers.items() if not key.startswith("scene_")):
                 raise EvaluationError("REQUESTED_CUDA_SESSION_FELL_BACK")
@@ -2002,11 +1966,8 @@ class ApprovedInference:
                                         lost_timeout=settings.track_lost_timeout,
                                         image_keep_days=settings.journal_image_keep_days)
             self.state = DetectionState()
-            instrument_pipeline(self.service, self.state, self.journal, self.reid, accounting)
-            self.worker = AIWorker(manager, self.service, self.presence, self.state,
-                                   GlobalIdentityManager() if self.reid is not None else None,
-                                   journal=self.journal, reid=self.reid,
-                                   appearance_gallery=EmployeeAppearanceGallery() if self.reid is not None else None)
+            instrument_pipeline(self.service, self.state, self.journal, accounting)
+            self.worker = AIWorker(manager, self.service, self.presence, self.state, journal=self.journal)
             self.worker.model_ids = dict(bundle_id=self.bundle.bundle_id, face_model_id=self.bundle.face_model_id)
             self.flusher = PresenceFlusher(self.presence)
             self.scene = SceneService(engine, manager)
@@ -2291,7 +2252,7 @@ class AnnotationSamples:
 
 
 def stage_timings(runtime):
-    components = ("person", "face_detection", "face_recognition", "tracking", "appearance", "journal")
+    components = ("person", "face_detection", "face_recognition", "tracking", "journal")
     values = {name: [] for name in (*components, "face")}
     for sample in runtime:
         measured = sample.get("stage_times_ms", {})
@@ -2400,7 +2361,7 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
                       decoded_frames=replay.decoded_count, decoder_mode=replay.decoder_mode,
                       skipped_frames=last.get("skipped_frames"), skipped_slots=last.get("skipped_slots"),
                       oldest_pending_age_seconds=max((item.get("pending_age_seconds") or 0 for item in runtime), default=None),
-                      deferred_face_tasks=last.get("face_deferred"), deferred_reid_tasks=last.get("reid_deferred"),
+                      deferred_face_tasks=last.get("face_deferred"),
                       stage_times=stage_timings(runtime),
                       analysis_state_samples=dict(Counter(reason for item in runtime for reason in item["reason_codes"])),
                       decoder_cpu_seconds=replay.decoder_cpu_seconds,
@@ -2423,12 +2384,10 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     enrollment_report["impact"] = concurrent_impact(metrics, enrollment_report["intervals"], started, ended)
     profile_report = inference.profiles.summary()
     gpu_profiles = [item for item in profile_report if "CUDAExecutionProvider" in item.get("providers", ())]
-    appearance_report = accounting.appearance_snapshot()
     exercised = {
         "AI_WORKER_SCHEDULER_NOT_EXERCISED": bool(accounting.batch_calls and all(metric.analyses for metric in metrics.values())),
         "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED": bool(integrity["durable_visits"] and accounting.ack_counts["COMMITTED"]),
         "DOOR_CROSSINGS_NOT_EXERCISED": crossings > 0,
-        "BATCHED_BODY_LINKING_NOT_EXERCISED": bool(appearance_report["embedded_crops"] and appearance_report["acknowledged_links"]),
         "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED": enrollment_report["status"] == "MEASURED" and enrollment_report["impact"]["overlapping_analyses"] > 0,
         "SCENE_ASSISTANCE_CONCURRENT_IMPACT_NOT_EVALUATED": scene_report["status"] == "MEASURED" and scene_report["impact"]["overlapping_analyses"] > 0,
         "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED": bool(gpu_profiles) and all(item["status"] == "PASS" for item in gpu_profiles),
@@ -2487,7 +2446,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         "preview": dict(responses=len(metrics[1].display_times), latest_jpeg_bytes=len(preview) if preview else 0,
                         long_edge_limit=1280, consumer="PRODUCTION_JPEG_CACHE_ONE_LOCAL_PREVIEW"),
         "face_observations": face_observations.summary(), "journal": journal_report,
-        "appearance": appearance_report,
         "attendance": dict(segments=segments, crossings=crossings, recorder=inference.presence.snapshot(),
                            peak_pending_crossings=peak_attendance_pending,
                            observed_health_reasons=dict(attendance_reasons)),

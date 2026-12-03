@@ -112,7 +112,7 @@ class ProductionReplayTests(unittest.TestCase):
             journal = HumanJournal(engine)
             cleanup.callback(journal.close)
             state = DetectionState()
-            runner.instrument_pipeline(service, state, journal, None, accounting)
+            runner.instrument_pipeline(service, state, journal, accounting)
             worker = AIWorker(manager, service, PresenceRecorder(engine), state, journal=journal)
             cleanup.callback(worker.stop)
             frame = np.zeros((200, 200, 3), np.uint8)
@@ -143,7 +143,6 @@ class ProductionReplayTests(unittest.TestCase):
         import numpy as np
         from app.ai.recognition_service import RecognitionService
         from app.ai.worker import AIWorker, DetectionState
-        from app.ai.global_tracker import GlobalIdentityManager
         from app.database.database import engine, init_db, SessionLocal
         from app.database.models import DoorCrossing, HumanVisit, PresenceSegment
         from app.services.presence_recorder import PresenceRecorder
@@ -158,12 +157,6 @@ class ProductionReplayTests(unittest.TestCase):
                     self.callback()
                 return results
 
-        class Body:
-            def embed(self, crops):
-                vectors = np.zeros((len(crops), 512), np.float32)
-                vectors[:, 0] = 1.
-                return vectors
-
         init_db()
         root = Path(tempfile.gettempdir())
         clip = runner.Clip(root / "generated-fixture-only.mkv", "anonymous", 0., None, None)
@@ -177,11 +170,9 @@ class ProductionReplayTests(unittest.TestCase):
         service = RecognitionService(Detector(), None, None)
         state = DetectionState()
         journal = HumanJournal(engine)
-        body = Body()
-        runner.instrument_pipeline(service, state, journal, body, accounting)
+        runner.instrument_pipeline(service, state, journal, accounting)
         presence = PresenceRecorder(engine)
-        worker = AIWorker(manager, service, presence, state, journal=journal,
-                          reid=body, global_manager=GlobalIdentityManager())
+        worker = AIWorker(manager, service, presence, state, journal=journal)
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         frame.flags.writeable = False
         try:
@@ -238,9 +229,6 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertEqual(integrity["accepted_track_keys"], 4)
             self.assertEqual(sum(len(metric.analyses) for metric in metrics.values()), 13)
             self.assertGreater(accounting.ack_counts["COMMITTED"], 0)
-            appearance = accounting.appearance_snapshot()
-            self.assertGreater(appearance["acknowledged_links"], 0)
-            self.assertGreaterEqual(appearance["embedded_crops"], appearance["acknowledged_links"])
         finally:
             worker.stop()
             journal.close()

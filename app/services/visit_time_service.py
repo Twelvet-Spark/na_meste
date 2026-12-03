@@ -17,7 +17,6 @@ from app.database.database import immediate_session, read_snapshot
 from app.database.models import Employee, HumanVisit, OperatorRequest
 from app.services import attendance_reports as reports
 from app.services.employee_service import committed_request
-from app.services.visit_identity_service import effective_identity
 from app.services.work_time import Span
 from app.time_utils import attendance_iso, day_bounds, local_date, utcnow
 
@@ -26,7 +25,6 @@ UNDO = "visit.time.undo"
 
 
 class VisitTimeInput(HumanInput):
-    expected_identity_revision: StrictInt = Field(ge=0)
     employee_id: StrictInt = Field(gt=0)
     started_at: datetime
     ended_at: datetime
@@ -71,7 +69,6 @@ def _digest(value):
 
 def _selection(payload):
     return dict(employee_id=payload.employee_id, exclude_employee_id=payload.exclude_employee_id,
-                expected_identity_revision=payload.expected_identity_revision,
                 started_at=attendance_iso(milliseconds(payload.started_at)),
                 ended_at=attendance_iso(milliseconds(payload.ended_at)))
 
@@ -102,11 +99,8 @@ class VisitTimeService:
         visit = db.get(HumanVisit, visit_id)
         if visit is None:
             raise _error(404, "VISIT_NOT_FOUND")
-        identity = effective_identity(db, visit)
-        if identity["identity_revision"] != payload.expected_identity_revision:
-            raise _error(409, "IDENTITY_REVISION_CONFLICT")
         invalid = 409 if applying else 422
-        if identity["employee_id"] != payload.employee_id:
+        if visit.employee_id != payload.employee_id:
             raise _error(invalid, "VISIT_TIME_IDENTITY_CHANGED")
         start, end = milliseconds(payload.started_at), milliseconds(payload.ended_at)
         if start < milliseconds(visit.started_at) or end > milliseconds(visit.last_seen_at):

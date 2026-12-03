@@ -26,10 +26,7 @@ import numpy as np
 from sqlalchemy import func, select, update
 
 from app.database.database import immediate_session
-from app.database.models import (
-    AttendanceCamera, Camera, GlobalPerson, HumanJournalGap, HumanVisit, HumanVisitEvent,
-    HumanVisitPhotoMetadata,
-)
+from app.database.models import HumanJournalGap, HumanVisit, HumanVisitEvent, HumanVisitPhotoMetadata
 from app.services.attendance_evidence import encode_person_crop
 from app.time_utils import utcnow
 
@@ -80,8 +77,6 @@ class JournalAck:
     source_revision: int | None = None
     stream_id: str | None = None
     packet_seq: int | None = None
-    global_id: int | None = None
-    link_key: str | None = None
     reason: str | None = None
 
 
@@ -110,7 +105,6 @@ class _Visit:
     closed_durable: bool = False
     person_quality: float = -1.
     face_rank: tuple = ()
-    link_pending: str | None = None
 
 
 @dataclass(slots=True)
@@ -190,7 +184,7 @@ class HumanJournal:
 
     def _lifecycle_full(self):
         return (len(self._commands) + int(self._inflight is not None and
-                self._inflight.kind in ('VISIT', 'LINK'))) >= self._lifecycle_capacity
+                self._inflight.kind == 'VISIT')) >= self._lifecycle_capacity
 
     @staticmethod
     def _event(visit, kind, occurred_at, payload=None, *, dedupe_key=None):
@@ -288,7 +282,7 @@ class HumanJournal:
                                   stream_id=packet.stream_id, started_at=observed_at,
                                   last_seen_at=observed_at, ended_at=None, end_reason=None,
                                   status='ACTIVE' if self.min_hits == 1 else 'PROVISIONAL',
-                                  employee_id=None, identity_state='UNKNOWN', global_id=None,
+                                  employee_id=None, identity_state='UNKNOWN',
                                   last_bbox=self._bbox(person.bbox), max_person_score=self._score(person.person_score),
                                   snapshot=None, face_thumbnail=None, face_quality=None,
                                   image_expires_at=observed_at + timedelta(days=self.image_keep_days),
@@ -312,7 +306,7 @@ class HumanJournal:
                     candidate = _Visit(dict(visit.values), packet.seq, packet.received_mono,
                                        visit.checkpoint_mono, visit.image_mono, visit.hits + 1,
                                        visit.transition_seq, False, False, visit.committed,
-                                       False, visit.person_quality, visit.face_rank, visit.link_pending)
+                                       False, visit.person_quality, visit.face_rank)
                     candidate.lost = bool(person.association_uncertain)
                     candidate.values.update(last_seen_at=observed_at, last_bbox=self._bbox(person.bbox),
                         max_person_score=max(visit.values['max_person_score'], self._score(person.person_score)))
@@ -579,52 +573,6 @@ class HumanJournal:
                     self._purge_at = at
             self._condition.notify_all()
 
-    def submit_link(self, proposal) -> bool:
-        """Admit a frozen matching proposal; vectors never become payroll identity."""
-        try:
-            UUID(proposal.link_key)
-            vector = np.asarray(proposal.embedding)
-            if (vector.shape != (512,) or not np.isfinite(vector).all()
-                    or abs(float(np.linalg.norm(vector)) - 1.) > .01
-                    or not math.isfinite(proposal.score) or not math.isfinite(proposal.received_mono)):
-                return False
-            self._bbox(proposal.bbox)
-        except (ValueError, TypeError, AttributeError):
-            return False
-        with self._condition:
-            key = (proposal.camera_id, str(proposal.tracking_generation))
-            gen = self._generations.get(key)
-            visit = self._visits.get(proposal.visit_id)
-            if (not self._accepting or gen is None or gen.retiring or visit is None or visit.closed
-                    or self._current.get(proposal.camera_id) != key
-                    or proposal.track_id != visit.values['track_id']
-                    or proposal.source_revision != gen.source_revision or proposal.stream_id != gen.stream_id
-                    or proposal.packet_seq != visit.packet_seq or proposal.received_mono != visit.last_mono
-                    or _utc(proposal.observed_at) != visit.values['last_seen_at']):
-                return False
-            if visit.link_pending is not None:
-                return visit.link_pending == proposal.link_key
-            pending_ack = self._acks.get(('LINK_COMMITTED', proposal.visit_id))
-            if pending_ack is not None:
-                return pending_ack.link_key == proposal.link_key
-            if self._lifecycle_full():
-                self._block(gen)
-                return False
-            # Copy only immutable scalar attributes needed for the transaction.
-            # Matching has already consumed the vector; no inference/archive write
-            # or retained vector belongs in the journal writer.
-            payload = dict(link_key=proposal.link_key, global_id=proposal.global_id,
-                           employee_id=proposal.employee_id, score=float(proposal.score),
-                           observed_at=_utc(proposal.observed_at), received_mono=proposal.received_mono,
-                           source_revision=proposal.source_revision, stream_id=proposal.stream_id,
-                           track_id=proposal.track_id)
-            event = self._event(visit, 'LINKED', payload['observed_at'], dedupe_key=proposal.link_key)
-            visit.link_pending = proposal.link_key
-            self._commands.append(_Command(self._next_order(), 'LINK', key, proposal.visit_id,
-                                           events=(event,), packet_seq=proposal.packet_seq, payload=payload))
-            self._condition.notify_all()
-            return True
-
     def _next_command(self):
         if self._startup:
             return _Command(0, 'STARTUP')
@@ -637,7 +585,7 @@ class HumanJournal:
             candidates.append(next(iter(self._barriers.values())))
         if candidates:
             command = min(candidates, key=lambda item: item.order)
-            if command.kind in ('VISIT', 'LINK'):
+            if command.kind == 'VISIT':
                 self._commands.popleft()
             elif command.kind == 'UPDATE':
                 self._updates.pop(command.visit_id)
@@ -723,9 +671,6 @@ class HumanJournal:
             row = HumanVisit(**data)
             db.add(row)
         else:
-            # Link transactions own global_id. A queued metadata snapshot from
-            # before LINKED must never wipe a subsequently committed binding.
-            data.pop('global_id', None)
             for name, value in data.items():
                 setattr(row, name, value)
         db.flush()
@@ -777,70 +722,13 @@ class HumanJournal:
                     HumanVisit.images_purged_at.is_(None)).values(
                         snapshot=None, face_thumbnail=None, images_purged_at=command.payload))
                 return None
-            if command.kind == 'LINK':
-                return self._write_link(db, command)
             raise ValueError('Unknown journal command')
 
-    def _write_link(self, db, command):
-        payload = command.payload
-        receipt = db.scalar(select(HumanVisitEvent).where(
-            HumanVisitEvent.dedupe_key == payload['link_key']))
-        if receipt is not None:
-            if receipt.visit_id != command.visit_id or receipt.type != 'LINKED':
-                raise ValueError('Journal link receipt collision')
-            return receipt.payload['global_id']
-        row = db.get(HumanVisit, command.visit_id)
-        if row is None:
-            raise ValueError('Journal link parent visit missing')
-        camera = db.get(Camera, row.camera_id)
-        source = db.get(AttendanceCamera, row.camera_id)
-        with self._condition:
-            gen = self._generations.get(command.generation)
-            visit = self._visits.get(command.visit_id)
-            # A frozen cutoff may drain its already accepted link. A source/reset
-            # retirement, unlike a journal gap, invalidates outstanding proposals.
-            valid = (gen is not None and (not gen.retiring or gen.blocked)
-                and self._current.get(row.camera_id) == command.generation
-                and visit is not None and visit.packet_seq == command.packet_seq
-                and visit.last_mono == payload['received_mono'])
-        if (not valid or row.status == 'CLOSED' or camera is None or not camera.enabled
-                or source is None or source.source_revision != payload['source_revision']
-                or row.source_revision != payload['source_revision']
-                or row.stream_id != payload['stream_id'] or row.track_id != payload['track_id']):
-            return None
-        if row.global_id is not None:
-            # A second proposal cannot relink an acknowledged visit. Record its
-            # receipt with the already committed binding for retry-stable replay.
-            global_id = row.global_id
-        else:
-            parent = db.get(GlobalPerson, payload['global_id']) if payload['global_id'] is not None else None
-            if payload['global_id'] is not None and parent is None:
-                return None
-            if parent is not None and parent.employee_id is not None:
-                confirmed_ids = (payload['employee_id'], row.employee_id)
-                if any(employee is not None and employee != parent.employee_id for employee in confirmed_ids):
-                    return None
-            if parent is None:
-                parent = GlobalPerson(employee_id=None, status='ACTIVE', last_camera_id=row.camera_id,
-                                      last_track_id=row.track_id, created_at=payload['observed_at'],
-                                      last_seen_at=payload['observed_at'])
-                db.add(parent)
-                db.flush()
-            elif parent.last_seen_at <= payload['observed_at']:
-                parent.last_camera_id, parent.last_track_id = row.camera_id, row.track_id
-                parent.last_seen_at, parent.status = payload['observed_at'], 'ACTIVE'
-            global_id = parent.id
-            row.global_id = global_id
-        event = dict(command.events[0])
-        event['payload'] = {**event['payload'], 'global_id': global_id, 'score': payload['score']}
-        self._put_event(db, event)
-        return global_id
-
-    def _ack(self, kind, visit, *, packet_seq=None, global_id=None, link_key=None):
+    def _ack(self, kind, visit, *, packet_seq=None):
         values = visit.values
         return JournalAck(kind, values['camera_id'], values['tracking_generation'], values['id'],
                           values['track_id'], values['source_revision'], values['stream_id'],
-                          visit.packet_seq if packet_seq is None else packet_seq, global_id, link_key)
+                          visit.packet_seq if packet_seq is None else packet_seq)
 
     def _complete(self, command, result):
         if command.kind == 'STARTUP':
@@ -854,15 +742,6 @@ class HumanJournal:
                         'COMMITTED', visit, packet_seq=command.packet_seq)
                 if command.values['status'] == 'CLOSED':
                     visit.closed_durable = True
-        elif command.kind == 'LINK':
-            visit = self._visits.get(command.visit_id)
-            if visit is not None:
-                visit.link_pending = None
-                if result is not None:
-                    visit.values['global_id'] = result
-                    self._acks[('LINK_COMMITTED', command.visit_id)] = self._ack(
-                        'LINK_COMMITTED', visit, packet_seq=command.packet_seq,
-                        global_id=result, link_key=command.payload['link_key'])
         elif command.kind == 'BARRIER':
             gen = self._generations[command.generation]
             gen.barrier_done = True
@@ -882,8 +761,7 @@ class HumanJournal:
 
     def _retire(self):
         for identifier, visit in tuple(self._visits.items()):
-            if (visit.closed_durable and ('COMMITTED', identifier) not in self._acks
-                    and ('LINK_COMMITTED', identifier) not in self._acks):
+            if visit.closed_durable and ('COMMITTED', identifier) not in self._acks:
                 key = (visit.values['camera_id'], visit.values['tracking_generation'])
                 self._generations[key].visits.discard(identifier)
                 del self._visits[identifier]
@@ -911,7 +789,7 @@ class HumanJournal:
         command = self._inflight
         return (
             len(self._commands) + int(self._startup) + int(self._purge_pending)
-            + int(command is not None and command.kind in ('VISIT', 'LINK')),
+            + int(command is not None and command.kind == 'VISIT'),
             len(self._updates) + int(command is not None and command.kind == 'UPDATE'),
             len(self._barriers) + int(command is not None and command.kind == 'BARRIER'),
         )
@@ -927,8 +805,6 @@ class HumanJournal:
             return True
         if any(event['payload'].get('employee_id') == employee_id for event in command.events):
             return True
-        if command.kind == 'LINK':
-            return command.payload.get('employee_id') == employee_id
         if command.kind == 'BARRIER':
             return any(values.get('employee_id') == employee_id
                        or event['payload'].get('employee_id') == employee_id

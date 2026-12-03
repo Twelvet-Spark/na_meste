@@ -14,14 +14,12 @@ class PhotoUploadRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def bounded(request):
-            single = request.method == "POST" and self.path.endswith(
-                ("/employee-photo", "/learning/analyze", "/learning/feedback"))
-            upload = single or (request.method == "POST" and self.path == "/api/employees") or (
+            upload = (request.method == "POST" and self.path == "/api/employees") or (
                 request.method == "PUT" and self.path.endswith("/faces"))
             if not upload:
                 return await handler(request)
             require_operator_request(request)
-            maximum = MAX_PHOTO_BYTES + 80 * 1024 if single else 226 * 1024 * 1024
+            maximum = 226 * 1024 * 1024
             length = request.headers.get("content-length")
             if length is not None:
                 try:

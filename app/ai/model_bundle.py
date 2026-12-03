@@ -31,7 +31,10 @@ _PREPROCESSING = {
 _LICENSES = {"person": "Apache-2.0", "face_detection": "MIT",
              "face_recognition": "Apache-2.0", "body": "MIT", "scene": "Apache-2.0",
              "scene_detector": "Apache-2.0"}
-_OPTIONAL_COMPONENTS = frozenset({"scene_detector"})
+# The body (OSNet) model is retired: an installed bundle may still declare it and passes
+# validation, but its file is never hashed, parsed or loaded and new bundles omit it.
+_RETIRED_COMPONENTS = frozenset({"body"})
+_OPTIONAL_COMPONENTS = frozenset({"scene_detector"}) | _RETIRED_COMPONENTS
 _FILE_FIELDS = {"role", "path", "sha256", "source_url", "source_revision",
                 "source_sha256", "license", "license_url", "exporter_revision", "inputs", "outputs"}
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -315,11 +318,10 @@ def _known_contract(component, file, inputs, outputs):
         for stride in (8, 16, 32):
             for head, channels in (("cls", 1), ("obj", 1), ("bbox", 4), ("kps", 10)):
                 _tensor_contract(by_output[f"{head}_{stride}"], [1, "positive", channels])
-    elif component in ("face_recognition", "body"):
+    elif component == "face_recognition":
         if len(inputs) != 1 or len(outputs) != 1:
             raise ValueError("Embedding model requires exactly one input and output")
-        height, width = (112, 112) if component == "face_recognition" else (256, 128)
-        _tensor_contract(inputs[0], ["dynamic", 3, height, width])
+        _tensor_contract(inputs[0], ["dynamic", 3, 112, 112])
         _tensor_contract(outputs[0], ["dynamic", 512])
     elif component == "scene_detector":
         if set(by_input) != {"pixel_values"} or set(by_output) != {"logits", "boxes"}:
@@ -404,7 +406,7 @@ def _validate_asset(root, file, component):
 class ModelBundle:
     """Declared provenance and independently validated component readiness.
 
-    ``component_paths`` has person/face_detection/face_recognition/body plus
+    ``component_paths`` has person/face_detection/face_recognition plus
     scene_encoder/scene_decoder. ``require('scene')`` returns the encoder only
     after both scene artifacts validate. No other path aliases are provided.
     """
@@ -419,7 +421,7 @@ class ModelBundle:
         self.component_status: dict[str, str] = {
             component: ("NOT_INSTALLED" if component not in document["components"]
                         else errors[component].code if component in errors else "READY")
-            for component in _PREPROCESSING
+            for component in _PREPROCESSING if component not in _RETIRED_COMPONENTS
         }
 
     @classmethod
@@ -437,6 +439,8 @@ class ModelBundle:
         root = manifest.parent
         paths, errors = {}, {}
         for component in document["components"]:
+            if component in _RETIRED_COMPONENTS:
+                continue
             files = sorted(document["components"][component]["files"], key=lambda item: item["role"])
             for file in files:
                 key = f"scene_{file['role']}" if component == "scene" else component

@@ -8,10 +8,8 @@
     UNKNOWN: 'Неизвестный человек', FACE_CONFIRMED: 'Подтверждено лицом', CONFLICT: 'Конфликт личности',
     OPERATOR_CONFIRMED: 'Подтверждено оператором', OPERATOR_UNKNOWN: 'Неизвестный · решение оператора',
   };
-  let active = '';
   let sequence = 0;
   let loading = false;
-  let loaded = false;
   let cursor = null;
   let filters = new URLSearchParams({ limit: '50' });
   const shown = new Set();
@@ -230,12 +228,12 @@
       const page = await UI.api(`/api/global-persons/visits?${params}`, { signal: controller.signal });
       if (ticket !== sequence) return;
       if (!more) { disposeRows(); shown.clear(); $('visits-table').querySelector('tbody').replaceChildren(); }
-      render(page.items); cursor = page.next_cursor; loaded = true;
+      render(page.items); cursor = page.next_cursor;
       $('visits-empty').hidden = shown.size > 0;
       $('visits-more').hidden = !cursor;
       $('visits-count').textContent = `Показано: ${shown.size}`;
       UI.message($('visits-status'), '');
-      if (active === 'visits') $('summary').textContent = `Наблюдений: ${shown.size} · не рабочие часы`;
+      $('summary').textContent = `Наблюдений: ${shown.size} · не рабочие часы`;
     } catch (error) {
       if (ticket !== sequence) return;
       UI.message($('visits-status'), 'Не удалось загрузить наблюдения. ' + error.message + ' Выбранные фильтры сохранены. Повторите загрузку.', 'error');
@@ -264,15 +262,8 @@
     shown.clear();
     $('visits-table').querySelector('tbody').replaceChildren();
     cursor = null;
-    loaded = false;
     $('visits-more').hidden = true;
     load();
-  }
-  function tabChanged(name) {
-    active = name;
-    $('summary').textContent = active === 'visits' ? `Наблюдений: ${shown.size} · не рабочие часы` : 'Межкамерный архив · только чтение';
-    document.dispatchEvent(new CustomEvent('journal-tabchange', { detail: active }));
-    if (active === 'visits' && !loaded) load();
   }
   form.addEventListener('submit', (event) => { event.preventDefault(); applyFilters(); });
   form.addEventListener('reset', () => { queueMicrotask(applyFilters); });
@@ -280,7 +271,7 @@
   $('visits-more').addEventListener('click', () => load(true));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDeadlines(); });
   window.addEventListener('pagehide', cancelList);
-  window.addEventListener('pageshow', (event) => { if (event.persisted && active === 'visits') load(); });
+  window.addEventListener('pageshow', (event) => { if (event.persisted) load(); });
 
   async function choices(path, target) {
     try {
@@ -295,5 +286,5 @@
   }
   choices('/api/cameras', $('visits-camera'));
   choices('/api/employees', $('visits-employee'));
-  UI.tabs(document.querySelector('[role="tablist"]'), { onChange: tabChanged });
+  load();
 })();

@@ -63,8 +63,7 @@ EDITABLE = {
     "attendance_face_det_score", "attendance_face_blur_min",
     "attendance_live_gap_minutes", "attendance_day_gap_minutes",
     "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
-    "telegram_notify_global_transition", "telegram_notify_global_new",
-    "recording_retention_days", "recording_max_bytes", "mc_debug",
+    "recording_retention_days", "recording_max_bytes",
 }
 
 
@@ -250,7 +249,8 @@ def test_public_allowlist_constraints_and_deployment_fields_cannot_be_written():
         assert view["read_only"]["attendance_utc_offset_minutes"] == 300
         for key in ("database_url", "app_host", "app_port", "recording_root", "recording_min_free_bytes",
                     "recording_max_duration_seconds", "attendance_utc_offset_minutes", "ai_model_manifest",
-                    "cuda_dll_path", "topology_config", "reid_similarity_threshold",
+                    "cuda_dll_path", "topology_config", "reid_similarity_threshold", "mc_debug",
+                    "telegram_notify_global_new",
                     "person_confidence", "unknown"):
             no_secrets(save(f, {key: TOKEN}, status=422))
             save(f, reset_keys=[key], status=422)
@@ -274,9 +274,8 @@ def test_each_editable_field_accepts_valid_value_and_remains_pending():
         "attendance_face_min_size": 90, "attendance_face_det_score": .85,
         "attendance_face_blur_min": 25., "attendance_live_gap_minutes": 30, "attendance_day_gap_minutes": 90,
         "telegram_enabled": False, "telegram_bot_token": TOKEN, "telegram_chat_id": "-100123456",
-        "telegram_notify_presence": False, "telegram_notify_global_transition": False,
-        "telegram_notify_global_new": True, "recording_retention_days": 365,
-        "recording_max_bytes": 100000000000000, "mc_debug": True,
+        "telegram_notify_presence": False, "recording_retention_days": 365,
+        "recording_max_bytes": 100000000000000,
     }
     with api() as f:
         before = f.active.model_dump()
@@ -313,7 +312,7 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_window_are_enforced(
         "attendance_face_blur_min": [-1, float("nan")],
         "attendance_live_gap_minutes": [0, 241, 1.5, True], "attendance_day_gap_minutes": [0, 721, 1.5, True],
         "recording_retention_days": [0, 366], "recording_max_bytes": [9999999999, 100000000000001],
-        "ai_enabled": [None, "not-bool"], "telegram_enabled": [None], "mc_debug": [None],
+        "ai_enabled": [None, "not-bool"], "telegram_enabled": [None],
     }
     with api(overrides={"preview_fps": 9}) as f:
         before = f.path.read_bytes()
@@ -329,6 +328,18 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_window_are_enforced(
         save(f, {"attendance_live_gap_minutes": 60, "attendance_day_gap_minutes": 30}, status=422)
         save(f, {"attendance_day_gap_minutes": 20}, status=422)  # below the default live gap of 35
         save(f, {"attendance_live_gap_minutes": 20, "attendance_day_gap_minutes": 20})
+
+
+@test
+def test_retired_reid_and_global_tracking_keys_are_ignored_on_read_and_absent_after_save():
+    retired = {"mc_debug": True, "telegram_notify_global_new": True, "telegram_notify_global_transition": False}
+    with api(overrides={"preview_fps": 9, **retired}) as f:
+        pending = get(f)["pending"]
+        assert all(key not in pending for key in retired) and pending["preview_fps"] == 9
+        save(f, {"frame_stall_timeout": 20})
+        assert json.loads(f.path.read_text())["values"] == {"preview_fps": 9, "frame_stall_timeout": 20}
+        for key in retired:
+            save(f, {key: True}, status=422)
 
 
 @test
@@ -376,15 +387,15 @@ def test_legacy_ai_camera_selection_precedence_is_environment_then_document_then
 
 @test
 def test_partial_save_and_reset_preserve_unrelated_overrides_and_reveal_dotenv():
-    with api(overrides={"preview_fps": 9, "ai_fps": 7, "mc_debug": True},
+    with api(overrides={"preview_fps": 9, "ai_fps": 7, "journal_image_keep_days": 45},
              dotenv="PREVIEW_FPS=4\nAI_FPS=6\n") as f:
         save(f, {"frame_stall_timeout": 20})
-        view = save(f, reset_keys=["preview_fps", "mc_debug"])
-        assert view["pending"]["preview_fps"] == 4 and view["pending"]["mc_debug"] is False
-        assert view["active"]["preview_fps"] == 9 and view["active"]["mc_debug"] is True
+        view = save(f, reset_keys=["preview_fps", "journal_image_keep_days"])
+        assert view["pending"]["preview_fps"] == 4 and view["pending"]["journal_image_keep_days"] == 30
+        assert view["active"]["preview_fps"] == 9 and view["active"]["journal_image_keep_days"] == 45
         assert json.loads(f.path.read_text())["values"] == {"ai_fps": 7, "frame_stall_timeout": 20}
         assert view["fields"]["preview_fps"]["source"] == "dotenv"
-        assert view["fields"]["mc_debug"]["source"] == "default"
+        assert view["fields"]["journal_image_keep_days"]["source"] == "default"
 
 
 @test
@@ -608,7 +619,7 @@ def test_diagnostics_reports_missing_models_without_constructing_sessions():
         assert models["bundle_id"] is None and models["face_model_id"] is None
         assert models["error_code"] == "MODEL_MISSING"
         assert models["component_status"] == {
-            key: "MODEL_MISSING" for key in ("person", "face_detection", "face_recognition", "body", "scene")
+            key: "MODEL_MISSING" for key in ("person", "face_detection", "face_recognition", "scene")
         }
         assert models["gallery_migration"] is None
         assert models["legacy_model_settings_ignored"] == []
@@ -622,7 +633,7 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
         bundle = model_bundle_fixture()
         bundle.metadata["private_path"] = URL
         bundle.component_paths["person"] = Path(USERNAME) / PASSWORD
-        bundle.component_status.update(body=URL, scene="MODEL_HASH_MISMATCH", **{AUTH: COOKIE})
+        bundle.component_status.update(scene_detector=URL, scene="MODEL_HASH_MISMATCH", **{AUTH: COOKIE})
         f.app.state.model_bundle = bundle
         f.app.state.gallery_migration = {
             "face_model_id": "b" * 64, "alignment_id": "arcface-5pt-112-v1",
@@ -639,7 +650,6 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
         models = view["models"]
         assert models["bundle_id"] == "a" * 64 and models["face_model_id"] == "b" * 64
         assert models["alignment_id"] == "arcface-5pt-112-v1"
-        assert models["component_status"]["body"] == "MODEL_CONTRACT_INVALID"
         assert models["component_status"]["scene"] == "MODEL_HASH_MISMATCH"
         assert models["error_code"] is None
         assert models["gallery_migration"] == {
@@ -810,7 +820,6 @@ def test_diagnostics_projects_scalar_allowlists_not_runtime_objects_or_raw_error
         f.app.state.ai_providers = {
             "person_detection": ["CPUExecutionProvider", TOKEN],
             "scene_encoder": ["CPUExecutionProvider"], "scene_decoder": ["CPUExecutionProvider"],
-            "reid": ["CPUExecutionProvider"],
         }
         view = f.client.json("GET", "/api/debug/status")
         no_secrets(view)

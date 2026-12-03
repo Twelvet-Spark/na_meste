@@ -7,12 +7,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.ai.employee_appearance import EmployeeAppearanceGallery
 from app.ai.face_probe import FaceProbe
 from app.ai.face_quality import FaceQuality
 from app.ai.recognition_service import FaceEvidence
@@ -90,7 +88,7 @@ def test_capacity_hysteresis_latency_and_retention_use_real_completions():
 
 def contexts(clock):
     return (patch("app.ai.worker.time.monotonic", side_effect=clock.monotonic),
-            patch("app.ai.worker.utcnow", side_effect=clock.utcnow))
+            patch("app.ai.doorway.time.monotonic", side_effect=clock.monotonic))
 
 
 def publish(manager, clock, camera_id=1, stream="stream-a"):
@@ -317,8 +315,6 @@ def test_interior_camera_runs_at_its_own_ai_rate():
         assert 4 in {camera_id for batch in batches for camera_id in batch}
 
 
-VECTOR = np.zeros(512, np.float32)
-VECTOR[0] = 1.
 
 
 class RecordingPresence:
@@ -387,41 +383,9 @@ class ScriptedFaces:
         self.verdicts.pop((camera_id, track_id), None)
 
 
-class AdmittingJournal:
-    """Journal double that admits every observed track, so appearance work is queued for it."""
-    def tick(self, now):
-        pass
-
-    def observe(self, camera_id, packet, outcome):
-        return [SimpleNamespace(track_id=person.track_id, status="COMMITTED",
-                                visit_id=f"{camera_id}-{outcome.tracking_generation}-{person.track_id}")
-                for person in outcome.observed_tracks]
-
-    def drain_acknowledgements(self):
-        return []
-
-    def reset_camera(self, camera_id, generation, reason):
-        pass
-
-
-class FixedReid:
-    def __init__(self, vector):
-        self.vector = vector
-        self.calls = []
-
-    def embed(self, crops):
-        self.calls.append(len(crops))
-        return np.tile(self.vector, (len(crops), 1))
-
-
-def tracking_worker(engine, clock, *, appearance=False):
+def tracking_worker(engine, clock):
     worker, manager, observations = worker_for(engine, RecordingPresence(engine), clock)
-    faces = ScriptedFaces(worker)
-    gallery = None
-    if appearance:
-        gallery = worker.appearance_gallery = EmployeeAppearanceGallery()
-        worker.journal, worker.reid = AdmittingJournal(), FixedReid(VECTOR)
-    return worker, manager, observations, faces, gallery
+    return worker, manager, observations, ScriptedFaces(worker)
 
 
 def tick(worker, manager, clock, *camera_ids, advance=.25):
@@ -437,7 +401,7 @@ def tick(worker, manager, clock, *camera_ids, advance=.25):
 def test_face_identity_is_sticky_cleared_by_uncertainty_or_gallery_loss_and_replaced_only_by_another_face():
     with database() as (engine, _presence):
         clock = Clock()
-        worker, manager, _observations, faces, _gallery = tracking_worker(engine, clock)
+        worker, manager, _observations, faces = tracking_worker(engine, clock)
 
         def frame(**verdict):
             faces.clear(1)
@@ -467,7 +431,7 @@ def test_presence_is_observed_only_on_time_tracking_cameras_and_toggling_never_r
         with immediate_session(engine) as db:
             db.get(CameraProfile, 2).time_tracking = False
         clock = Clock()
-        worker, manager, _observations, faces, _gallery = tracking_worker(engine, clock)
+        worker, manager, _observations, faces = tracking_worker(engine, clock)
         faces.set(1, employee=1)
         faces.set(2, employee=1)
         tick(worker, manager, clock, 1, 2)
@@ -483,61 +447,6 @@ def test_presence_is_observed_only_on_time_tracking_cameras_and_toggling_never_r
         assert worker.service._generations[2] == generation, "Toggling time tracking must not reset a camera"
 
 
-def test_faceless_track_is_named_by_appearance_after_two_matches_learned_from_a_face_elsewhere():
-    with database() as (engine, _presence):
-        clock = Clock()
-        worker, manager, _observations, faces, gallery = tracking_worker(engine, clock, appearance=True)
-        with patch.object(settings, "reid_embedding_interval", .2):
-            assert gallery.match(VECTOR, clock.utc) is None
-            faces.set(1, employee=1)
-            tick(worker, manager, clock, 1)
-            assert gallery.match(VECTOR, clock.utc) == 1, "A face-confirmed track teaches the gallery"
-            embedded = lambda: sum(worker.reid.calls) - 1  # crops of camera 2; the first one taught the gallery
-            for _ in range(12):
-                tick(worker, manager, clock, 2)
-                track = worker.state.camera(2)["tracks"][0]
-                if embedded() < 2:
-                    assert track["employee_id"] is None, "One appearance match is not enough"
-                    assert [item for item in worker.presence.observed if item[0] == 2] == []
-                if track["employee_id"] is not None:
-                    break
-            assert embedded() >= 2
-            assert (track["employee_id"], track["employee_name"], track["identity_source"]) == (
-                1, "Employee 1", "REID")
-            tick(worker, manager, clock, 2)
-            assert [item for item in worker.presence.observed if item[0] == 2][-1:] == [(2, 1, "REID")]
-
-
-def test_appearance_cannot_name_a_second_track_while_another_live_track_holds_the_employee():
-    two_people = lambda frame: [(np.array([220., -80., 420., 120.]), .99),
-                                (np.array([20., 100., 160., 400.]), .98)]
-    with database() as (engine, _presence):
-        clock = Clock()
-        worker, manager, observations, faces, _gallery = tracking_worker(engine, clock, appearance=True)
-        observations.detect = two_people
-        with patch.object(settings, "reid_embedding_interval", .2):
-            tick(worker, manager, clock, 2)
-            tracks = sorted(worker.state.camera(2)["tracks"], key=lambda track: track["bbox"][0])
-            left, right = tracks[0]["track_id"], tracks[1]["track_id"]
-            faces.set(2, left, employee=1)
-            for _ in range(8):
-                tick(worker, manager, clock, 2)
-            assert {item[1:] for item in worker.presence.observed if item[0] == 2} == {(1, "FACE")}
-            view = {track["track_id"]: track for track in worker.state.camera(2)["tracks"]}
-            assert view[left]["employee_id"] == 1 and view[right]["employee_id"] is None
-            votes = next(item for key, item in worker._identities.items() if key[0] == 2 and key[2] == right)
-            assert votes.reid_candidate == 1 and votes.reid_votes >= 2, "Blocked by the holder, not unmatched"
-            # The holder leaves: once its track is gone the other one can be named.
-            observations.detect = lambda frame: [(np.array([220., -80., 420., 120.]), .99)]
-            for _ in range(40):
-                tick(worker, manager, clock, 2)
-                if worker.state.camera(2)["tracks"][0]["employee_id"] is not None:
-                    break
-            track = worker.state.camera(2)["tracks"][0]
-            assert track["track_id"] == right and track["identity_source"] == "REID"
-            assert not [key for key in worker._identities if key[0] == 2 and key[2] == left]
-
-
 def door_crossings(*, employee, time_tracking=True, expire_with_frames=False, evidence=True):
     """One person walks through the ENTRY door of camera 1; returns what reached the presence sink."""
     with database() as (engine, _presence):
@@ -545,7 +454,7 @@ def door_crossings(*, employee, time_tracking=True, expire_with_frames=False, ev
             with immediate_session(engine) as db:
                 db.get(CameraProfile, 1).time_tracking = False
         clock = Clock()
-        worker, manager, observations, faces, _gallery = tracking_worker(engine, clock)
+        worker, manager, observations, faces = tracking_worker(engine, clock)
         seen, record = [], worker._record_crossings
 
         def spy(crossings, *args):
@@ -594,7 +503,7 @@ def test_unidentified_crossing_and_crossing_on_a_camera_without_time_tracking_ar
 def test_track_identity_ends_with_an_expired_track_and_with_a_camera_reset():
     with database() as (engine, _presence):
         clock = Clock()
-        worker, manager, observations, faces, _gallery = tracking_worker(engine, clock)
+        worker, manager, observations, faces = tracking_worker(engine, clock)
         faces.set(1, employee=1)
         step(worker, manager, observations, clock, .25)
         faces.clear(1)

@@ -76,7 +76,6 @@ class DetectionResult:
     confidence: float | None
     bbox: tuple[float, float, float, float]
     state: str
-    global_id: int | None = None
     association_uncertain: bool = False
     person_score: float = 0.
     fresh_face_evidence: FaceEvidence | None = None

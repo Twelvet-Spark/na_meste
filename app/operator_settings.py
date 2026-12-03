@@ -28,11 +28,13 @@ EDITABLE = (
     "attendance_face_det_score", "attendance_face_blur_min",
     "attendance_live_gap_minutes", "attendance_day_gap_minutes",
     "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
-    "telegram_notify_global_transition", "telegram_notify_global_new",
-    "recording_retention_days", "recording_max_bytes", "mc_debug",
+    "recording_retention_days", "recording_max_bytes",
 )
 # Keys that older documents may still carry; dropped on read, so the next save rewrites without them.
-RETIRED_KEYS = frozenset({"ai_cameras", "attendance_evidence_keep_days"})
+RETIRED_KEYS = frozenset({
+    "ai_cameras", "attendance_evidence_keep_days",
+    "telegram_notify_global_transition", "telegram_notify_global_new", "mc_debug",
+})
 SECRET = "telegram_bot_token"
 # One writer across service instances in this single-worker deployment. Read/CAS/
 # validate/replace all hold this lock; no separate read-then-write race.

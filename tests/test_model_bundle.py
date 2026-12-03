@@ -190,7 +190,7 @@ def expect_error(operation, code="MODEL_CONTRACT_INVALID", component=None):
 def isolated(bundle, component, status):
     assert bundle.component_status == {
         key: status if key == component else "READY"
-        for key in ("person", "face_detection", "face_recognition", "body", "scene", "scene_detector")
+        for key in ("person", "face_detection", "face_recognition", "scene", "scene_detector")
     }, bundle.component_status
     expect_error(lambda: bundle.require(component), status, component)
     for key in bundle.component_status:
@@ -224,7 +224,7 @@ def valid_graphs_expose_exact_paths_metadata_and_scene_encoder():
     with tempfile.TemporaryDirectory() as temporary:
         fixture = BundleFixture(Path(temporary))
         bundle = fixture.load()
-        assert set(bundle.component_paths) == set(fixture.specifications)
+        assert set(bundle.component_paths) == set(fixture.specifications) - {"body"}
         assert all(status == "READY" for status in bundle.component_status.values())
         assert bundle.require("scene") == fixture.asset("scene_encoder").resolve()
         assert bundle.require("face_recognition") == fixture.asset("face_recognition").resolve()
@@ -242,7 +242,7 @@ def optional_scene_detector_can_be_absent_without_changing_existing_bundle_ident
         del fixture.document["components"]["scene_detector"]
         bundle = fixture.load()
         assert bundle.component_status["scene_detector"] == "NOT_INSTALLED"
-        assert all(bundle.component_status[key] == "READY" for key in fixture.document["components"])
+        assert all(status == "READY" for key, status in bundle.component_status.items() if key != "scene_detector")
         expect_error(lambda: bundle.require("scene_detector"), "MODEL_COMPONENT_MISSING", "scene_detector")
         identity = subject._identifier(fixture.document, fixture.document["components"])
         assert bundle.bundle_id == identity
@@ -294,32 +294,6 @@ def changed_actual_weights_same_filename_are_not_usable():
 
 
 @test
-def invalid_graph_and_graph_declaration_mismatch_are_isolated():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        original = fixture.asset("body").read_bytes()
-        fixture.asset("body").write_bytes(b"not an ONNX model")
-        fixture.file("body")["sha256"] = hashlib.sha256(b"not an ONNX model").hexdigest()
-        isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
-        fixture.asset("body").write_bytes(original)
-        fixture.file("body")["sha256"] = hashlib.sha256(original).hexdigest()
-        fixture.file("body")["outputs"][0]["name"] = "not_the_actual_output"
-        isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
-
-
-@test
-def onnx_checker_rejects_invalid_node_even_with_valid_io_and_hash():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        model = onnx.load_model(fixture.asset("body"))
-        model.graph.node[0].op_type = "NotAnOnnxOperator"
-        data = model.SerializeToString()
-        fixture.asset("body").write_bytes(data)
-        fixture.file("body")["sha256"] = hashlib.sha256(data).hexdigest()
-        isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
-
-
-@test
 def manifest_cannot_lie_about_known_shapes_dtypes_or_names():
     mutations = [
         ("person", "inputs", 0, "shape", ["N", 3, 320, 320]),
@@ -328,8 +302,6 @@ def manifest_cannot_lie_about_known_shapes_dtypes_or_names():
         ("person", "outputs", 1, "shape", ["N", 300, 5]),
         ("person", "outputs", 2, "shape", ["N", 100]),
         ("person", "inputs", 0, "name", "bgr_yolo_images"),
-        ("body", "outputs", 0, "shape", ["N", 256]),
-        ("body", "inputs", 0, "dtype", "float16"),
         ("face_recognition", "inputs", 0, "shape", ["N", 3, 224, 224]),
         ("face_detection", "outputs", 0, "name", "missing_cls_8"),
         ("face_detection", "outputs", 3, "shape", [1, "cells_8", 8]),
@@ -351,7 +323,7 @@ def manifest_cannot_lie_about_known_shapes_dtypes_or_names():
 @test
 def batch_and_yunet_spatial_dimensions_must_be_dynamic():
     with tempfile.TemporaryDirectory() as temporary:
-        for index, key in enumerate(("person", "body", "face_recognition", "face_detection")):
+        for index, key in enumerate(("person", "face_recognition", "face_detection")):
             root = Path(temporary) / str(index)
             root.mkdir()
             fixture = BundleFixture(root)
@@ -359,15 +331,6 @@ def batch_and_yunet_spatial_dimensions_must_be_dynamic():
             file["inputs"][0]["shape"][2 if key == "face_detection" else 0] = 640 if key == "face_detection" else 1
             fixture.replace_graph(key, file["inputs"], file["outputs"])
             isolated(fixture.load(), key, "MODEL_CONTRACT_INVALID")
-
-
-@test
-def symbolic_dimension_names_need_not_match_manifest_text():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        fixture.file("body")["inputs"][0]["shape"][0] = "declared_batch"
-        fixture.file("body")["outputs"][0]["shape"][0] = "declared_rows"
-        assert fixture.load().component_status["body"] == "READY"
 
 
 @test
@@ -400,7 +363,6 @@ def global_syntax_is_validated_before_any_missing_asset():
             lambda d: d.update(version=True),
             lambda d: d.update(alignment_id="different-alignment"),
             lambda d: d.update(unexpected=True),
-            lambda d: d["components"].pop("body"),
             lambda d: d["components"].update(extra={}),
             lambda d: d["components"]["body"].update(preprocessing_id="unverified"),
             lambda d: d["components"]["body"].update(files=[]),
@@ -475,59 +437,22 @@ def duplicate_keys_bad_json_and_missing_manifest_fail_globally():
 
 
 @test
-def filesystem_read_error_is_component_isolated():
+def installed_body_model_is_retired_and_never_read_or_required():
     with tempfile.TemporaryDirectory() as temporary:
         fixture = BundleFixture(Path(temporary))
-        blocked = fixture.asset("body").resolve()
-        original_open = Path.open
-
-        def denied(path, *args, **kwargs):
-            if path == blocked:
-                raise PermissionError("isolated asset permission failure")
-            return original_open(path, *args, **kwargs)
-
-        with patch.object(Path, "open", denied):
-            isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
-
-
-@test
-def file_and_directory_symlinks_cannot_escape_manifest_root():
-    with tempfile.TemporaryDirectory() as temporary:
-        root = Path(temporary)
-        for directory_link in (False, True):
-            fixture_root = root / str(directory_link)
-            fixture_root.mkdir()
-            fixture = BundleFixture(fixture_root)
-            outside = root / f"outside-{directory_link}"
-            outside.mkdir()
-            destination = outside / "body.onnx"
-            destination.write_bytes(fixture.asset("body").read_bytes())
-            link = fixture_root / "escape"
-            try:
-                link.symlink_to(outside if directory_link else destination,
-                                target_is_directory=directory_link)
-            except OSError as exc:
-                raise SkipTest(f"OS disallows symlink creation: {exc}")
-            fixture.file("body")["path"] = "escape/body.onnx" if directory_link else "escape"
-            isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
-
-
-@test
-def unverified_external_tensor_files_are_never_loaded():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        model = onnx.load_model(fixture.asset("body"))
-        external = TensorProto()
-        external.name = "unverified_external"
-        external.data_type = TensorProto.FLOAT
-        external.dims.append(1)
-        external.data_location = TensorProto.EXTERNAL
-        external.external_data.add(key="location", value="../../must-not-read.bin")
-        model.graph.initializer.append(external)
-        data = model.SerializeToString()
-        fixture.asset("body").write_bytes(data)
-        fixture.file("body")["sha256"] = hashlib.sha256(data).hexdigest()
-        isolated(fixture.load(), "body", "MODEL_CONTRACT_INVALID")
+        reference = fixture.load()
+        assert "body" not in reference.component_status and "body" not in reference.component_paths
+        expect_error(lambda: reference.require("body"), "MODEL_CONTRACT_INVALID", "body")
+        # A missing, corrupt or unreadable OSNet file cannot affect any other component.
+        fixture.asset("body").write_bytes(b"not an ONNX model")
+        corrupt = fixture.load()
+        assert set(corrupt.component_status.values()) == {"READY"}
+        assert corrupt.bundle_id == reference.bundle_id and corrupt.face_model_id == reference.face_model_id
+        fixture.asset("body").unlink()
+        assert set(fixture.load().component_status.values()) == {"READY"}
+        # Bundles built without the retired component are equally valid.
+        del fixture.document["components"]["body"]
+        assert all(status == "READY" for status in fixture.load().component_status.values())
 
 
 @test

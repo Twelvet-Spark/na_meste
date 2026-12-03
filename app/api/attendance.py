@@ -220,7 +220,6 @@ def attendance_status(request: Request):
             "day_gap_minutes": settings.attendance_day_gap_minutes,
             "ai_enabled": settings.ai_enabled, "worker_alive": worker is not None and worker.is_alive(),
             "face_available": getattr(state, "embedding_store", None) is not None,
-            "appearance_available": worker is not None and getattr(worker, "reid", None) is not None,
             "cameras": cameras, "recorder": presence.snapshot()}
 
 

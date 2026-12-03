@@ -181,7 +181,6 @@ def step(worker, manager, observations, clock, y=None, *, publish=True, stream="
         manager.readers[1].buffer.put(FRAME, stream_id=stream, source_revision=2,
                                      received_at=clock.utc, received_mono=clock.mono)
     with patch("app.ai.worker.time.monotonic", side_effect=clock.monotonic), \
-            patch("app.ai.worker.utcnow", side_effect=clock.utcnow), \
             patch("app.ai.doorway.time.monotonic", side_effect=clock.monotonic):
         worker.step()
     clock.advance(.25)

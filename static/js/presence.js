@@ -30,14 +30,13 @@ const methodLabel = (method) => (method === 'FINAL' ? 'Итог дня' : 'Де�
 
 // ---------- status ----------
 function explainer(status) {
-  return `Время считается по всем камерам с включённым «Учёт времени»: сотрудник на месте, пока его узнаёт хотя бы одна камера — по лицу или по внешности после узнавания по лицу в этот день. Пока день идёт, перерывы дольше ${status.live_gap_minutes} мин не считаются; после окончания дня считается время от первого до последнего появления за вычетом отсутствий дольше ${status.day_gap_minutes} мин. Выход через дверь и последующий вход не считаются рабочим временем.`;
+  return `Время считается по всем камерам с включённым «Учёт времени»: сотрудник на месте, пока его узнаёт хотя бы одна камера по лицу. Пока день идёт, перерывы дольше ${status.live_gap_minutes} мин не считаются; после окончания дня считается время от первого до последнего появления за вычетом отсутствий дольше ${status.day_gap_minutes} мин. Выход через дверь и последующий вход не считаются рабочим временем.`;
 }
 function renderWarnings(status) {
   const items = [];
   const cameras = status.cameras.filter((item) => item.time_tracking);
   if (!cameras.length) items.push(['alert', 'Включите «Учёт времени» на нужных камерах', true]);
   if (!status.worker_alive) items.push(['alert', 'Распознавание не запущено — время не считается']);
-  if (!status.appearance_available) items.push(['muted', 'Узнавание по внешности недоступно — считается только узнавание по лицу']);
   if (status.recorder.last_error) items.push(['alert', 'Ошибка записи наблюдений; данные хранятся в памяти и будут записаны повторно']);
   // Rebuild only on change so a polled status does not re-announce an unchanged alert.
   const key = JSON.stringify(items);
