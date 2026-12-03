@@ -237,9 +237,12 @@ def api_create_batch(
     manager: ReaderManager = Depends(get_manager),
 ):
     result, sources, _replay = service.create_camera_batch(db, payload)
+    # The entire batch was committed. Activate every new recording source
+    # before a failing live reader can interrupt publication. A replay has no sources.
+    for source in sources:
+        _publish_recording_source(request, source)
     for source in sources:
         _setup(request).source_changed(source)
-        _publish_recording_source(request, source)
         if source.enabled:
             manager.start(source)
     return result

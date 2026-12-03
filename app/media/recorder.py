@@ -16,6 +16,7 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -151,12 +152,13 @@ class SegmentRecorder:
             self.last_progress_utc = connection.created_at
         self.process = None
         self.drainers = []
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-probe")
+        self.executor = None
         self.pending = {}
         self.indexed = set()
         self.observed_sizes = {}
         self.last_progress = monotonic()
         self.first_output_mono = None
+        self.stopped_at = None
         self.closed = False
 
     def start(self, source, remaining_seconds):
@@ -229,7 +231,7 @@ class SegmentRecorder:
             self.last_progress = self.monotonic()
             self.last_progress_utc = self.now()
         self.observed_sizes = sizes
-        observed = self.now()
+        observed = self.stopped_at or self.now()
         with self.storage.lock:
             with immediate_session(self.engine) as db:
                 connection = db.get(RecordingConnection, self.connection_id)
@@ -270,14 +272,18 @@ class SegmentRecorder:
                                 and connection.media_origin_seconds is not None):
                             end = connection.anchor_utc + timedelta(
                                 seconds=closed[path.name][1] - connection.media_origin_seconds)
+                        if self.executor is None:
+                            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-probe")
                         self.pending[key] = (self.executor.submit(
                             probe_video, path, self.ffprobe, require_packet_duration=path.name not in closed), start, end)
         self._publish(wait=final)
-        if recovering:
-            present = {key for key, _path, _size in paths}
+        if final:
             with immediate_session(self.engine) as db:
-                for row in db.query(RecordingSegment).filter_by(connection_id=self.connection_id).all():
-                    if row.storage_key not in present and row.state not in ("EXPIRED", "DELETING"):
+                for row in db.query(RecordingSegment).filter(
+                    RecordingSegment.connection_id == self.connection_id,
+                    RecordingSegment.state.notin_(("EXPIRED", "DELETING", "MISSING")),
+                ):
+                    if row.storage_key not in sizes:
                         row.state = "MISSING"
 
     def _publish(self, *, wait=False):
@@ -292,7 +298,9 @@ class SegmentRecorder:
                 with immediate_session(self.engine) as db:
                     row = db.query(RecordingSegment).filter_by(storage_key=key).one()
                     if row.state not in ("EXPIRED", "DELETING"):
-                        if result is None:
+                        if key not in self.observed_sizes:
+                            row.state = "MISSING"
+                        elif result is None:
                             row.state = "CORRUPT"
                         else:
                             duration, codec = result
@@ -309,20 +317,33 @@ class SegmentRecorder:
     def finish(self, *, recovering=False):
         if self.closed:
             return
+        retry_index = False
         try:
-            stop_process(self.process)
-            for thread in self.drainers:
-                thread.join(timeout=2)
+            if self.stopped_at is None:
+                stop_process(self.process)
+                self.stopped_at = self.now()
+                for thread in self.drainers:
+                    thread.join(timeout=2)
             self.scan(final=True, recovering=recovering)
+            with immediate_session(self.engine) as db:
+                connection = db.get(RecordingConnection, self.connection_id)
+                if connection.closed_at is None:
+                    connection.closed_at = self.stopped_at
+            self.storage.reclaim_connection_index(self.connection_id)
+        except SQLAlchemyError:
+            # Popen is gone, but the final catalog transaction is not durable.
+            # Re-probe the files actually present on retry; cached validation
+            # must not promote a file that disappeared or changed in the meantime.
+            retry_index = True
+            self.pending.clear()
+            raise
         finally:
             if self.process is None or self.process.poll() is not None:
-                self.executor.shutdown(wait=True, cancel_futures=True)
-                with self.storage.lock:
-                    self.storage.open_keys.difference_update(
-                        key for key in tuple(self.storage.open_keys) if key.startswith(self.directory + "/"))
-                self.closed = True
-        with immediate_session(self.engine) as db:
-            connection = db.get(RecordingConnection, self.connection_id)
-            if connection.closed_at is None:
-                connection.closed_at = self.now()
-        self.storage.reclaim_connection_index(self.connection_id)
+                if self.executor is not None:
+                    self.executor.shutdown(wait=True, cancel_futures=True)
+                    self.executor = None
+                if not retry_index:
+                    with self.storage.lock:
+                        self.storage.open_keys.difference_update(
+                            key for key in tuple(self.storage.open_keys) if key.startswith(self.directory + "/"))
+        self.closed = True

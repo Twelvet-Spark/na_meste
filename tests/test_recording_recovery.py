@@ -8,14 +8,110 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from test_recordings import (ACTIVE, BASE, SECRET, automatic_session, current, eventually, playback_rig,
-                             rejects, rig, rows, set_recording_profile, start, utc)
+from test_recordings import (ACTIVE, BASE, SECRET, PlaybackProcesses, automatic_session, await_playback,
+                             current, eventually, play, playback_rig, rejects, rig, rows, set_recording_profile,
+                             start, utc)
 from app.database.database import immediate_session
+from app.media.playback import PlaybackManager
 from app.services import camera_service, recording_service, setup_transfer_service
+from test_dahua_discovery import batch
 from test_setup_transfer import PASSWORD, service as transfer_service
 
 
 class RecordingRecovery(unittest.TestCase):
+    def test_last_segment_publish_retries_before_releasing_recorder_and_is_playable(self):
+        with rig() as r:
+            manual = start(r, seconds=60)
+            job = r.manager.jobs[manual['id']]
+            proc = r.factory.processes[0]
+            path = proc.appear(duration=60)
+            eventually(lambda: rows(r.engine, 'recording_gaps')[0]['ended_at'] is not None)
+            proc.final_seconds = 60  # FFmpeg writes the final CSV line during its stop.
+            set_recording_profile(r, continuous_recording=True)
+            with r.engine.begin() as db:
+                db.exec_driver_sql("""CREATE TRIGGER reject_last_segment BEFORE UPDATE OF state ON recording_segments
+                    WHEN NEW.state = 'READY' BEGIN SELECT RAISE(ABORT, 'fixture index write unavailable'); END""")
+            try:
+                r.clock.advance(60)
+                job.thread.join(3)
+                self.assertFalse(job.thread.is_alive())
+                self.assertIsNotNone(proc.poll())
+                r.clock.advance(20)
+                r.manager._reconcile_automatic()
+                self.assertEqual(current(r, manual['id'])['status'], 'STOPPING')
+                self.assertEqual(len(rows(r.engine, 'recording_sessions')), 1)
+                self.assertIsNone(rows(r.engine, 'recording_connections')[0]['closed_at'])
+                self.assertEqual(rows(r.engine, 'recording_segments')[0]['state'], 'UNINDEXED')
+                self.assertTrue(path.is_file())
+            finally:
+                with r.engine.begin() as db:
+                    db.exec_driver_sql('DROP TRIGGER reject_last_segment')
+            automatic_session(r, after=manual['id'])
+            eventually(lambda: len(r.factory.processes) == 2)
+            self.assertEqual(len(rows(r.engine, 'recording_sessions')), 2)
+            self.assertEqual(utc(current(r, manual['id'])['ended_at']), BASE + timedelta(seconds=60))
+            segment, = rows(r.engine, 'recording_segments')
+            self.assertEqual((segment['state'], utc(segment['started_at']), utc(segment['ended_at'])),
+                             ('READY', BASE, BASE + timedelta(seconds=60)))
+            playback = PlaybackManager(r.engine, r.manager.storage, 'ffmpeg-fixture', 'ffprobe-fixture',
+                                       now=r.clock.now, monotonic=r.clock.monotonic)
+            r.app.state.playbacks = playback
+            encoder = PlaybackProcesses(r)
+            with patch('subprocess.Popen', side_effect=encoder.popen), patch('subprocess.run', side_effect=encoder.run):
+                try:
+                    clip = play(r)
+                    eventually(lambda: encoder.processes and encoder.processes[0]).publish(2)
+                    await_playback(r, clip['id'], {'READY'})
+                    self.assertEqual(utc(clip['to']), BASE + timedelta(seconds=60))
+                    self.assertTrue(path.is_file())
+                finally:
+                    playback.shutdown()
+
+    def test_removed_final_file_is_not_published_from_a_stale_probe_after_database_retry(self):
+        with rig() as r:
+            manual = start(r, seconds=60)
+            job = r.manager.jobs[manual['id']]
+            proc = r.factory.processes[0]
+            path = proc.appear(duration=60)
+            eventually(lambda: rows(r.engine, 'recording_gaps')[0]['ended_at'] is not None)
+            proc.final_seconds = 60
+            with r.engine.begin() as db:
+                db.exec_driver_sql("""CREATE TRIGGER block_last_index BEFORE UPDATE OF state ON recording_segments
+                    WHEN NEW.state='READY' BEGIN SELECT RAISE(ABORT, 'fixture write unavailable'); END""")
+            try:
+                r.clock.advance(60)
+                job.thread.join(3)
+                self.assertFalse(job.thread.is_alive())
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(path.resolve().is_relative_to(r.root.resolve()))
+                path.unlink()
+            finally:
+                with r.engine.begin() as db:
+                    db.exec_driver_sql('DROP TRIGGER block_last_index')
+            r.manager._reconcile_automatic()
+            self.assertEqual(current(r, manual['id'])['status'], 'COMPLETED')
+            self.assertEqual(rows(r.engine, 'recording_segments')[0]['state'], 'MISSING')
+            for endpoint in ('days', 'cameras'):
+                value = r.client.json('GET', '/api/recordings/' + endpoint
+                                      + '?from=2026-11-12T10:00:00Z&to=2026-11-12T10:01:00Z')
+                self.assertEqual(value['cameras'], [])
+
+    def test_batch_after_reader_start_failure_can_record_later_camera_without_republishing(self):
+        with rig() as r:
+            payload = batch(nvr_host='batch.invalid')
+            with patch.object(r.app.state.manager, 'start', side_effect=RuntimeError('fixture reader unavailable')):
+                with self.assertRaisesRegex(RuntimeError, 'fixture reader unavailable'):
+                    r.client.request('POST', '/api/cameras/batch', payload)
+                committed = r.client.json('GET', '/api/cameras')
+                later, = [camera for camera in committed if camera['nvr_host'] == 'batch.invalid' and camera['channel'] == 2]
+                manual = r.manager.start(later['id'], uuid4(), 60)
+                with patch.object(r.manager, 'source_changed', side_effect=AssertionError('batch replay reactivated a camera')):
+                    replay = r.client.json('POST', '/api/cameras/batch', payload, status=201)
+            self.assertEqual([camera['channel'] for camera in replay['cameras']], [1, 2])
+            self.assertEqual(current(r, manual.id)['camera_id'], later['id'])
+            self.assertEqual(len(rows(r.engine, 'cameras')), 3)
+            self.assertEqual(len(r.factory.processes), 1)
+
     def test_unreadable_old_connection_does_not_block_startup_of_other_camera(self):
         with rig() as r:
             saved = start(r, seconds=60)

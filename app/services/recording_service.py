@@ -417,7 +417,7 @@ class RecordingManager:
                 self._terminal(job, "STOPPING", "MEDIA_STOP_PENDING")
                 return False
             if job.ended_at is None:
-                job.ended_at = self.now()
+                job.ended_at = (job.recorder.stopped_at if job.recorder else None) or self.now()
             self._terminal(job, job.final_status, job.reason)
         except SQLAlchemyError:
             logger.warning("Recording finalization pending: MEDIA_DATABASE_UNAVAILABLE")
@@ -444,8 +444,8 @@ class RecordingManager:
             if status == "STOPPING":
                 row.ended_at = None
                 return
-            # Also covers a transient database failure after the recorder itself
-            # closed its pipes and executor but before marking the connection closed.
+            # A dead child whose directory cannot be indexed still has a
+            # terminal, failed connection. Never run this on a pending index commit.
             db.query(RecordingConnection).filter_by(session_id=job.session_id, closed_at=None).update(
                 {RecordingConnection.closed_at: ended}, synchronize_session=False)
             for gap in db.query(RecordingGap).filter_by(session_id=job.session_id, ended_at=None).all():
