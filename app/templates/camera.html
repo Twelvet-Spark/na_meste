@@ -1,25 +1,29 @@
 {% extends "base.html" %}
 {% set active_page = 'cameras' %}
+{% set heading_id = 'camera-title' %}
 
 {% block title %}Камера{% endblock %}
+{% block page_title %}Камера{% endblock %}
+{% block page_styles %}
+  <link rel="stylesheet" href="/static/css/pages/cameras.css">
+  <link rel="stylesheet" href="/static/css/pages/camera.css">
+{% endblock %}
 
-{% block topbar_right %}
+{% block page_actions %}
   <button id="camera-edit" class="btn" type="button">Изменить подключение</button>
 {% endblock %}
 
 {% block content %}
-  <link rel="stylesheet" href="/static/css/camera_page.css">
-  <main class="container view camera-workspace">
+  <div class="container view camera-workspace">
     <header class="camera-page-heading">
       <a class="back-link" href="/">Все камеры</a>
-      <h1 id="camera-title">Камера</h1>
       <nav id="camera-tabs" class="tabs" role="tablist" aria-label="Разделы камеры">
-        <button id="camera-tab-overview" type="button" role="tab" data-tab="overview" aria-controls="overview" aria-selected="true">Обзор</button>
-        <button id="camera-tab-recording" type="button" role="tab" data-tab="recording" aria-controls="recording" aria-selected="false" tabindex="-1">Запись</button>
+        <button id="camera-tab-overview" type="button" role="tab" data-tab="overview" aria-controls="camera-panel-overview" aria-selected="true">Обзор</button>
+        <button id="camera-tab-recording" type="button" role="tab" data-tab="recording" aria-controls="camera-panel-recording" aria-selected="false" tabindex="-1">Запись</button>
       </nav>
       <p id="camera-connection" class="muted"></p>
     </header>
-    <div id="overview" class="camera-overview" role="tabpanel" aria-labelledby="camera-tab-overview">
+    <div id="camera-panel-overview" class="camera-overview" role="tabpanel" aria-labelledby="camera-tab-overview">
     <section id="camera-live" class="video-panel" aria-label="Живое видео">
       <img id="stream" src="/api/cameras/{{ camera_id }}/stream" alt="Живой поток камеры">
       <div id="boxes" class="boxes-overlay"></div>
@@ -44,14 +48,14 @@
       </dl>
       <p class="muted small">RTSP → FFmpeg → MJPEG + AI (YOLO → трекинг → лица). Статус обновляется каждые 2 сек.</p>
     </aside>
-    <section id="camera-controls" class="panel calibration-panel" aria-labelledby="camera-controls-heading">
+    <section id="camera-controls" class="panel camera-section-panel" aria-labelledby="camera-controls-heading">
       <div class="panel-head"><h2 id="camera-controls-heading">Управление камерой</h2></div>
       <div class="calibration-actions">
-        <label class="checkbox-field"><input id="camera-enabled" type="checkbox" role="switch" disabled>Камера включена</label>
+        <label class="switch"><input id="camera-enabled" type="checkbox" role="switch" disabled>Камера включена</label>
         <button id="camera-reconnect" class="btn" type="button" disabled>Переподключить</button>
       </div>
       <fieldset class="camera-section"><legend>Поток</legend>
-        <div class="camera-segmented">
+        <div class="segmented">
           <label><input type="radio" name="camera-stream" value="main" disabled>Основной</label>
           <label><input type="radio" name="camera-stream" value="sub" disabled>Дополнительный</label>
         </div>
@@ -62,8 +66,8 @@
           <label class="field">Рабочее место<select id="camera-workplace" disabled><option value="">Без рабочего места</option></select></label>
         </div>
         <div class="camera-fields">
-          <label class="checkbox-field"><input id="camera-ai-enabled" type="checkbox" role="switch" disabled>AI-анализ</label>
-          <label class="checkbox-field"><input id="camera-time-tracking" type="checkbox" role="switch" aria-describedby="camera-time-help" disabled>Учёт времени</label>
+          <label class="switch"><input id="camera-ai-enabled" type="checkbox" role="switch" disabled>AI-анализ</label>
+          <label class="switch"><input id="camera-time-tracking" type="checkbox" role="switch" aria-describedby="camera-time-help" disabled>Учёт времени</label>
           <label class="field">Частота AI, к/с<input id="camera-ai-fps" type="number" min="0.5" max="30" step="any" placeholder="по умолчанию" aria-describedby="camera-fps-help" disabled></label>
         </div>
         <p id="camera-time-help" class="muted small">Сотрудники, которых узнаёт эта камера, считаются на месте. Включает AI.</p>
@@ -72,7 +76,7 @@
       </form>
       <p id="camera-controls-message" class="form-status" role="status" aria-live="polite"></p>
     </section>
-    <section id="camera-sample" class="panel calibration-panel camera-sample" aria-labelledby="sample-heading">
+    <section id="camera-sample" class="panel camera-section-panel camera-sample" aria-labelledby="sample-heading">
       <h2 id="sample-heading">Фото сотрудника из кадра</h2>
       <p class="muted">Добавьте чёткое фото лица для будущих распознаваний. Это не назначает человека текущему треку и не изменяет уже учтённые часы.</p>
       <form id="sample-form">
@@ -83,19 +87,19 @@
         <div id="sample-frame" hidden>
           <p id="sample-frame-info" class="muted"></p>
           <p id="sample-crop-help">Выделите одно лицо перетаскиванием на снимке или задайте границы от 0 до 1 ниже. Лицо в исходном кадре должно быть не меньше 80 пикселей.</p>
-          <div id="sample-stage" class="sample-stage" aria-describedby="sample-crop-help">
+          <div id="sample-stage" class="crop-stage" aria-describedby="sample-crop-help">
             <img id="sample-image" alt="Зафиксированный кадр для выбора лица" draggable="false">
             <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
               <rect id="sample-selection" x="0" y="0" width="0" height="0"></rect>
             </svg>
           </div>
-          <div class="sample-bounds">
+          <div class="crop-bounds">
             <label class="field">Левая граница<input id="sample-x1" type="number" min="0" max="1" step="any" inputmode="decimal"></label>
             <label class="field">Верхняя граница<input id="sample-y1" type="number" min="0" max="1" step="any" inputmode="decimal"></label>
             <label class="field">Правая граница<input id="sample-x2" type="number" min="0" max="1" step="any" inputmode="decimal"></label>
             <label class="field">Нижняя граница<input id="sample-y2" type="number" min="0" max="1" step="any" inputmode="decimal"></label>
           </div>
-          <div class="sample-result">
+          <div class="crop-result">
             <canvas id="sample-preview" aria-label="Выбранный фрагмент"></canvas>
             <p id="sample-crop-info" class="muted"></p>
           </div>
@@ -112,9 +116,9 @@
     </section>
     </div>
 
-    <div id="recording" class="camera-tab-panel" role="tabpanel" aria-labelledby="camera-tab-recording" hidden>
+    <div id="camera-panel-recording" class="camera-tab-panel" role="tabpanel" aria-labelledby="camera-tab-recording" hidden>
 
-    <section id="camera-recording" class="panel calibration-panel" aria-labelledby="recording-heading">
+    <section id="camera-recording" class="panel camera-section-panel" aria-labelledby="recording-heading">
       <div class="panel-head"><h2 id="recording-heading">Локальная запись</h2></div>
       <p class="muted">Ручная запись длится до 24 часов. Автоматическая запись работает по профилю камеры. Звук не сохраняется.</p>
       <p class="muted small">Время записи — приблизительное серверное время, не время экспозиции камеры и не доказательство отметок рабочего времени. Границы фрагментов зависят от ключевых кадров.</p>
@@ -142,7 +146,7 @@
       <p id="recording-message" class="form-status" role="status" aria-live="polite"></p>
     </section>
     </div>
-  </main>
+  </div>
   {% include "camera_setup.html" %}
 {% endblock %}
 

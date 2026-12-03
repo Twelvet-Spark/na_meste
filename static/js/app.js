@@ -15,6 +15,7 @@
   const selected = new Set();
   const tabNodes = new Map();
   let cameras = [], workplaces = [], tabs = null, sequence = 0, bulkBusy = false;
+  let catalogLoaded = false;
   let previewRequests = 0;
   const states = { ONLINE: 'Онлайн', OFFLINE: 'Офлайн', CONNECTING: 'Подключение', RECONNECTING: 'Переподключение', ERROR: 'Ошибка' };
   function node(tag, className, text) {
@@ -91,15 +92,14 @@
     select.dataset.options = signature;
   }
   function renderSelection() {
-    bulk.hidden = selected.size === 0;
-    $('camera-selected-count').textContent = `Выбрано: ${selected.size}`;
+    ui.updateBulk(bulk, selected.size);
     for (const [id, card] of cards) {
       card.selection.checked = selected.has(id); card.selection.disabled = bulkBusy;
       card.element.classList.toggle('is-selected', selected.has(id));
     }
   }
   function newCard(camera) {
-    const element = node('article', 'cam-card');
+    const element = node('article', 'card cam-card');
     const selectionLabel = node('label', 'cam-card-selection');
     const selection = node('input', ''); selection.type = 'checkbox';
     selectionLabel.append(selection, node('span', '', 'Выбрать'));
@@ -129,9 +129,9 @@
     const status = node('span', 'status offline'); head.append(title, status);
     const meta = node('p', 'cam-meta muted');
     const people = node('p', 'cam-meta');
-    const recording = node('span', 'p-badge');
+    const recording = node('span', 'status offline');
     const badges = node('div', 'cam-card-badges');
-    const ai = node('span', 'p-badge'), timeTracking = node('span', 'p-badge', 'Учёт времени');
+    const ai = node('span', 'status offline'), timeTracking = node('span', 'status ai', 'Учёт времени');
     badges.append(ai, timeTracking);
     const workplace = node('p', 'cam-meta muted');
     const result = node('p', 'cam-card-result'); result.hidden = true; result.setAttribute('role', 'status');
@@ -170,6 +170,7 @@
     card.selection.setAttribute('aria-label', `Выбрать ${camera.name}`);
     card.ai.textContent = !camera.profile.ai_enabled ? 'AI выкл'
       : camera.profile.ai_fps == null ? 'AI' : `AI ${camera.profile.ai_fps.toLocaleString('ru-RU')} к/с`;
+    card.ai.className = `status ${camera.profile.ai_enabled ? 'ai' : 'offline'}`;
     card.timeTracking.hidden = !camera.profile.time_tracking;
     card.workplace.textContent = camera.profile.workplace_name
       ? `${camera.profile.workplace_name}${camera.profile.workplace_active ? '' : ' (архив)'}` : 'Без рабочего места';
@@ -181,6 +182,7 @@
     const recordingStates = { STARTING: 'Запись запускается', RECORDING: 'Идёт запись', RECONNECTING: 'Запись: переподключение', STOPPING: 'Запись завершается' };
     card.recording.textContent = camera.recording_available === false ? 'Запись: состояние недоступно'
       : recordingStates[camera.recording?.status] || 'Запись не ведётся';
+    card.recording.className = `status ${recordingStates[camera.recording?.status] ? 'recording' : 'offline'}`;
     card.image.alt = `Предпросмотр: ${camera.name}`;
     if (camera.profile.hidden || !camera.enabled || camera.status !== 'ONLINE') {
       card.previewAbort?.abort();
@@ -264,11 +266,17 @@
     const catalog = includeHidden.checked ? '/api/cameras?include_hidden=true' : '/api/cameras';
     const results = await Promise.allSettled([ui.api(catalog), ui.api('/api/workplaces')]);
     if (ticket !== sequence) return;
+    const loading = $('camera-loading');
+    if (!loading.hidden) loading.hidden = true;
     const errors = [];
     if (results[1].status === 'fulfilled') { workplaces = results[1].value; renderWorkplaces(); }
-    else errors.push(`Не удалось обновить рабочие места. ${results[1].reason.message}`);
+    else if (results[0].status === 'fulfilled' || !results[1].reason.connection) {
+      const error = results[1].reason;
+      errors.push(`Рабочие места не обновлены.${error.connection ? '' : ` ${error.message}`}`);
+    }
     if (results[0].status === 'fulfilled') {
       cameras = results[0].value;
+      catalogLoaded = true;
       const wanted = new Set(cameras.map((camera) => camera.id));
       for (const [id, card] of cards) {
         if (!wanted.has(id)) { disposePreview(card); card.element.remove(); cards.delete(id); selected.delete(id); }
@@ -278,10 +286,15 @@
         updateCard(cards.get(camera.id), camera);
       }
       empty.hidden = cameras.length > 0;
-    } else errors.push(`Не удалось обновить камеры. Показаны последние данные. ${results[0].reason.message}`);
+    } else {
+      const error = results[0].reason;
+      const status = catalogLoaded ? 'Каталог не обновлён. Показаны последние данные.' : 'Каталог камер не загружен.';
+      errors.push(error.connection ? status : `${status} ${error.message}`);
+    }
     renderTabs(); renderSelection();
     const online = cameras.filter((camera) => camera.status === 'ONLINE').length;
-    summary.textContent = [cameras.length ? `Камер в списке: ${cameras.length} · онлайн: ${online}` : 'В списке нет камер.', ...errors].join(' ');
+    const totals = cameras.length ? `Камер в списке: ${cameras.length} · онлайн: ${online}` : 'В списке нет камер.';
+    summary.textContent = [catalogLoaded ? totals : '', ...errors].filter(Boolean).join(' ');
     retry.hidden = errors.length === 0;
     refreshPreviews();
   }

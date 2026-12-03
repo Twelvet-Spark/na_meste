@@ -12,18 +12,39 @@
     if (Array.isArray(detail)) return detail.map((error) => `${error.loc?.join('.') || ''}: ${error.msg}`).join('; ');
     return 'Не удалось выполнить запрос. Повторите попытку.';
   }
+  const connectionStatus = document.getElementById('connection-status');
+  const connectionError = 'Нет связи с сервером. Проверьте подключение и повторите запрос.';
+  function reportConnection(failed) {
+    const text = failed ? connectionError : '';
+    if (connectionStatus && connectionStatus.textContent !== text) connectionStatus.textContent = text;
+  }
   async function api(url, options = {}) {
     const headers = new Headers(options.headers);
     if (options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase())) headers.set('X-Operator-Request', '1');
-    const response = await fetch(url, { ...options, headers });
+    let response;
+    try {
+      response = await fetch(url, { ...options, headers });
+    } catch (error) {
+      if (options.signal?.aborted || error.name === 'AbortError') throw error;
+      reportConnection(true);
+      const unavailable = new Error(connectionError, { cause: error });
+      unavailable.connection = true;
+      throw unavailable;
+    }
     let data = null;
     if (response.status !== 204) {
       try { data = await response.json(); }
-      catch { /* A proxy's non-JSON error is still a recoverable request failure. */ }
+      catch (error) {
+        if (options.signal?.aborted || error.name === 'AbortError') throw error;
+        // A reverse proxy may return HTML instead of JSON.
+      }
     }
+    const gatewayFailure = data === null && [502, 503, 504].includes(response.status);
+    reportConnection(gatewayFailure);
     if (!response.ok || (response.status !== 204 && data === null)) {
-      const error = new Error(errorText(data?.detail));
+      const error = new Error(gatewayFailure ? connectionError : errorText(data?.detail));
       error.status = response.status; error.detail = data?.detail;
+      if (gatewayFailure) error.connection = true;
       throw error;
     }
     return data;
@@ -143,25 +164,111 @@
     refresh();
     return { select, current: () => selected, refresh };
   }
-  window.OperatorUI = { api, newRequestId, setBusy, message, dialog, conflict, tabs };
+
+  function updateBulk(panel, count) {
+    panel.hidden = count === 0;
+    const label = panel.querySelector('[data-bulk-count]');
+    const text = `Выбрано: ${count}`;
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  function selection(root, { panel } = {}) {
+    const selector = 'input[type="checkbox"][data-select-item]';
+    const boxes = () => root.querySelectorAll(selector);
+    const usable = (box) => !box.disabled && box.getClientRects().length > 0;
+    let anchor;
+    function refresh() {
+      if (!panel) return;
+      let count = 0;
+      for (const box of boxes()) if (box.checked) count++;
+      updateBulk(panel, count);
+    }
+    root.addEventListener('click', (event) => {
+      const target = event.target.closest(selector);
+      if (!target || target.disabled) return;
+      if (event.shiftKey && anchor && root.contains(anchor) && usable(anchor)) {
+        const visible = Array.from(boxes()).filter(usable);
+        const start = visible.indexOf(anchor);
+        const end = visible.indexOf(target);
+        if (start !== -1 && end !== -1) {
+          for (let i = Math.min(start, end); i <= Math.max(start, end); i++) visible[i].checked = target.checked;
+        }
+      }
+      anchor = target;
+    });
+    root.addEventListener('change', (event) => { if (event.target.closest(selector)) refresh(); });
+    refresh();
+    return {
+      values: () => Array.from(boxes()).filter((box) => box.checked).map((box) => box.value),
+      refresh,
+      clear() {
+        for (const box of boxes()) box.checked = false;
+        anchor = undefined;
+        refresh();
+      },
+    };
+  }
+
+  function toast(text, { tone = 'info' } = {}) {
+    const stack = document.getElementById('toast-stack');
+    const item = document.createElement('div');
+    item.className = 'toast';
+    item.dataset.tone = tone;
+    const message = document.createElement('span');
+    message.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'btn icon';
+    dismiss.setAttribute('aria-label', 'Закрыть уведомление');
+    dismiss.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>';
+    const opener = document.activeElement;
+    dismiss.addEventListener('click', () => {
+      if (document.activeElement === dismiss) {
+        (opener?.isConnected && !stack.contains(opener) ? opener : document.getElementById('main-content')).focus();
+      }
+      item.remove();
+    });
+    item.append(message, dismiss);
+    stack.append(item);
+    message.textContent = text;
+  }
+  window.OperatorUI = { api, newRequestId, setBusy, message, dialog, conflict, tabs, selection, updateBulk, toast };
 
   const toggle = document.getElementById('nav-toggle');
   const nav = document.getElementById('app-nav');
   if (!toggle || !nav) return;
+  toggle.hidden = false;
   function closeNav(restoreFocus = false) {
-    nav.classList.remove('is-open'); toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-expanded', 'false');
     if (restoreFocus) toggle.focus();
   }
   toggle.addEventListener('click', () => {
-    const open = toggle.getAttribute('aria-expanded') !== 'true';
-    toggle.setAttribute('aria-expanded', String(open)); nav.classList.toggle('is-open', open);
+    toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && nav.classList.contains('is-open')) closeNav(true);
+    if (event.defaultPrevented || event.key !== 'Escape') return;
+    const hint = event.target.closest('.hint:not(.is-dismissed)') || document.querySelector('.hint:hover:not(.is-dismissed)');
+    if (hint) hint.classList.add('is-dismissed');
+    else if (toggle.getAttribute('aria-expanded') === 'true') closeNav(true);
+  });
+  document.addEventListener('focusout', (event) => {
+    event.target.closest('.hint')?.classList.remove('is-dismissed');
+  });
+  document.addEventListener('pointerover', (event) => {
+    const hint = event.target.closest('.hint');
+    if (hint && !hint.contains(event.relatedTarget)) hint.classList.remove('is-dismissed');
   });
   document.addEventListener('click', (event) => {
-    if (!nav.contains(event.target) && !toggle.contains(event.target)) closeNav();
+    if (toggle.getAttribute('aria-expanded') === 'true' && !nav.contains(event.target) && !toggle.contains(event.target)) {
+      closeNav(nav.contains(document.activeElement));
+    }
   });
-  nav.addEventListener('click', (event) => { if (event.target.closest('a')) closeNav(); });
-  matchMedia('(min-width: 1025px)').addEventListener('change', () => closeNav());
+  matchMedia('(min-width: 961px)').addEventListener('change', ({ matches }) => {
+    if (!matches && nav.contains(document.activeElement)) {
+      toggle.setAttribute('aria-expanded', 'true');
+    } else {
+      closeNav();
+      if (matches && document.activeElement === toggle) nav.querySelector('[aria-current]')?.focus();
+    }
+  });
 })();

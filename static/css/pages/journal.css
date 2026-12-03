@@ -1,0 +1,31 @@
+.attendance-evidence { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.attendance-evidence figure { margin: 0; min-width: 0; }
+.attendance-evidence figcaption { font-size: 14px; font-weight: 500; margin-bottom: 8px; }
+.attendance-evidence img { display: block; width: 100%; max-height: 360px; object-fit: contain; background: var(--md-surface-container-low); border-radius: 12px; }
+.attendance-evidence-image { position: relative; overflow: hidden; border-radius: 12px; }
+
+/* Reserve the same media space while a journal image is loading or expired. */
+.visit-thumbnail { min-inline-size: 10rem; }
+.visit-thumbnail-frame {
+  inline-size: 96px; block-size: 120px; display: grid; place-items: center;
+  background: var(--md-surface); border: 1px solid var(--md-outline-variant); border-radius: 4px;
+}
+.visit-thumbnail-frame a, .visit-thumbnail-frame img {
+  display: block; inline-size: 96px; block-size: 120px; object-fit: contain;
+}
+.visit-thumbnail-status { margin-block-start: 6px; line-height: 1.35; }
+.visit-thumbnail-retry { display: block; margin-block-start: 6px; white-space: normal; }
+
+/* Journal decisions, recognition samples and accounting remain separate actions. */
+#visit-detail [hidden] { display: none !important; }
+#visit-detail .panel > p { max-width: 75ch; }
+#visit-detail .plain-fieldset { display: grid; gap: 16px; min-width: 0; }
+#visit-detail .field input, #visit-detail .field select, #visit-detail .field textarea { min-width: 0; width: 100%; }
+#visit-detail .btn { max-width: 100%; white-space: normal; }
+#visit-detail .form-actions { flex-wrap: wrap; }
+#visit-detail .setup-check { white-space: normal; line-height: 1.5; align-items: start; }
+#visit-detail details { margin-block: 20px; }
+#visit-detail summary { cursor: pointer; padding-block: 12px; }
+#visit-detail .attendance-audit p { overflow-wrap: anywhere; }
+
+@media (max-width: 650px) { .attendance-evidence { grid-template-columns: minmax(0, 1fr); } }

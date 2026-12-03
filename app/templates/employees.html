@@ -1,14 +1,13 @@
 {% extends "base.html" %}
 {% set active_page = 'employees' %}
 {% block title %}Сотрудники{% endblock %}
+{% block page_title %}Сотрудники <span id="employee-count" class="heading-count"></span>{% endblock %}
+{% block page_actions %}<a id="btn-add" class="btn primary" href="/employees/new">Добавить сотрудника</a>{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/employees.css">{% endblock %}
 {% block content %}
-  <main class="container employee-workspace">
-    <div class="page-heading">
-      <div><h1>Сотрудники <span id="employee-count" class="heading-count"></span></h1><p class="muted">Карточки, фотографии для распознавания и рабочие места.</p></div>
-      <a id="btn-add" class="btn primary" href="/employees/new">Добавить сотрудника</a>
-    </div>
+  <div class="container employee-workspace">
     <section class="panel" aria-label="Список сотрудников">
-      <form id="employee-filters" class="employee-filters" role="search">
+      <form id="employee-filters" class="filters employee-filters" role="search">
         <label class="field">Поиск
           <input id="employee-search" type="search" placeholder="Фамилия, имя или внешний ID" autocomplete="off">
         </label>
@@ -35,7 +34,7 @@
         <button id="clear-filters" type="button" class="btn" hidden>Сбросить фильтры</button>
       </div>
     </section>
-  </main>
+  </div>
   <dialog id="delete-dialog" class="modal" aria-labelledby="delete-title" aria-describedby="delete-description">
     <h2 id="delete-title">Удалить сотрудника?</h2>
     <p id="delete-description"></p>

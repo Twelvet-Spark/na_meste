@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 2,
+  "title": "Дизайн-система «На месте»",
+  "extensions": {
+    "breakpoints": [{ "name": "compact-navigation", "value": "960px" }, { "name": "narrow-controls", "value": "640px" }],
+    "motion": [{ "name": "control-state", "value": "150ms", "purpose": "Только смена фона и границы кнопки; без анимации при reduced motion." }]
+  },
+  "components": [
+    { "name": "Основная кнопка", "kind": "button", "refersTo": "button-primary", "html": "<button class=\"ds-primary\">Сохранить</button>", "css": ".ds-primary{min-height:36px;padding:6px 12px;border:1px solid var(--md-primary,#1354a0);border-radius:6px;background:var(--md-primary,#1354a0);color:#fff;font:600 13px/1.35 Segoe UI,system-ui,sans-serif}.ds-primary:hover{background:#124a8c}.ds-primary:focus-visible{outline:2px solid #1354a0;outline-offset:2px}" },
+    { "name": "Вторичная кнопка", "kind": "button", "refersTo": "button-secondary", "html": "<button class=\"ds-secondary\">Обновить</button>", "css": ".ds-secondary{min-height:36px;padding:6px 12px;border:1px solid #6f8197;border-radius:6px;background:#fff;color:#17253a;font:600 13px/1.35 Segoe UI,system-ui,sans-serif}.ds-secondary:hover{background:#f1f4f8}.ds-secondary:focus-visible{outline:2px solid #1354a0;outline-offset:2px}" },
+    { "name": "Поле ввода", "kind": "input", "refersTo": "text-field", "html": "<label class=\"ds-field\">Название<input type=\"text\" value=\"Проходная\"></label>", "css": ".ds-field{font:600 13px Segoe UI,system-ui,sans-serif;color:#4b5b70}.ds-field input{display:block;margin-top:4px;min-height:36px;padding:0 8px;border:1px solid #6f8197;border-radius:6px;background:#fff;color:#17253a;font:400 15px Segoe UI,system-ui,sans-serif}.ds-field input:focus-visible{outline:2px solid #1354a0;outline-offset:2px}" },
+    { "name": "Текущий раздел", "kind": "nav", "html": "<a class=\"ds-nav\" aria-current=\"page\" href=\"#\">Камеры</a>", "css": ".ds-nav{display:inline-flex;align-items:center;min-height:36px;padding:0 12px;border-radius:6px;color:#123c70;background:#e0edfc;text-decoration:none;font:600 15px Segoe UI,system-ui,sans-serif}.ds-nav:focus-visible{outline:2px solid #1354a0;outline-offset:2px}" },
+    { "name": "Работающий поток", "kind": "chip", "refersTo": "status-online", "html": "<span class=\"ds-status\">Онлайн</span>", "css": ".ds-status{display:inline-block;padding:2px 8px;border-radius:6px;background:#e2f2e7;color:#195a34;font:600 13px/1.5 Segoe UI,system-ui,sans-serif}" },
+    { "name": "Плитка", "kind": "card", "refersTo": "card", "html": "<article class=\"ds-card\"><strong>Проходная</strong><p>Камера 001</p></article>", "css": ".ds-card{padding:12px;background:#fff;border:1px solid #cdd7e3;border-radius:10px;color:#17253a;font:15px/1.5 Segoe UI,system-ui,sans-serif}.ds-card p{margin:4px 0 0;color:#4b5b70}" }
+  ],
+  "narrative": {
+    "northStar": "Плотная рабочая ведомость",
+    "overview": "Семь разделов в одной короткой полосе. В каждом разделе один заголовок; основные действия справа."
+  }
+}

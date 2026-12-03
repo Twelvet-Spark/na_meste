@@ -1,10 +1,13 @@
 {% extends "base.html" %}
 {% set active_page = 'presence' %}
+{% set heading_id = 'attendance-title' %}
 {% block title %}Рабочее время{% endblock %}
+{% block page_title %}Рабочее время{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/presence.css">{% endblock %}
 {% block content %}
-<main class="container wide attendance-workspace">
+<div class="container attendance-workspace">
   <section class="panel" aria-labelledby="attendance-title">
-    <div class="panel-head"><h1 id="attendance-title">Рабочее время</h1><span class="muted" id="workplace-zone"></span></div>
+    <span class="muted" id="workplace-zone"></span>
     <p id="work-explainer" class="muted">Загрузка настроек учёта времени…</p>
     <p id="time-status" class="muted" aria-live="polite"></p>
     <div id="status-error" class="test-result err" role="alert" hidden></div>
@@ -19,7 +22,7 @@
   <section class="panel attendance-tabpanel" id="panel-now" role="tabpanel" aria-labelledby="tab-now">
     <div class="panel-head"><h2>Сейчас на месте</h2><span id="active-summary" class="muted"></span></div>
     <div id="active-error" class="test-result err" role="alert" hidden></div>
-    <div class="table-wrap"><table class="table"><thead><tr><th>Сотрудник</th><th>На месте с</th><th>Последний раз</th><th>Где</th><th>Сегодня</th></tr></thead><tbody id="active-rows"></tbody></table></div>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Список сотрудников на месте"><table class="table"><thead><tr><th>Сотрудник</th><th>На месте с</th><th>Последний раз</th><th>Где</th><th>Сегодня</th></tr></thead><tbody id="active-rows"></tbody></table></div>
     <p id="active-empty" class="empty" hidden>Сейчас никого не видно</p>
   </section>
 
@@ -37,10 +40,10 @@
     </form>
     <p class="muted small">Рабочее место отбирает сотрудников; в отчёт входят все их посчитанные часы. Excel: сотрудник в строке, даты в столбцах и итог. Текущий день — предварительный.</p>
     <div id="report-error" class="test-result err" role="alert" hidden></div>
-    <p id="report-summary" class="muted" role="status">Выберите период — до 366 дней.</p>
+    <p id="report-summary" class="muted" role="status">Выберите период для отчёта.</p>
     <div id="report-results"></div>
   </section>
   <p class="attendance-help muted">Доступ — только localhost, доверенная локальная сеть или VPN. Не публикуйте эти страницы и API в интернете: учётных записей и аутентификации нет.</p>
-</main>
+</div>
 {% endblock %}
 {% block scripts %}<script src="/static/js/presence.js"></script>{% endblock %}

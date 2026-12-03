@@ -1,12 +1,11 @@
 {% extends "base.html" %}
 {% set active_page = 'settings' %}
 {% block title %}Настройки — На месте{% endblock %}
+{% block page_title %}Настройки{% endblock %}
+{% block page_actions %}<a class="btn" href="/debug">Открыть диагностику</a>{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/settings.css">{% endblock %}
 {% block content %}
-<main class="container settings-workspace">
-  <header class="page-heading">
-    <div><h1>Настройки</h1><p class="muted">Изменения применяются при сохранении, без перезапуска сервера.</p></div>
-    <a class="btn" href="/debug">Открыть диагностику</a>
-  </header>
+<div class="container settings-workspace">
   <section class="panel" aria-labelledby="runtime-heading">
     <div class="panel-head"><h2 id="runtime-heading">Состояние AI</h2><button type="button" class="btn" id="runtime-refresh">Обновить состояние AI</button></div>
     <p id="runtime-status" class="muted small" role="status">Загрузка состояния…</p>
@@ -99,11 +98,11 @@
     <p id="workplace-status" class="form-status" role="status" aria-live="polite">Загрузка рабочих мест…</p>
     <button type="button" class="btn" id="workplace-retry" hidden>Повторить загрузку рабочих мест</button>
   </section>
-  <dialog id="token-clear-dialog" class="modal">
-    <h2>Очистить токен Telegram?</h2><p>После сохранения уведомления прекратятся, если новый токен не задан.</p>
+  <dialog id="token-clear-dialog" class="modal" aria-labelledby="token-clear-heading">
+    <h2 id="token-clear-heading">Очистить токен Telegram?</h2><p>После сохранения уведомления прекратятся, если новый токен не задан.</p>
     <div class="form-actions"><button class="btn" type="button" data-dialog-cancel>Отмена</button><button class="btn primary" type="button" id="token-clear-confirm">Добавить очистку в черновик</button></div>
   </dialog>
-  <dialog id="workplace-dialog" class="modal">
+  <dialog id="workplace-dialog" class="modal" aria-labelledby="workplace-dialog-heading">
     <h2 id="workplace-dialog-heading">Рабочее место</h2>
     <form id="workplace-form"><label class="field" for="workplace-name">Название<input id="workplace-name" maxlength="150" required autofocus></label>
       <label class="setup-check"><input id="workplace-active" type="checkbox" checked><span>Активное — доступно для новых назначений сотрудникам</span></label>
@@ -111,6 +110,6 @@
       <div class="form-actions"><button class="btn" type="button" data-dialog-cancel>Отмена</button><button class="btn primary" type="submit">Сохранить рабочее место</button></div>
     </form>
   </dialog>
-</main>
+</div>
 {% endblock %}
 {% block scripts %}<script src="/static/js/settings.js"></script><script src="/static/js/setup_transfer.js"></script>{% endblock %}

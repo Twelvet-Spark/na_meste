@@ -200,6 +200,7 @@
     try {
       const result = await json(editing ? `/api/cameras/${editing.id}` : '/api/cameras/batch', payload, editing ? 'PUT' : 'POST');
       busy = false; ui.setBusy(form, false); controller.close();
+      ui.toast(editing ? 'Подключение камеры сохранено.' : 'Камеры добавлены.', { tone: 'success' });
       window.dispatchEvent(new CustomEvent('cameras-changed', { detail: result }));
     } catch (error) {
       ui.message(message, `Сохранение не подтверждено. ${error.message} Черновик сохранён в этом окне.`, 'error');

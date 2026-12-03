@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 {% set active_page = 'employees' %}
 {% block title %}Новый сотрудник{% endblock %}
+{% block page_title %}Новый сотрудник{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/employees.css">{% endblock %}
 {% block content %}
-  <main class="container employee-workspace">
+  <div class="container employee-workspace">
     <a class="back-link" href="/employees">К списку сотрудников</a>
-    <div class="page-heading"><div><h1>Новый сотрудник</h1><p class="muted">Данные и фотографии сохранятся вместе — только если весь набор пройдёт проверку.</p></div></div>
     <form id="employee-form" class="employee-create-layout" data-employee-create autocomplete="off">
       <section class="panel" aria-labelledby="data-title">
         <h2 id="data-title">Данные</h2>
@@ -45,7 +46,7 @@
         <div class="form-actions"><a class="btn ghost" href="/employees">К списку</a><button type="submit" class="btn primary">Создать сотрудника</button></div>
       </div>
     </form>
-  </main>
+  </div>
   <dialog id="workplace-dialog" class="modal" aria-labelledby="workplace-title">
     <h2 id="workplace-title">Новое рабочее место</h2>
     <form id="workplace-form">

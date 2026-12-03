@@ -4,35 +4,38 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Мониторинг{% endblock %}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/css/style.css">
+  {% block page_styles %}{% endblock %}
 </head>
 <body>
   <a class="skip-link" href="#main-content">Перейти к содержимому</a>
   <header class="topbar">
-    <a class="mobile-brand" href="/">На месте</a>
-    <button id="nav-toggle" type="button" class="btn nav-toggle" aria-expanded="false" aria-controls="app-nav">Меню</button>
-    <nav id="app-nav" class="nav" aria-label="Основная навигация">
+    <div class="topbar-inner">
       <a class="app-brand" href="/">На месте</a>
-      <a href="/" class="nav-link {{ 'active' if active_page == 'cameras' else '' }}"{% if active_page == 'cameras' %} aria-current="page"{% endif %}>Камеры</a>
-      <a href="/employees" class="nav-link {{ 'active' if active_page == 'employees' else '' }}"{% if active_page == 'employees' %} aria-current="page"{% endif %}>Сотрудники</a>
-      <a href="/presence" class="nav-link {{ 'active' if active_page == 'presence' else '' }}"{% if active_page == 'presence' %} aria-current="page"{% endif %}>Рабочее время</a>
-      <a href="/recordings" class="nav-link {{ 'active' if active_page == 'recordings' else '' }}"{% if active_page == 'recordings' %} aria-current="page"{% endif %}>Записи</a>
-      <a href="/settings" class="nav-link {{ 'active' if active_page == 'settings' else '' }}"{% if active_page == 'settings' %} aria-current="page"{% endif %}>Настройки</a>
-      <a href="/debug" class="nav-link {{ 'active' if active_page == 'debug' else '' }}"{% if active_page == 'debug' %} aria-current="page"{% endif %}>Диагностика</a>
-      <div class="nav-secondary">
-        <a href="/global" class="nav-link {{ 'active' if active_page == 'global' else '' }}"{% if active_page == 'global' %} aria-current="page"{% endif %}>Журнал людей</a>
-      </div>
-    </nav>
-    <div class="topbar-right">
-      {% block topbar_right %}{% endblock %}
+      <button id="nav-toggle" type="button" class="btn nav-toggle" aria-expanded="false" aria-controls="app-nav" hidden>
+        Разделы
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+      </button>
+      <nav id="app-nav" class="nav" aria-label="Основная навигация">
+        {% for key, url, label in (
+          ('cameras', '/', 'Камеры'), ('presence', '/presence', 'Рабочее время'),
+          ('global', '/global', 'Журнал'), ('employees', '/employees', 'Сотрудники'),
+          ('recordings', '/recordings', 'Записи'), ('settings', '/settings', 'Настройки'),
+          ('debug', '/debug', 'Диагностика')) %}
+        <a href="{{ url }}" class="nav-link"{% if active_page == key %} aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </nav>
     </div>
   </header>
-  <div id="main-content" class="app-content" tabindex="-1">
+  <div id="connection-status" role="status" class="connection-status"></div>
+  <main id="main-content" class="app-content" tabindex="-1">
+    <header class="page-heading">
+      <h1{% if heading_id %} id="{{ heading_id }}"{% endif %}>{% block page_title %}Мониторинг{% endblock %}</h1>
+      <div class="page-actions">{% block page_actions %}{% endblock %}</div>
+    </header>
     {% block content %}{% endblock %}
-  </div>
+  </main>
+  <div id="toast-stack" class="toast-stack" aria-label="Уведомления"></div>
   <script src="/static/js/ui.js"></script>
   {% block scripts %}{% endblock %}
 </body>

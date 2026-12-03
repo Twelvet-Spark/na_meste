@@ -1,0 +1,9 @@
+.diagnostic-rows > article { padding-block: 16px; border-bottom: 1px solid var(--md-outline-variant); }
+.diagnostic-rows > article:last-child { border-bottom: 0; }
+.diagnostic-rows p { margin: 0; font-variant-numeric: tabular-nums; }
+.diagnostic-events { max-height: 600px; overflow-y: auto; margin: 0; padding-left: 28px; }
+.diagnostic-events li { padding-block: 12px; border-bottom: 1px solid var(--md-outline-variant); font-size: 14px; font-variant-numeric: tabular-nums; }
+
+.diagnostics-workspace h2 { margin: 0 0 16px; font-size: 1.25rem; }
+
+.diagnostic-reasons { padding-inline-start: 24px; }

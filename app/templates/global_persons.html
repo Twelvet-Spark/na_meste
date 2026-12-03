@@ -3,19 +3,26 @@
 
 {% block title %}Журнал людей{% endblock %}
 
-{% block topbar_right %}
-  <span id="summary" class="muted"></span>
+{% block page_title %}Журнал{% endblock %}
+{% block page_actions %}<span id="summary" class="muted"></span>{% endblock %}
+{% block page_styles %}
+  <link rel="stylesheet" href="/static/css/pages/presence.css">
+  <link rel="stylesheet" href="/static/css/pages/journal.css">
 {% endblock %}
 
 {% block content %}
-  <main class="container wide attendance-workspace">
-    <div class="page-heading">
-      <div><h1>Журнал людей</h1><p class="muted">Наблюдения людей на камерах, в том числе без распознанного лица. Это не записи рабочего времени.</p></div>
-      <a class="btn" href="/presence">Рабочее время</a>
-    </div>
+  <div class="container attendance-workspace">
     <section class="panel attendance-tabpanel" id="panel-visits">
-      <div class="panel-head"><h2>Наблюдения на камерах</h2><button class="btn" type="button" id="visits-refresh">Обновить список</button></div>
-      <p class="archive-notice muted">Одна запись — один принятый трек на одной камере. «Предварительное» означает, что пока было мало наблюдений. Изображения хранятся ограниченное время; данные наблюдения остаются.</p>
+      <div class="panel-head">
+        <h2>Наблюдения на камерах</h2>
+        <div class="page-actions">
+          <button class="btn" type="button" id="visits-refresh">Обновить список</button>
+          <span class="hint">
+            <button class="btn icon" type="button" aria-label="О наблюдениях" aria-describedby="visits-help">?</button>
+            <span id="visits-help" class="hint-text" role="tooltip">Одно наблюдение — один трек на одной камере. Снимки хранятся ограниченное время. Журнал не заменяет учёт рабочего времени.</span>
+          </span>
+        </div>
+      </div>
       <form id="visits-filters" class="attendance-filters">
         <label class="field">Камера<select id="visits-camera" name="camera_id"><option value="">Все камеры</option></select></label>
         <label class="field">Сотрудник<select id="visits-employee" name="employee_id"><option value="">Все сотрудники</option></select></label>
@@ -26,7 +33,7 @@
       </form>
       <p id="visits-filter-status" class="form-status" role="status" aria-live="polite"></p>
       <p id="visits-status" class="form-status" role="status" aria-live="polite">Загружаем наблюдения…</p>
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Список наблюдений">
+      <div class="table-wrap sticky-table" tabindex="0" role="region" aria-label="Список наблюдений">
         <table class="table" id="visits-table">
           <caption>Свежие наблюдения сверху. Время указано в UTC.</caption>
           <thead><tr><th>Наблюдение</th><th>Камера</th><th>Личность</th><th>Первое / последнее наблюдение</th><th>Длительность</th><th>Состояние / завершение</th><th>Снимок наблюдения</th></tr></thead>
@@ -34,12 +41,12 @@
         </table>
       </div>
       <p id="visits-empty" class="empty" hidden>Наблюдений по этим фильтрам нет. Проверьте выбранный период или настройки анализа камер.</p>
-      <div class="attendance-actions">
+      <div class="pagination">
         <button class="btn" type="button" id="visits-more" hidden>Показать ещё</button>
         <span id="visits-count" class="muted"></span>
       </div>
     </section>
-  </main>
+  </div>
 {% endblock %}
 
 {% block scripts %}

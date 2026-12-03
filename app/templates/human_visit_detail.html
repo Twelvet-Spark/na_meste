@@ -2,20 +2,21 @@
 {% set active_page = 'global' %}
 
 {% block title %}Наблюдение человека{% endblock %}
-{% block topbar_right %}<span class="muted">Журнал людей · проверка оператором</span>{% endblock %}
+{% block page_title %}Наблюдение человека{% endblock %}
+{% block page_actions %}<button class="btn" id="visit-refresh" type="button">Обновить данные и изображения</button>{% endblock %}
+{% block page_styles %}
+  <link rel="stylesheet" href="/static/css/pages/presence.css">
+  <link rel="stylesheet" href="/static/css/pages/journal.css">
+{% endblock %}
 
 {% block content %}
-  <main class="container wide global-archive attendance-workspace employee-workspace" id="visit-detail" data-visit-id="{{ visit_id }}">
+  <div class="container attendance-workspace" id="visit-detail" data-visit-id="{{ visit_id }}">
     <a class="back-link" href="/global">К журналу людей</a>
-    <div class="page-heading">
-      <div><h1>Наблюдение человека</h1><p class="muted">Один трек на одной камере. Неизвестный человек тоже остаётся в журнале.</p></div>
-      <button class="btn" id="visit-refresh" type="button">Обновить данные и изображения</button>
-    </div>
     <p id="visit-status" class="form-status" role="status" aria-live="polite">Загружаем наблюдение…</p>
     <section class="panel" aria-labelledby="visit-info-title">
       <div class="panel-head"><h2 id="visit-info-title">Сведения</h2><span id="visit-state" class="status"></span></div>
       <dl class="attendance-facts" id="visit-facts"></dl>
-      <p class="archive-notice muted">Наблюдение не является рабочим временем. <a href="/presence">Перейти к рабочему времени</a>.</p>
+      <p class="muted">Наблюдение не является рабочим временем. <a href="/presence">Перейти к рабочему времени</a>.</p>
     </section>
     <section class="panel" aria-labelledby="visit-images-title">
       <div class="panel-head"><h2 id="visit-images-title">Сохранённые изображения</h2><span class="muted">После срока хранения остаются только данные</span></div>
@@ -38,7 +39,7 @@
       <p id="visit-events-status" class="form-status" role="status" aria-live="polite"></p>
       <ol id="visit-events" class="attendance-audit"></ol>
     </section>
-  </main>
+  </div>
 {% endblock %}
 
 {% block scripts %}

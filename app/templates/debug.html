@@ -1,11 +1,13 @@
 {% extends "base.html" %}
 {% set active_page = 'debug' %}
 {% block title %}Диагностика — На месте{% endblock %}
+{% block page_title %}Диагностика{% endblock %}
+{% block page_actions %}
+  <a class="btn" href="/settings">Настройки</a><a class="btn primary" href="/api/debug/export" download="operator-support.json">Скачать отчёт поддержки</a>
+{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/debug.css">{% endblock %}
 {% block content %}
-<main class="container diagnostics-workspace">
-  <header class="page-heading"><div><h1>Диагностика</h1><p class="muted">Состояние текущего запуска. Ошибка одного модуля не скрывает остальные. Секреты, адреса потоков и аргументы процессов не включаются в отчёт.</p></div>
-    <div class="form-actions"><a class="btn" href="/settings">Настройки</a><a class="btn primary" href="/api/debug/export" download="operator-support.json">Скачать отчёт поддержки</a></div>
-  </header>
+<div class="container diagnostics-workspace">
   <div class="directory-summary"><p id="debug-updated" class="muted small" role="status" aria-live="polite">Загрузка состояния…</p><button type="button" id="debug-refresh" class="btn">Обновить сейчас</button></div>
   <p id="debug-error" class="form-status" role="status" aria-live="polite"></p>
   <section class="panel" aria-labelledby="debug-attendance-heading"><h2 id="debug-attendance-heading">Учёт рабочего времени</h2>
@@ -33,6 +35,6 @@
     <p id="debug-events-status" class="muted" role="status" aria-live="polite">Загрузка…</p>
     <ol id="debug-events" class="diagnostic-events"></ol>
   </section>
-</main>
+</div>
 {% endblock %}
 {% block scripts %}<script src="/static/js/debug.js"></script>{% endblock %}

@@ -1,0 +1,87 @@
+/* Camera page: overview grid, tab panels and the camera control form. */
+.bbox-label[href] { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.camera-fields { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; }
+.camera-fields > .field { flex: 1 1 180px; min-width: 0; }
+.camera-section { border: 1px solid var(--md-outline-variant); border-radius: 12px; padding: 14px; margin: 24px 0; min-width: 0; }
+.camera-section legend { padding-inline: 6px; font-weight: 500; }
+.camera-overview { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 24px; align-items: start; min-width: 0; }
+.camera-tab-panel { grid-column: 1 / -1; display: grid; gap: 24px; min-width: 0; }
+#camera-tabs { margin-top: 20px; }
+#camera-controls .camera-section { margin-block: 24px; }
+#camera-controls .checkbox-field { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
+#camera-controls input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--md-primary); }
+#camera-controls :is(input, select, button):focus-visible { outline: 2px solid var(--md-primary); outline-offset: 3px; }
+#camera-controls .field input::placeholder { color: var(--md-on-surface-variant); opacity: 1; }
+#camera-controls :is(input, select):disabled { cursor: not-allowed; }
+#camera-controls-message { min-height: 1.5em; margin-bottom: 0; }
+@media (max-width: 850px) {
+  .camera-overview { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #camera-controls :is(input, select, button) { transition: none; }
+}
+
+
+.view { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 24px; }
+
+.video-panel {
+  background: #141218;
+  border: none;
+  border-radius: 24px;
+  overflow: hidden;
+  position: relative;
+  min-height: 320px;
+  box-shadow: var(--shadow-sm);
+}
+.video-panel img { display: block; width: 100%; height: auto; }
+.video-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #E6E0E9;
+  font-size: 16px;
+  background: rgba(20, 18, 24, 0.82);
+}
+.video-overlay[hidden] { display: none; }
+
+.stats { margin: 12px 0; }
+.stats > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+.stats > div:last-child { border-bottom: none; }
+.stats dt { color: var(--md-on-surface-variant); font-size: 13px; }
+.stats dd { margin: 0; font-size: 14px; font-weight: 500; text-align: right; }
+#status-badge { display: inline-block; margin-bottom: 8px; }
+
+.camera-section-panel { grid-column: 1 / -1; min-width: 0; }
+.camera-section-panel > p { max-width: 75ch; }
+.calibration-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+
+.camera-page-heading { grid-column: 1 / -1; }
+.camera-page-heading p { margin-bottom: 0; overflow-wrap: anywhere; }
+.camera-workspace .stats dd { min-width: 0; overflow-wrap: anywhere; }
+.camera-workspace #camera-live, .camera-workspace #camera-recording { scroll-margin-top: 110px; }
+
+.camera-sample { grid-column: 1 / -1; min-width: 0; }
+.camera-sample p { max-width: 85ch; }
+.camera-sample .btn { white-space: normal; max-width: 100%; }
+.camera-sample .setup-check { white-space: normal; line-height: 1.5; }
+.crop-stage { position: relative; max-width: 100%; touch-action: none; cursor: crosshair; }
+.crop-stage img { display: block; width: 100%; height: auto; user-select: none; }
+.crop-stage svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.crop-stage rect { fill: none; stroke: var(--md-primary); stroke-width: .003; }
+.crop-bounds { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+.crop-bounds input, .camera-sample select { min-width: 0; width: 100%; }
+.crop-result { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; margin-block: 16px; }
+.crop-result canvas { max-width: 256px; max-height: 256px; width: auto; height: auto; border: 1px solid var(--md-outline-variant); }
+@media (max-width: 650px) {
+  .crop-bounds { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .camera-sample .form-actions { flex-wrap: wrap; }
+}
+@media (max-width: 960px) { .view { grid-template-columns: minmax(0, 1fr); } }

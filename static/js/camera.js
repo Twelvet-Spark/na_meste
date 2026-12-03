@@ -54,8 +54,11 @@ function showCamera(cam) {
   $('camera-title').textContent = cam.name;
   $('camera-connection').textContent = `${cam.nvr_host} · канал ${cam.channel} · ${cam.stream_type === 'sub' ? 'дополнительный' : 'основной'} поток`;
   const status = cam.status || 'OFFLINE', badge = $('status-badge');
-  badge.textContent = status; badge.className = 'status ' + status.toLowerCase();
-  $('st-status').textContent = status;
+  const labels = { ONLINE: 'Онлайн', OFFLINE: 'Офлайн', CONNECTING: 'Подключение', RECONNECTING: 'Переподключение', ERROR: 'Ошибка' };
+  const statusLabel = cam.enabled ? labels[status] || 'Неизвестно' : 'Камера отключена';
+  badge.textContent = statusLabel;
+  badge.className = `status ${cam.enabled && Object.hasOwn(labels, status) ? status.toLowerCase() : 'offline'}`;
+  $('st-status').textContent = statusLabel;
   $('st-people').textContent = String(cam.people_count ?? 0);
   $('st-known').textContent = String(cam.known_count ?? 0);
   $('st-unknown').textContent = String(cam.unknown_count ?? 0);
@@ -65,7 +68,9 @@ function showCamera(cam) {
   $('st-reconnects').textContent = cam.reconnect_count ?? '—';
   $('st-lastframe').textContent = cam.seconds_since_last_frame != null ? `${cam.seconds_since_last_frame} сек назад` : '—';
   $('st-error').textContent = cam.error || '—';
-  $('video-overlay').hidden = true;
+  const overlay = $('video-overlay');
+  overlay.textContent = !cam.enabled ? 'Камера отключена' : 'Живое видео недоступно';
+  overlay.hidden = cam.enabled && status === 'ONLINE';
   renderControls();
   window.dispatchEvent(new CustomEvent('camera-state', {detail: cam}));
 }
