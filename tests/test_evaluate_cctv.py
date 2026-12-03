@@ -127,10 +127,11 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(EvaluationError):
             load_manifest(self.path)
 
-    def test_scene_data_is_not_silently_ignored_by_step_one(self):
+    def test_legacy_scene_calibrations_key_is_accepted_and_ignored(self):
         self.document["scene_calibrations"] = [{"width_m": 4}]
-        with self.assertRaises(EvaluationError):
-            self.save()
+        self.save()
+        self.document.pop("scene_calibrations")
+        self.save()
 
     def test_rejects_degenerate_boxes_duplicate_labels_and_nonboolean_flags(self):
         original = self.annotations()
@@ -515,26 +516,6 @@ class ConcurrentEvidenceTests(unittest.TestCase):
             dict(started_mono=89, completed_mono=92)], 0, 90)
         self.assertEqual(report["overlapping_analyses"], 1)
         self.assertAlmostEqual(report["cameras"][0]["p95_completion_age_seconds"], .6)
-
-    def test_scene_prompts_are_explicit_clip_bound_and_normalized(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            clip = root / "clip.mkv"
-            clip.write_bytes(b"local fixture")
-            source = runner.Clip(clip, "view", 0, None, None)
-            manifest = runner.Manifest(root / "manifest.json", (source,), (), ())
-            probes = {clip: ClipProbe(1920, 1080, 15, 60, "fixture")}
-            path = root / "prompts.json"
-            prompt = dict(clip_path="clip.mkv", source_camera_key="view", time_seconds=20,
-                          kind="floor", positive_points=[[.2, .8]], negative_points=[], box=None)
-            path.write_text(json.dumps(dict(version=1, prompts=[prompt])), encoding="utf-8")
-            result = runner.load_scene_prompts(path, manifest, probes)
-            self.assertEqual(result[0]["clip_path"], clip)
-            for change in (dict(time_seconds=60), dict(positive_points=[[1.1, .5]]),
-                           dict(source_camera_key="unreviewed-view"), dict(kind="automatic-floor")):
-                path.write_text(json.dumps(dict(version=1, prompts=[{**prompt, **change}])), encoding="utf-8")
-                with self.assertRaises(EvaluationError):
-                    runner.load_scene_prompts(path, manifest, probes)
 
 
 class ReplayTests(unittest.TestCase):

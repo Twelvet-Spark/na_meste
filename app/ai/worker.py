@@ -171,17 +171,13 @@ class _TrackIdentity:
 _GALLERY_LOST = frozenset({"GALLERY_CHANGED", "GALLERY_UNAVAILABLE"})
 
 
-def loaded_providers(*, detector=None, live=None, enroll=None, scene=None, scene_detector=None):
-    """Actual resident sessions only; optional CPU scene work is separate."""
+def loaded_providers(*, detector=None, live=None, enroll=None):
+    """Actual resident sessions only."""
     result = {"person_detection": list(detector.session.get_providers()) if detector is not None else []}
     for prefix, face in (("live_face", live), ("enroll_face", enroll)):
         providers = face.providers() if face is not None else {}
         for kind in ("detection", "recognition"):
             result[f"{prefix}_{kind}"] = list(providers.get(kind, ()))
-    providers = scene.providers() if scene is not None else {}
-    for kind in ("encoder", "decoder"):
-        result[f"scene_{kind}"] = list(providers.get(kind, ()))
-    result["scene_detector"] = list(scene_detector.session.get_providers()) if scene_detector is not None else []
     return result
 
 

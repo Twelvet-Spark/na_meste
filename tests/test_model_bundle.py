@@ -190,7 +190,7 @@ def expect_error(operation, code="MODEL_CONTRACT_INVALID", component=None):
 def isolated(bundle, component, status):
     assert bundle.component_status == {
         key: status if key == component else "READY"
-        for key in ("person", "face_detection", "face_recognition", "scene", "scene_detector")
+        for key in ("person", "face_detection", "face_recognition")
     }, bundle.component_status
     expect_error(lambda: bundle.require(component), status, component)
     for key in bundle.component_status:
@@ -220,42 +220,18 @@ def converted_auraface_retains_source_and_exporter_provenance():
 
 
 @test
-def valid_graphs_expose_exact_paths_metadata_and_scene_encoder():
+def valid_graphs_expose_exact_paths_and_metadata():
     with tempfile.TemporaryDirectory() as temporary:
         fixture = BundleFixture(Path(temporary))
         bundle = fixture.load()
-        assert set(bundle.component_paths) == set(fixture.specifications) - {"body"}
+        assert set(bundle.component_paths) == {"person", "face_detection", "face_recognition"}
         assert all(status == "READY" for status in bundle.component_status.values())
-        assert bundle.require("scene") == fixture.asset("scene_encoder").resolve()
         assert bundle.require("face_recognition") == fixture.asset("face_recognition").resolve()
         assert bundle.alignment_id == "arcface-5pt-112-v1"
         assert bundle.metadata == fixture.document
         assert len(bundle.bundle_id) == len(bundle.face_model_id) == 64
         int(bundle.bundle_id, 16)
         int(bundle.face_model_id, 16)
-        expect_error(lambda: bundle.require("scene_decoder"), component="scene_decoder")
-
-@test
-def optional_scene_detector_can_be_absent_without_changing_existing_bundle_identity():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        del fixture.document["components"]["scene_detector"]
-        bundle = fixture.load()
-        assert bundle.component_status["scene_detector"] == "NOT_INSTALLED"
-        assert all(status == "READY" for key, status in bundle.component_status.items() if key != "scene_detector")
-        expect_error(lambda: bundle.require("scene_detector"), "MODEL_COMPONENT_MISSING", "scene_detector")
-        identity = subject._identifier(fixture.document, fixture.document["components"])
-        assert bundle.bundle_id == identity
-
-
-@test
-def declared_scene_detector_rejects_wrong_output_shapes():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        outputs = [tensor("logits", [1, 3600, 19]), tensor("boxes", [1, 3600, 4])]
-        fixture.file("scene_detector")["outputs"] = outputs
-        fixture.replace_graph("scene_detector", outputs=outputs)
-        isolated(fixture.load(), "scene_detector", "MODEL_CONTRACT_INVALID")
 
 
 @test
@@ -271,14 +247,6 @@ def absent_assets_remain_declared_and_isolated():
         assert (bundle.bundle_id, bundle.face_model_id) == (original.bundle_id, original.face_model_id)
         for component in bundle.component_status:
             expect_error(lambda: bundle.require(component), "MODEL_MISSING", component)
-
-
-@test
-def one_missing_scene_half_does_not_disable_other_models():
-    with tempfile.TemporaryDirectory() as temporary:
-        fixture = BundleFixture(Path(temporary))
-        fixture.asset("scene_decoder").unlink()
-        isolated(fixture.load(), "scene", "MODEL_MISSING")
 
 
 @test
@@ -304,9 +272,6 @@ def manifest_cannot_lie_about_known_shapes_dtypes_or_names():
         ("face_recognition", "inputs", 0, "shape", ["N", 3, 224, 224]),
         ("face_detection", "outputs", 0, "name", "missing_cls_8"),
         ("face_detection", "outputs", 3, "shape", [1, "cells_8", 8]),
-        ("scene_encoder", "inputs", 0, "shape", [1, 3, 512, 512]),
-        ("scene_decoder", "inputs", 3, "shape", [1, 1, 128, 128]),
-        ("scene_decoder", "outputs", 1, "shape", [1, 1]),
     ]
     with tempfile.TemporaryDirectory() as temporary:
         for index, (key, direction, position, field, value) in enumerate(mutations):
@@ -315,8 +280,7 @@ def manifest_cannot_lie_about_known_shapes_dtypes_or_names():
             fixture = BundleFixture(root)
             fixture.file(key)[direction][position][field] = value
             fixture.replace_graph(key, fixture.file(key)["inputs"], fixture.file(key)["outputs"])
-            isolated(fixture.load(), "scene" if key.startswith("scene_") else key,
-                     "MODEL_CONTRACT_INVALID")
+            isolated(fixture.load(), key, "MODEL_CONTRACT_INVALID")
 
 
 @test
@@ -333,18 +297,13 @@ def batch_and_yunet_spatial_dimensions_must_be_dynamic():
 
 
 @test
-def official_dynamic_dfine_candidates_and_decoder_mask_dimensions_are_supported():
+def official_dynamic_dfine_candidate_dimensions_are_supported():
     with tempfile.TemporaryDirectory() as temporary:
         fixture = BundleFixture(Path(temporary))
         file = fixture.file("person")
         for output in file["outputs"]:
             output["shape"][1] = "official_topk"
         fixture.replace_graph("person", file["inputs"], file["outputs"])
-        decoder = fixture.file("scene_decoder")
-        for output in decoder["outputs"]:
-            output["shape"][0] = "exported_batch"
-            output["shape"][1] = "exported_masks"
-        fixture.replace_graph("scene_decoder", decoder["inputs"], decoder["outputs"])
         assert set(fixture.load().component_status.values()) == {"READY"}
         file["exporter_revision"] = f"{'3' * 40}:{'2' * 64}"
         isolated(fixture.load(), "person", "MODEL_CONTRACT_INVALID")
@@ -527,21 +486,28 @@ def unverified_external_tensor_files_are_never_loaded():
 
 
 @test
-def installed_body_model_is_retired_and_never_read_or_required():
+def installed_body_and_scene_models_are_retired_and_never_read_or_required():
     with tempfile.TemporaryDirectory() as temporary:
         fixture = BundleFixture(Path(temporary))
         reference = fixture.load()
-        assert "body" not in reference.component_status and "body" not in reference.component_paths
-        expect_error(lambda: reference.require("body"), "MODEL_CONTRACT_INVALID", "body")
-        # A missing, corrupt or unreadable OSNet file cannot affect any other component.
-        fixture.asset("body").write_bytes(b"not an ONNX model")
+        retired = ("body", "scene", "scene_detector")
+        for component in retired:
+            assert component not in reference.component_status and component not in reference.component_paths
+            expect_error(lambda: reference.require(component), "MODEL_CONTRACT_INVALID", component)
+        assert set(reference.component_paths) == {"person", "face_detection", "face_recognition"}
+        # A missing, corrupt or unreadable retired file cannot affect any other component.
+        keys = ("body", "scene_encoder", "scene_decoder", "scene_detector")
+        for key in keys:
+            fixture.asset(key).write_bytes(b"not an ONNX model")
         corrupt = fixture.load()
         assert set(corrupt.component_status.values()) == {"READY"}
         assert corrupt.bundle_id == reference.bundle_id and corrupt.face_model_id == reference.face_model_id
-        fixture.asset("body").unlink()
+        for key in keys:
+            fixture.asset(key).unlink()
         assert set(fixture.load().component_status.values()) == {"READY"}
-        # Bundles built without the retired component are equally valid.
-        del fixture.document["components"]["body"]
+        # Bundles built without the retired components are equally valid.
+        for component in retired:
+            del fixture.document["components"][component]
         assert all(status == "READY" for status in fixture.load().component_status.values())
 
 

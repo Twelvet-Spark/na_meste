@@ -563,7 +563,7 @@ def diagnostics():
 
 
 @test
-def test_journal_scene_diagnostics_never_export_tokens_images_or_raw_failure_text():
+def test_journal_diagnostics_never_export_tokens_images_or_raw_failure_text():
     with diagnostics() as f:
         raw = dict(state="JOURNAL_DEGRADED", error_code=URL, pending_commands=4,
                    pending_updates=float("nan"), pending_barriers=True,
@@ -571,22 +571,14 @@ def test_journal_scene_diagnostics_never_export_tokens_images_or_raw_failure_tex
                    pending_acknowledgements=1, accepting=False, writer_alive=True,
                    thumbnail=TOKEN, snapshot=COOKIE, visit_id=AUTH)
         f.app.state.human_journal = SimpleNamespace(health_snapshot=lambda: raw)
-        f.app.state.scene_segmenter = SimpleNamespace(last_inference_seconds=float("nan"))
-        f.app.state.scene_assistance = SimpleNamespace(health_snapshot=lambda: {
-            "running": 1, "queued": 1, "records": 2, "accepting": True, "worker_alive": True,
-            "snapshot": TOKEN, "job_id": COOKIE})
-        f.app.state.scene_error = URL
         view = f.client.json("GET", "/api/debug/status")
         no_secrets(view)
         assert view["journal"]["state"] == "JOURNAL_DEGRADED"
         assert view["journal"]["error_code"] == "JOURNAL_DEGRADED"
         assert view["journal"]["pending_commands"] == 4
         assert view["journal"]["pending_updates"] is None and view["journal"]["pending_barriers"] is None
-        assert view["scene"]["error_code"] == "SCENE_MODEL_UNAVAILABLE"
-        assert view["scene"]["last_inference_seconds"] is None
-        assert view["scene"]["running"] == 1 and view["scene"]["queued"] == 1
+        assert "scene" not in view
         assert not {"snapshot", "job_id", "thumbnail", "visit_id"} & view["journal"].keys()
-        assert not {"snapshot", "job_id"} & view["scene"].keys()
 
 
 @test
@@ -619,7 +611,7 @@ def test_diagnostics_reports_missing_models_without_constructing_sessions():
         assert models["bundle_id"] is None and models["face_model_id"] is None
         assert models["error_code"] == "MODEL_MISSING"
         assert models["component_status"] == {
-            key: "MODEL_MISSING" for key in ("person", "face_detection", "face_recognition", "scene")
+            key: "MODEL_MISSING" for key in ("person", "face_detection", "face_recognition")
         }
         assert models["gallery_migration"] is None
         assert models["legacy_model_settings_ignored"] == []
@@ -633,7 +625,7 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
         bundle = model_bundle_fixture()
         bundle.metadata["private_path"] = URL
         bundle.component_paths["person"] = Path(USERNAME) / PASSWORD
-        bundle.component_status.update(scene_detector=URL, scene="MODEL_HASH_MISMATCH", **{AUTH: COOKIE})
+        bundle.component_status.update(scene_detector=URL, scene=URL, **{AUTH: COOKIE})
         f.app.state.model_bundle = bundle
         f.app.state.gallery_migration = {
             "face_model_id": "b" * 64, "alignment_id": "arcface-5pt-112-v1",
@@ -650,7 +642,7 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
         models = view["models"]
         assert models["bundle_id"] == "a" * 64 and models["face_model_id"] == "b" * 64
         assert models["alignment_id"] == "arcface-5pt-112-v1"
-        assert models["component_status"]["scene"] == "MODEL_HASH_MISMATCH"
+        assert "scene" not in models["component_status"]
         assert models["error_code"] is None
         assert models["gallery_migration"] == {
             "face_model_id": "b" * 64, "alignment_id": "arcface-5pt-112-v1",
@@ -686,7 +678,7 @@ def test_model_failure_codes_remain_static_in_support_events():
     codes = ("MODEL_MISSING", "MODEL_HASH_MISMATCH", "MODEL_CONTRACT_INVALID",
              "FACE_MODEL_UNAVAILABLE", "GALLERY_UNAVAILABLE", "GALLERY_CHANGED",
              "JOURNAL_DEGRADED", "CAPACITY_DEGRADED", "DECODE_SOFTWARE_FALLBACK",
-             "SCENE_MODEL_UNAVAILABLE", "ENROLLMENT_BUSY")
+             "ENROLLMENT_BUSY")
     for code in codes:
         ring.emit(logging.LogRecord("app.ai", logging.WARNING, __file__, 1, code, (), None))
     assert [item["code"] for item in ring.export()["events"]] == list(codes)
@@ -824,8 +816,7 @@ def test_diagnostics_projects_scalar_allowlists_not_runtime_objects_or_raw_error
         view = f.client.json("GET", "/api/debug/status")
         no_secrets(view)
         assert view["ai"]["providers"]["person_detection"] == ["CPUExecutionProvider"]
-        assert view["ai"]["providers"]["scene_encoder"] == ["CPUExecutionProvider"]
-        assert view["ai"]["providers"]["scene_decoder"] == ["CPUExecutionProvider"]
+        assert not {"scene_encoder", "scene_decoder"} & view["ai"]["providers"].keys()
         camera = next(row for row in view["cameras"] if row["id"] == 1)
         assert camera["error"] == "STREAM_UNAVAILABLE"
         assert camera["current_fps"] is None

@@ -297,7 +297,6 @@
         ['Галерея лиц', model.gallery_current ? 'Актуальна' : 'Недоступна / устарела — лица не сопоставляются'],
         ['Миграция образцов', `Пересчитано: ${show(migration.faces_reencoded)}; нужны новые фото: ${show(migration.faces_need_reenrollment)}`],
         ['Журнал людей', journal.state === 'OK' ? 'Сохранение работает' : journal.state === 'JOURNAL_DEGRADED' ? 'Есть разрыв сохранения — полнота не гарантирована' : 'Состояние недоступно'],
-        ['Подсказки сцены', view.scene?.model_available ? 'Модель на CPU; контуры требуют проверки' : 'Модель недоступна; ручная разметка доступна'],
       ];
       $('runtime-facts').replaceChildren();
       for (const [label, value] of facts) {

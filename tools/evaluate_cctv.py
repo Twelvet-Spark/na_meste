@@ -5,12 +5,11 @@ CLI: python tools/evaluate_cctv.py --manifest PATH --copies N --duration SECONDS
 
 Manifest v1: {version:1, clips:[{path,source_camera_key,offset_seconds,
 annotations_path:null|path}], enrollments:[{subject_id,images:[path]}],
-identity_labels:[{source_camera_key,track_label,subject_id:null|string}],
-scene_calibrations:[]}. Paths are relative to the manifest, not the checkout.
+identity_labels:[{source_camera_key,track_label,subject_id:null|string}]}. Paths are
+relative to the manifest, not the checkout. A legacy scene_calibrations key is ignored.
 Annotations use the approved normalized-coordinate v1 format. Labels are anonymous
 unless an operator supplies verified enrollment-to-video labels; clustering is
-never identity ground truth. Nonempty scene_calibrations await the scene contract.
-Optional --scene-prompts reads private, explicitly reviewed visible-image prompts.
+never identity ground truth.
 
 The CLI bootstraps temporary settings before importing application modules, then
 runs the production AIWorker, presence recorder, journal and
@@ -55,7 +54,6 @@ INTEGRATION_NEEDS = (
     "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED",
     "DOOR_CROSSINGS_NOT_EXERCISED",
     "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED",
-    "SCENE_ASSISTANCE_CONCURRENT_IMPACT_NOT_EVALUATED",
     "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED",
     "DECODER_CPU_LOAD_NOT_MEASURED",
     "DERIVED_PREVIEW_NOT_EXERCISED",
@@ -279,12 +277,11 @@ def load_annotations(path: Path) -> dict:
 
 def load_manifest(path: str | Path) -> Manifest:
     path = local_path(path, Path.cwd())
-    document = _object(read_json(path), {"clips", "enrollments", "identity_labels", "scene_calibrations"}, {"version"})
+    document = _object(read_json(path), {"clips", "enrollments", "identity_labels"},
+                       {"version", "scene_calibrations"})
     version = document.get("version", 1)
     if type(version) is not int or version != 1:
         raise EvaluationError("MANIFEST_VERSION_INVALID")
-    if _list(document["scene_calibrations"], "SCENE_CALIBRATIONS_INVALID"):
-        raise EvaluationError("SCENE_CALIBRATION_REPLAY_REQUIRES_SCENE_INTEGRATION")
     clips = []
     tracks: dict[str, set[str]] = {}
     clip_keys = set()
@@ -1765,130 +1762,11 @@ class EnrollmentLoad(threading.Thread):
                     source="MANIFEST_PHOTOS" if self.images else "QUALITY_QUALIFIED_NATIVE_PERSON_CROP")
 
 
-def load_scene_prompts(path, manifest, probes):
-    if path is None:
-        return []
-    path = local_path(path, Path.cwd())
-    document = _object(read_json(path), {"version", "prompts"})
-    if type(document["version"]) is not int or document["version"] != 1:
-        raise EvaluationError("SCENE_PROMPT_VERSION_INVALID")
-    result = []
-    for item in _list(document["prompts"], "SCENE_PROMPTS_INVALID"):
-        _object(item, {"clip_path", "source_camera_key", "time_seconds", "kind",
-                       "positive_points", "negative_points", "box"})
-        clip_path = local_path(item["clip_path"], path.parent)
-        if not any(clip.path == clip_path and clip.source_camera_key == item["source_camera_key"] for clip in manifest.clips):
-            raise EvaluationError("SCENE_PROMPT_SOURCE_MISMATCH")
-        stamp = _number(item["time_seconds"], "SCENE_PROMPT_TIME_INVALID")
-        if stamp >= probes[clip_path].duration_seconds or item["kind"] not in ("floor", "object"):
-            raise EvaluationError("SCENE_PROMPT_INVALID")
-        points = []
-        for name in ("positive_points", "negative_points"):
-            values = _list(item[name], "SCENE_PROMPT_POINTS_INVALID")
-            for point in values:
-                if not isinstance(point, list) or len(point) != 2 or any(
-                        _number(value, "SCENE_PROMPT_POINTS_INVALID") > 1 for value in point):
-                    raise EvaluationError("SCENE_PROMPT_POINTS_INVALID")
-            points.extend(values)
-        if len(points) > 32 or (not item["positive_points"] and item["box"] is None):
-            raise EvaluationError("SCENE_PROMPT_POINTS_INVALID")
-        if item["box"] is not None:
-            _bbox(item["box"])
-        result.append({**item, "clip_path": clip_path, "time_seconds": stamp})
-    return result
-
-
-class SceneLoad:
-    """Submit reviewed prompts only at their reviewed clip timestamp."""
-    def __init__(self, pipeline, manager, specs, prompts):
-        self.pipeline, self.manager, self.specs, self.prompts = pipeline, manager, specs, prompts
-        self.active, self.completed, self.seen = {}, [], set()
-        self.errors = Counter()
-        self.next_retry = 0.
-
-    def tick(self, now):
-        for identifier, record in list(self.active.items()):
-            try:
-                result = self.pipeline.assistance.get(record["camera_id"], identifier)
-                if result["state"] not in ("SUCCEEDED", "FAILED", "CANCELLED"):
-                    continue
-                record.update(state=result["state"], polygons=len(result["polygons"]),
-                              error_code=result["error_code"], completed_mono=now)
-            except Exception as exc:
-                record.update(state="FAILED", polygons=0, error_code=self._code(exc), completed_mono=now)
-            self.completed.append(record)
-            self.active.pop(identifier)
-            if not any(item["camera_id"] == record["camera_id"] for item in self.active.values()):
-                self.pipeline.scene.invalidate(record["camera_id"])
-        if len(self.active) >= 2 or now < self.next_retry:
-            return
-        for spec in self.specs:
-            reader = self.manager.get(spec.camera_id)
-            packet = reader.buffer.latest()
-            source = self.manager.source_packet(spec.camera_id, packet) if packet is not None else None
-            if source is None or source.source_time_seconds is None:
-                continue
-            for index, prompt in enumerate(self.prompts):
-                key = (spec.camera_id, packet.stream_id, index)
-                if (key in self.seen or prompt["clip_path"] != spec.clip.path
-                        or prompt["source_camera_key"] != spec.clip.source_camera_key
-                        or abs(source.source_time_seconds - prompt["time_seconds"]) > ANNOTATION_TOLERANCE_SECONDS
-                        or any(item["camera_id"] == spec.camera_id for item in self.active.values())):
-                    continue
-                try:
-                    snapshot = self.pipeline.scene.snapshot(spec.camera_id)
-                    frozen = self.pipeline.scene.get_snapshot(snapshot["snapshot_id"], spec.camera_id)
-                    actual = self.manager.source_packet(spec.camera_id, frozen.packet)
-                    if actual is None or actual.source_time_seconds is None or abs(
-                            actual.source_time_seconds - prompt["time_seconds"]) > ANNOTATION_TOLERANCE_SECONDS:
-                        self.pipeline.scene.invalidate(spec.camera_id)
-                        continue
-                    payload = {name: prompt[name] for name in ("kind", "positive_points", "negative_points", "box")}
-                    payload["snapshot_id"] = snapshot["snapshot_id"]
-                    job = self.pipeline.assistance.submit(spec.camera_id, payload)
-                    self.active[job["job_id"]] = dict(camera_id=spec.camera_id, kind=prompt["kind"],
-                        source_time_seconds=actual.source_time_seconds, started_mono=now, state="QUEUED")
-                    self.seen.add(key)
-                except Exception as exc:
-                    self.errors[self._code(exc)] += 1
-                    self.next_retry = now + 1.
-                    if not any(item["camera_id"] == spec.camera_id for item in self.active.values()):
-                        self.pipeline.scene.invalidate(spec.camera_id)
-                return
-
-    @staticmethod
-    def _code(exc):
-        detail = getattr(exc, "detail", None)
-        return detail.get("code", "SCENE_INFERENCE_FAILED") if isinstance(detail, dict) else "SCENE_INFERENCE_FAILED"
-
-    def close(self):
-        for identifier, record in list(self.active.items()):
-            try:
-                result = self.pipeline.assistance.cancel(record["camera_id"], identifier)
-                record.update(state=result["state"], polygons=len(result["polygons"]),
-                              error_code=result["error_code"], completed_mono=time.monotonic())
-            except Exception as exc:
-                record.update(state="CANCELLED", polygons=0, error_code=self._code(exc),
-                              completed_mono=time.monotonic())
-            self.completed.append(record)
-            self.active.pop(identifier)
-
-    def summary(self):
-        successful = [item for item in self.completed if item["state"] == "SUCCEEDED" and item["polygons"]]
-        kinds = {item["kind"] for item in successful}
-        return dict(status="MEASURED" if kinds == {"floor", "object"} else "NOT_EVALUATED",
-                    reason=None if kinds == {"floor", "object"} else (
-                        "EXPLICIT_REVIEWED_CLIP_PROMPTS_REQUIRED" if not self.prompts else "FLOOR_AND_OBJECT_SUCCESS_REQUIRED"),
-                    successful_jobs=len(successful), successful_kinds=sorted(kinds),
-                    errors=dict(self.errors), jobs=self.completed, unresolved_jobs=list(self.active.values()),
-                    p95_seconds=percentile((item["completed_mono"] - item["started_mono"] for item in self.completed), .95))
-
-
 class ApprovedInference:
     """Own the actual production pipeline, with no server or recorder services."""
     def __init__(self, manifest, isolated, device, specs, manager, accounting):
         self.engine = self.worker = self.flusher = self.journal = None
-        self.scene = self.assistance = self.segmenter = self.enrollment = None
+        self.enrollment = None
         self.enrollment_semaphore = threading.BoundedSemaphore(1)
         self.component_errors, self.shutdown_errors = [], []
         self.close_result = None
@@ -1911,11 +1789,8 @@ class ApprovedInference:
             from app.ai.recognition_service import RecognitionService
             from app.ai.providers import setup_cuda_dlls
             from app.ai.worker import AIWorker, DetectionState, loaded_providers
-            from app.ai.scene_segmenter import SceneSegmenter
             from app.services.human_journal import HumanJournal
             from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
-            from app.services.scene_service import SceneService
-            from app.services.scene_assistance import SceneAssistanceService
             from app.database.database import engine, init_db, SessionLocal
             self.bundle = ModelBundle.load(bundle_path)
             self.bundle.require("person")
@@ -1927,23 +1802,15 @@ class ApprovedInference:
             self.face_engine = self.enroll_engine = None
             with self.profiles.capture():
                 self.detector = PersonDetector(self.bundle, providers, confidence=.1)
-                for component, build in (
-                    ("face", lambda: (FaceEngine(self.bundle, providers, det_size=640),
-                                      FaceEngine(self.bundle, providers, det_size=640))),
-                    ("scene", lambda: SceneSegmenter(self.bundle)),
-                ):
-                    try:
-                        result = build()
-                        if component == "face":
-                            self.face_engine, self.enroll_engine = result
-                        else:
-                            self.segmenter = result
-                    except Exception:
-                        self.component_errors.append(f"{component.upper()}_MODEL_UNAVAILABLE")
+                try:
+                    self.face_engine, self.enroll_engine = (FaceEngine(self.bundle, providers, det_size=640),
+                                                            FaceEngine(self.bundle, providers, det_size=640))
+                except Exception:
+                    self.component_errors.append("FACE_MODEL_UNAVAILABLE")
             self.providers = loaded_providers(detector=self.detector, live=self.face_engine,
-                                              enroll=self.enroll_engine, scene=self.segmenter)
+                                              enroll=self.enroll_engine)
             if device == "cuda" and any(value and value[0] != "CUDAExecutionProvider"
-                                       for key, value in self.providers.items() if not key.startswith("scene_")):
+                                       for value in self.providers.values()):
                 raise EvaluationError("REQUESTED_CUDA_SESSION_FELL_BACK")
             self.engine = engine
             init_db()
@@ -1970,8 +1837,6 @@ class ApprovedInference:
             self.worker = AIWorker(manager, self.service, self.presence, self.state, journal=self.journal)
             self.worker.model_ids = dict(bundle_id=self.bundle.bundle_id, face_model_id=self.bundle.face_model_id)
             self.flusher = PresenceFlusher(self.presence)
-            self.scene = SceneService(engine, manager)
-            self.assistance = SceneAssistanceService(self.scene, self.segmenter)
             self.enrollment = EnrollmentLoad(self.enroll_engine, self.enrollment_semaphore, manifest.enrollments)
             accounting.enrollment = self.enrollment
         except Exception as exc:
@@ -2034,10 +1899,6 @@ class ApprovedInference:
                         owner.stop()
                 except Exception:
                     self.shutdown_errors.append(f"{name.upper()}_SHUTDOWN_FAILED")
-        if self.assistance is not None:
-            result = self.assistance.close()
-            if not result.closed:
-                self.shutdown_errors.append("SCENE_NATIVE_WORK_UNRESOLVED")
         if self.journal is not None:
             self.close_result = self.journal.close(timeout_seconds=5)
             if not self.close_result.drained or self.close_result.thread_alive:
@@ -2265,8 +2126,7 @@ def stage_timings(runtime):
 
 
 def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
-             ffmpeg: str, probes: dict[Path, ClipProbe], isolated: IsolatedPaths,
-             scene_prompts: list[dict] | None = None) -> dict:
+             ffmpeg: str, probes: dict[Path, ClipProbe], isolated: IsolatedPaths) -> dict:
     specs = build_replay_specs(manifest, probes, copies)
     if any((spec.probe.width, spec.probe.height) != (1920, 1080) or spec.probe.fps is None
            or abs(spec.probe.fps - 15.) > .01 for spec in specs):
@@ -2284,7 +2144,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         inference.close()
         inference.dispose()
         raise
-    scene_load = SceneLoad(inference, manager, specs, scene_prompts or [])
     errors = []
     inventory, other_processes = gpu_inventory(), gpu_processes()
     peaks = {gpu["name"]: gpu["memory_used_mib"] for gpu in inventory}
@@ -2313,8 +2172,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
             if result is not None and result[0] != preview_token:
                 preview_token, preview = result
                 metrics[specs[0].camera_id].display_times.append(time.monotonic())
-            if now >= started + WARMUP_SECONDS:
-                scene_load.tick(now)
             if now - last_resource_sample >= 1:
                 for gpu in gpu_inventory():
                     peaks[gpu["name"]] = max(peaks.get(gpu["name"], 0), gpu["memory_used_mib"])
@@ -2334,7 +2191,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     finally:
         cpu_ended = time.process_time()
         manager.measurement_end = accounting.measurement_end = ended
-        scene_load.close()
         inference.close()
         # Completed FFmpeg loops supply benchmark CPU/RSS; a forced final stop
         # may omit that process's last resource line and is labelled below.
@@ -2379,8 +2235,7 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         shutdown=asdict(inference.close_result) if inference.close_result is not None else None,
         final_health=inference.journal.health_snapshot(),
         coverage_scope="MEMORY_OBSERVED_INTERVALS_AND_DURABLE_GAPS_NOT_A_COMPLETENESS_CLAIM")
-    scene_report, enrollment_report = scene_load.summary(), inference.enrollment.summary()
-    scene_report["impact"] = concurrent_impact(metrics, scene_report["jobs"], started, ended)
+    enrollment_report = inference.enrollment.summary()
     enrollment_report["impact"] = concurrent_impact(metrics, enrollment_report["intervals"], started, ended)
     profile_report = inference.profiles.summary()
     gpu_profiles = [item for item in profile_report if "CUDAExecutionProvider" in item.get("providers", ())]
@@ -2389,7 +2244,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED": bool(integrity["durable_visits"] and accounting.ack_counts["COMMITTED"]),
         "DOOR_CROSSINGS_NOT_EXERCISED": crossings > 0,
         "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED": enrollment_report["status"] == "MEASURED" and enrollment_report["impact"]["overlapping_analyses"] > 0,
-        "SCENE_ASSISTANCE_CONCURRENT_IMPACT_NOT_EVALUATED": scene_report["status"] == "MEASURED" and scene_report["impact"]["overlapping_analyses"] > 0,
         "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED": bool(gpu_profiles) and all(item["status"] == "PASS" for item in gpu_profiles),
         "DECODER_CPU_LOAD_NOT_MEASURED": all(replay.decoder_resource_samples for replay in replays),
         "DERIVED_PREVIEW_NOT_EXERCISED": bool(preview),
@@ -2406,8 +2260,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         failures.append("SOURCE_TIMESTAMP_ACCOUNTING_LOST")
     if enrollment_report["errors"]:
         failures.extend(enrollment_report["errors"])
-    if any(item["state"] == "FAILED" for item in scene_report["jobs"]) or scene_report["errors"]:
-        failures.append("SCENE_CONCURRENT_WORKLOAD_ERRORS")
     if any(item["status"] == "FAIL" for item in gpu_profiles):
         failures.append("CUDA_HEAVY_NODE_FALLBACK")
     if inference.presence.snapshot()["pending_crossings"]:
@@ -2449,7 +2301,7 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         "attendance": dict(segments=segments, crossings=crossings, recorder=inference.presence.snapshot(),
                            peak_pending_crossings=peak_attendance_pending,
                            observed_health_reasons=dict(attendance_reasons)),
-        "scene_assistance": scene_report, "enrollment": enrollment_report,
+        "enrollment": enrollment_report,
         "errors": errors, "runtime_failures": sorted(set(failures)), "integration_needs": integration_needs,
         "acceptance": acceptance}
     inference.dispose()
@@ -2520,7 +2372,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--copies", required=True, type=_positive_copies)
     parser.add_argument("--duration", required=True, type=_positive_duration)
     parser.add_argument("--report", required=True)
-    parser.add_argument("--scene-prompts", help="Private JSON of explicitly reviewed, clip-bound visible prompts")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args(argv)
     manifest = None
@@ -2537,33 +2388,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(args.manifest)
         output = validate_output_path(args.report, manifest)
-        prompt_path = local_path(args.scene_prompts, Path.cwd()) if args.scene_prompts else None
-        if prompt_path is not None and (output == prompt_path or (output.exists() and os.path.samefile(output, prompt_path))):
-            output = None
-            raise EvaluationError("REPORT_OVERWRITES_INPUT")
         ffmpeg, ffprobe = resolve_media_tools()
         # No server/ReaderManager/recording/export/Telegram service is constructed.
         with tempfile.TemporaryDirectory(prefix="na-meste-evaluation-") as directory:
             with isolated_environment(Path(directory), args.device) as isolated:
                 report["gpu_inventory"] = gpu_inventory()
                 probes = probe_manifest(manifest, ffprobe)
-                prompts = load_scene_prompts(prompt_path, manifest, probes)
                 report["clips"] = [{"path": str(clip.path), "source_camera_key": clip.source_camera_key,
                                      "width": probes[clip.path].width, "height": probes[clip.path].height,
                                      "fps": probes[clip.path].fps, "duration_seconds": probes[clip.path].duration_seconds,
                                      "codec": probes[clip.path].codec} for clip in manifest.clips]
                 report.update(evaluate(manifest, copies=args.copies, duration=args.duration, device=args.device,
-                                       ffmpeg=ffmpeg, probes=probes, isolated=isolated, scene_prompts=prompts))
+                                       ffmpeg=ffmpeg, probes=probes, isolated=isolated))
                 report["recognition"] = report["quality"]["recognition"]
     except (EvaluationError, OSError) as exc:
         report.update(status="ERROR", error_code=str(exc) if isinstance(exc, EvaluationError) else "EVALUATION_IO_FAILED")
         report["acceptance"] = {"capacity": {"status": "NOT_EVALUATED"}, "recognition": {"status": "NOT_EVALUATED"}}
     if output is not None and manifest is not None:
         try:
-            if args.scene_prompts:
-                protected = local_path(args.scene_prompts, Path.cwd())
-                if output == protected or (output.exists() and os.path.samefile(output, protected)):
-                    raise EvaluationError("REPORT_OVERWRITES_INPUT")
             write_report(output, report, manifest)
         except (EvaluationError, OSError):
             print("REPORT_PUBLICATION_FAILED", file=sys.stderr)

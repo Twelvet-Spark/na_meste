@@ -6,7 +6,7 @@ const controls = $('camera-controls');
 let refreshSequence = 0, camera = null, workplaces = [], profileDirty = false, profileRevision = null, controlsBusy = false;
 
 function normalizeCameraHash() {
-  const legacy = {'#camera-live': 'overview', '#calibration-heading': 'mapping', '#camera-recording': 'recording', '#camera-archive': 'recording'};
+  const legacy = {'#camera-live': 'overview', '#camera-recording': 'recording', '#camera-archive': 'recording'};
   const name = legacy[location.hash];
   if (name) history.replaceState(history.state, '', `#${name}`);
 }
@@ -117,8 +117,7 @@ $('camera-reconnect').addEventListener('click', async () => {
 });
 controls.querySelectorAll('[name="camera-stream"]').forEach(input => input.addEventListener('change', async () => {
   if (!input.checked || input.value === camera?.stream_type) return;
-  if (!confirm('Смена потока отключит учёт на этой камере и потребует новой разметки прохода')) { renderControls(); return; }
-  if (await controlAction(`/api/cameras/${cameraId}`, 'PUT', {stream_type: input.value}, 'Поток изменён. Разметьте проход учёта заново.')) {
+  if (await controlAction(`/api/cameras/${cameraId}`, 'PUT', {stream_type: input.value}, 'Поток изменён.')) {
     window.dispatchEvent(new CustomEvent('cameras-changed'));
     if (cameraTabs.current() === 'overview') $('stream').setAttribute('src', streamUrl);
   }
@@ -143,7 +142,6 @@ $('camera-profile-form').addEventListener('submit', async event => {
 
 let boxesLoading = false, boxesExpiry;
 async function refreshBoxes() {
-  // Metadata still drives source-staleness guards while the mapping tab hides the stream.
   if (document.hidden) { boxesEl.replaceChildren(); return; }
   if (boxesLoading) return;
   boxesLoading = true;
@@ -155,10 +153,9 @@ async function refreshBoxes() {
   boxesEl.replaceChildren();
   clearTimeout(boxesExpiry);
   if (!document.hidden && cameraTabs.current() === 'overview' && window.CameraOverlay.isFresh(data)) {
-    window.CameraOverlay.render(boxesEl, data.tracks, { image: $('stream'), links: true, metrics: true });
+    window.CameraOverlay.render(boxesEl, data.tracks, { image: $('stream'), links: true });
     boxesExpiry = setTimeout(() => boxesEl.replaceChildren(), window.CameraOverlay.remainingMs(data));
   }
-  window.dispatchEvent(new CustomEvent('camera-detections', {detail: data}));
 }
 $('stream').onerror = () => { if (cameraTabs.current() === 'overview') $('video-overlay').hidden = false; };
 for (const id of ['camera-edit', 'camera-edit-archive']) {
@@ -166,7 +163,6 @@ for (const id of ['camera-edit', 'camera-edit-archive']) {
   button.addEventListener('click', () => window.CameraSetup.openEdit(cameraId, button));
 }
 window.addEventListener('cameras-changed', () => { refresh(); loadWorkplaces(); });
-window.addEventListener('camera-attendance-changed', refresh);
 refresh(); loadWorkplaces(); refreshBoxes();
 setInterval(refresh, 2000); setInterval(refreshBoxes, 500);
 function alignBoxes() {

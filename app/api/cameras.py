@@ -123,9 +123,6 @@ def _publish_recording_source(request: Request, source) -> None:
         playbacks.source_changed(source)
 
 def _invalidate_analysis(request: Request, camera_id: int) -> None:
-    scene = getattr(request.app.state, "scene_service", None)
-    if scene is not None:
-        scene.invalidate(camera_id)
     state = _detection_state(request)
     if state is not None:
         state.drop_camera(camera_id)

@@ -18,7 +18,6 @@
     JOURNAL_GAP: 'Потеря непрерывности журнала; восстановление создаёт новое поколение треков.',
     JOURNAL_WRITE_FAILED: 'Запись журнала недоступна. Принятые команды ожидают восстановления базы.',
     JOURNAL_CAPACITY_EXCEEDED: 'Достигнута граница журнала; новые наблюдения не считаются сохранёнными.',
-    SCENE_MODEL_UNAVAILABLE: 'ИИ-подсказки сцены недоступны; ручная разметка работает независимо.',
     PERSISTENCE_ERROR: 'Есть ошибка сохранения учёта. Проверьте доступ к базе и свободное место.',
     DIAGNOSTICS_UNAVAILABLE: 'Состояние модуля временно недоступно. Остальные данные показаны независимо.',
     FFMPEG_UNAVAILABLE: 'FFmpeg / ffprobe недоступны. Администратору нужно проверить установку и путь.',
@@ -51,8 +50,7 @@
     STARTING: 'Запускается', RECORDING: 'Записывается', STOPPING: 'Останавливается', STOPPED: 'Остановлено', COMPLETED: 'Завершено', FAILED: 'Ошибка', INTERRUPTED: 'Прервано',
     PREPARING: 'Подготовка', READY: 'Готово', ENDED: 'Завершено', CANCELLED: 'Отменено', EXPIRED: 'Истекло' };
   const providerNames = { person_detection: 'Детектор людей', live_face_detection: 'Детектор лиц в потоке', live_face_recognition: 'Распознавание лиц в потоке',
-    enroll_face_detection: 'Детектор лиц при добавлении фото', enroll_face_recognition: 'Распознавание при добавлении фото',
-    scene_encoder: 'Сегментация сцены — энкодер (CPU)', scene_decoder: 'Сегментация сцены — декодер (CPU)', scene_detector: 'Распознавание сцены' };
+    enroll_face_detection: 'Детектор лиц при добавлении фото', enroll_face_recognition: 'Распознавание при добавлении фото' };
   let loading = false, sequence = 0, lastUpdate = null, generation = 0;
   const events = [];
   const text = (value) => value === null || value === undefined ? 'Нет данных' : String(value);
@@ -82,7 +80,7 @@
     const tracking = view.time_tracking, recorder = tracking.recorder || {};
     facts($('debug-attendance'), [['Камер с учётом времени', tracking.time_tracking_cameras], ['Из них онлайн', tracking.time_tracking_online],
       ['Узнавание по лицу', tracking.face_available ? 'Доступно' : 'Недоступно'],
-      ['Открытых сегментов', recorder.open_segments], ['Ожидающих проходов', recorder.pending_crossings], ['Потеряно проходов', recorder.dropped_crossings],
+      ['Открытых сегментов', recorder.open_segments],
       ['Последняя запись', time(recorder.last_flush_at)], ['Ошибка записи', recorder.last_error ? why(recorder.last_error) : 'Нет']]);
     facts($('debug-tools'), [['FFmpeg', view.tools.error_code ? 'Нет данных' : view.tools.ffmpeg_available ? 'Найден' : 'Не найден'], ['ffprobe', view.tools.error_code ? 'Нет данных' : view.tools.ffprobe_available ? 'Найден' : 'Не найден'],
       ['AI в настройках текущего запуска', view.ai.enabled ? 'Включён' : 'Отключён'],
@@ -97,20 +95,17 @@
       ['Версия галереи: база / память', `${text(models.gallery_revision)} / ${text(models.loaded_gallery_revision)}`],
       ['Пригодных / сохранённых образцов', `${text(migration.usable_faces_count)} / ${text(migration.stored_faces_count)}`],
       ['Пересчитано / нужны новые фото', `${text(migration.faces_reencoded)} / ${text(migration.faces_need_reenrollment)}`]]);
-    const journal = view.journal || {}, scene = view.scene || {};
+    const journal = view.journal || {};
     facts($('debug-journal'), [['Журнал людей', journal.state === 'OK' ? 'Сохранение работает' : journal.error_code ? why(journal.error_code) : 'Нет данных'],
       ['Ожидают команды / обновления / закрытия', `${text(journal.pending_commands)} / ${text(journal.pending_updates)} / ${text(journal.pending_barriers)}`],
       ['Заблокированные поколения', journal.blocked_generations], ['Активные визиты', journal.active_visits],
       ['Поток записи', journal.writer_alive ? 'Работает' : 'Недоступен']]);
-    facts($('debug-scene'), [['ИИ-подсказки сцены', scene.model_available ? 'Модель загружена на CPU' : 'Модель недоступна'],
-      ['Последняя задержка подсказки, с', measure(scene.last_inference_seconds)],
-      ['Выполняется / в очереди', `${text(scene.running)} / ${text(scene.queued)}`]]);
     const cameras = $('debug-cameras'); cameras.replaceChildren();
     $('debug-cameras-message').textContent = view.camera_error ? why(view.camera_error) : view.cameras.length ? `${view.cameras.length} камер` : 'Камер пока нет. Добавьте камеру для проверки потоков.';
     for (const camera of view.cameras) {
       row(cameras, `Камера №${camera.id} — ${stateNames[camera.status] || camera.status}${camera.enabled ? '' : ' (выключена)'}`,
         `Кадров/с: ${text(camera.current_fps)}. Возраст кадра: ${text(camera.seconds_since_last_frame)} с. Переподключений: ${text(camera.reconnect_count)}. ${camera.resolution || ''} ${camera.codec || ''}. ${camera.error ? why(camera.error) : ''}`,
-        [['Подключение и тест', `/cameras/${camera.id}`], ['Разметка', `/cameras/${camera.id}#mapping`]]);
+        [['Подключение и тест', `/cameras/${camera.id}`]]);
       row(cameras, `Декодирование №${camera.id}`,
         `Режим: ${{ cuda: 'CUDA', software: 'программный' }[camera.decoder_mode] || 'нет данных'}. Запрошено: ${camera.decoder_requested || 'нет данных'}.${camera.decoder_warning ? ' ' + why(camera.decoder_warning) : ''}`);
       const inference = camera.inference;

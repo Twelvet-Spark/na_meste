@@ -44,7 +44,7 @@
       signal?.removeEventListener('abort', abort);
     }
   }
-  function render(container, tracks, { image = null, links = false, metrics = false, compact = false } = {}) {
+  function render(container, tracks, { image = null, links = false, compact = false } = {}) {
     container.replaceChildren();
     if (image) {
       const rect = fitRect(image.clientWidth, image.clientHeight, image.naturalWidth, image.naturalHeight, getComputedStyle(image).objectFit);
@@ -84,12 +84,6 @@
       const reasons = Array.isArray(track.identity_reason_codes) ? track.identity_reason_codes.join(', ') : '';
       if (reasons) text.title += `${text.title ? '. ' : ''}Причина состояния личности: ${reasons}`;
       box.append(text);
-      if (metrics && Number.isInteger(track.track_id)) {
-        const foot = document.createElement('span'); foot.className = 'bbox-footpoint';
-        foot.title = 'Точка пересечения: низ рамки по центру';
-        const metric = document.createElement('span'); metric.className = 'bbox-metric';
-        metric.dataset.trackId = String(track.track_id); box.append(foot, metric);
-      }
       container.append(box);
     }
   }

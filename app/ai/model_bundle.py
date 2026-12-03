@@ -17,8 +17,6 @@ from urllib.parse import unquote, urlsplit
 import onnx
 from onnx import TensorProto
 
-from app.ai.scene_vocabulary import VOCABULARY
-
 _ALIGNMENT_ID = "arcface-5pt-112-v1"
 _PREPROCESSING = {
     "person": "dfine-rgb-letterbox640-black-div255-v1",
@@ -31,17 +29,16 @@ _PREPROCESSING = {
 _LICENSES = {"person": "Apache-2.0", "face_detection": "MIT",
              "face_recognition": "Apache-2.0", "body": "MIT", "scene": "Apache-2.0",
              "scene_detector": "Apache-2.0"}
-# The body (OSNet) model is retired: an installed bundle may still declare it and passes
-# validation, but its file is never hashed, parsed or loaded and new bundles omit it.
-_RETIRED_COMPONENTS = frozenset({"body"})
-_OPTIONAL_COMPONENTS = frozenset({"scene_detector"}) | _RETIRED_COMPONENTS
+# Retired models: an installed bundle may still declare them and passes validation, but their
+# files are never hashed, parsed or loaded, and new bundles omit them.
+_RETIRED_COMPONENTS = frozenset({"body", "scene", "scene_detector"})
+_OPTIONAL_COMPONENTS = _RETIRED_COMPONENTS
 _FILE_FIELDS = {"role", "path", "sha256", "source_url", "source_revision",
                 "source_sha256", "license", "license_url", "exporter_revision", "inputs", "outputs"}
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EXPORTER = re.compile(r"[0-9a-f]{40}:[0-9a-f]{64}\Z")
 _DFINE_EXPORTER = "956d1709314c2c6a4df6f34de232054578a7449f"
-_SCENE_EXPORTER = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
 _DFINE_RELEASE = "release:177720969:asset:196374453"
 _BODY_FILENAME = ("osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_"
                   "b64_fb10_softmax_labsmth_flip_jitter.pth")
@@ -323,34 +320,6 @@ def _known_contract(component, file, inputs, outputs):
             raise ValueError("Embedding model requires exactly one input and output")
         _tensor_contract(inputs[0], ["dynamic", 3, 112, 112])
         _tensor_contract(outputs[0], ["dynamic", 512])
-    elif component == "scene_detector":
-        if set(by_input) != {"pixel_values"} or set(by_output) != {"logits", "boxes"}:
-            raise ValueError("OWLv2 names do not match the fixed-vocabulary export")
-        _tensor_contract(by_input["pixel_values"], [1, 3, 960, 960])
-        _tensor_contract(by_output["logits"], [1, 3600, len(VOCABULARY)])
-        _tensor_contract(by_output["boxes"], [1, 3600, 4])
-    elif file["role"] == "encoder":
-        if len(inputs) != 1 or len(outputs) != 1:
-            raise ValueError("MobileSAM encoder requires exactly one input and output")
-        _tensor_contract(inputs[0], [1, 3, 1024, 1024])
-        _tensor_contract(outputs[0], [1, 256, 64, 64])
-    else:
-        expected_inputs = {
-            "image_embeddings": [1, 256, 64, 64],
-            "point_coords": [1, "dynamic", 2], "point_labels": [1, "dynamic"],
-            "mask_input": [1, 1, 256, 256], "has_mask_input": [1], "orig_im_size": [2],
-        }
-        expected_outputs = {"masks": [1, 4, "positive", "positive"],
-                            "iou_predictions": [1, 4], "low_res_masks": [1, 4, 256, 256]}
-        if set(by_input) != set(expected_inputs) or set(by_output) != set(expected_outputs):
-            raise ValueError("MobileSAM decoder names do not match the official export")
-        for name, shape in expected_inputs.items():
-            _tensor_contract(by_input[name], shape)
-        official = file["exporter_revision"].split(":", 1)[0] == _SCENE_EXPORTER
-        for name, shape in expected_outputs.items():
-            # The official tracer may leave batch/mask/spatial output axes symbolic.
-            _tensor_contract(by_output[name], shape,
-                             symbolic_fixed=tuple(range(len(shape))) if official else ())
 
 
 def _reject_external_data(message):
@@ -406,9 +375,9 @@ def _validate_asset(root, file, component):
 class ModelBundle:
     """Declared provenance and independently validated component readiness.
 
-    ``component_paths`` has person/face_detection/face_recognition plus
-    scene_encoder/scene_decoder. ``require('scene')`` returns the encoder only
-    after both scene artifacts validate. No other path aliases are provided.
+    ``component_paths`` has person/face_detection/face_recognition. Retired components
+    (body, scene, scene_detector) may still be declared by an installed bundle; they are
+    syntax-checked but never hashed, parsed or loaded. No other path aliases are provided.
     """
 
     def __init__(self, document, paths, errors):
@@ -441,16 +410,12 @@ class ModelBundle:
         for component in document["components"]:
             if component in _RETIRED_COMPONENTS:
                 continue
-            files = sorted(document["components"][component]["files"], key=lambda item: item["role"])
-            for file in files:
-                key = f"scene_{file['role']}" if component == "scene" else component
-                paths[key] = root / file["path"]
-                try:
-                    paths[key] = _validate_asset(root, file, component)
-                except ModelBundleError as exc:
-                    # A deterministic first error is retained when both scene
-                    # halves fail; no component can become READY after a failure.
-                    errors.setdefault(component, exc)
+            (file,) = document["components"][component]["files"]
+            paths[component] = root / file["path"]
+            try:
+                paths[component] = _validate_asset(root, file, component)
+            except ModelBundleError as exc:
+                errors[component] = exc
         return cls(document, paths, errors)
 
     def require(self, component: str) -> Path:
@@ -460,4 +425,4 @@ class ModelBundle:
             raise ModelBundleError("MODEL_COMPONENT_MISSING", component)
         if component in self._errors:
             raise self._errors[component]
-        return self.component_paths["scene_encoder" if component == "scene" else component]
+        return self.component_paths[component]

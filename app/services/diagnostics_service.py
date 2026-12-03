@@ -34,9 +34,8 @@ SAFE_CODES = frozenset({
     "FACE_MODEL_UNAVAILABLE", "GALLERY_UNAVAILABLE", "GALLERY_CHANGED",
     "JOURNAL_DEGRADED", "CAPACITY_DEGRADED", "DECODE_SOFTWARE_FALLBACK",
     "JOURNAL_WRITE_FAILED", "JOURNAL_CAPACITY_EXCEEDED", "JOURNAL_GAP", "JOURNAL_UNFLUSHED",
-    "SCENE_BUSY", "SCENE_INFERENCE_FAILED", "SCENE_NATIVE_WORK_UNRESOLVED",
     "DECODE_HARDWARE_INIT_FAILED",
-    "SCENE_MODEL_UNAVAILABLE", "SCENE_DETECTOR_UNAVAILABLE", "ENROLLMENT_BUSY", "LEGACY_MODEL_SETTINGS_IGNORED",
+    "ENROLLMENT_BUSY", "LEGACY_MODEL_SETTINGS_IGNORED",
 })
 PROVIDERS = frozenset({"CPUExecutionProvider", "CUDAExecutionProvider", "TensorrtExecutionProvider",
                       "DmlExecutionProvider", "OpenVINOExecutionProvider", "CoreMLExecutionProvider"})
@@ -44,7 +43,7 @@ CAMERA_STATES = frozenset({"ONLINE", "OFFLINE", "CONNECTING", "RECONNECTING", "E
 SESSION_STATES = frozenset({"STARTING", "RECORDING", "RECONNECTING", "STOPPING", "STOPPED",
                             "COMPLETED", "FAILED", "INTERRUPTED"})
 PLAYBACK_STATES = frozenset({"PREPARING", "READY", "ENDED", "FAILED", "CANCELLED", "EXPIRED"})
-MODEL_COMPONENTS = ("person", "face_detection", "face_recognition", "scene")
+MODEL_COMPONENTS = ("person", "face_detection", "face_recognition")
 MODEL_STATUSES = frozenset({"READY", "MODEL_MISSING", "MODEL_HASH_MISMATCH", "MODEL_CONTRACT_INVALID"})
 LEGACY_MODEL_SETTINGS = ("YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL")
 _URL = re.compile(r"\b(?:rtsp|rtsps|https?)://[^\s<>\"']+", re.IGNORECASE)
@@ -307,8 +306,7 @@ class DiagnosticsService:
             "gallery_current": (revision is not None and revision == loaded_revision
                                 and model_identifier(getattr(store, "model_id", None)) is not None
                                 and getattr(store, "model_id", None) == getattr(bundle, "face_model_id", None)),
-            "error_code": next((components[key] for key in MODEL_COMPONENTS[:3]
-                                if components[key] != "READY"), None),
+            "error_code": next((components[key] for key in MODEL_COMPONENTS if components[key] != "READY"), None),
             "gallery_migration": migration,
             "legacy_model_settings_ignored": ignored,
             "legacy_model_settings_code": "LEGACY_MODEL_SETTINGS_IGNORED" if ignored else None,
@@ -326,22 +324,6 @@ class DiagnosticsService:
                       error_code=safe_code(raw["error_code"], "JOURNAL_DEGRADED") if raw.get("error_code") else None,
                       accepting=raw.get("accepting") is True, writer_alive=raw.get("writer_alive") is True)
         return result
-
-    def _scene(self):
-        model = getattr(self.state, "scene_segmenter", None)
-        service = getattr(self.state, "scene_assistance", None)
-        raw = service.health_snapshot() if service is not None else {}
-        detector = getattr(self.state, "scene_detector", None)
-        detector_error = getattr(self.state, "scene_detector_error", None)
-        return dict(model_available=model is not None, detector_available=detector is not None,
-                    error_code=safe_code(getattr(self.state, "scene_error", None), "SCENE_MODEL_UNAVAILABLE")
-                               if getattr(self.state, "scene_error", None) else None,
-                    detector_error_code=safe_code(detector_error, "SCENE_DETECTOR_UNAVAILABLE")
-                                        if detector_error else None,
-                    last_inference_seconds=number(getattr(model, "last_inference_seconds", None)),
-                    running=number(raw.get("running"), integer=True), queued=number(raw.get("queued"), integer=True),
-                    records=number(raw.get("records"), integer=True), accepting=raw.get("accepting") is True,
-                    worker_alive=raw.get("worker_alive") is True)
 
     def _cameras(self):
         from sqlalchemy.orm import Session
@@ -462,7 +444,6 @@ class DiagnosticsService:
                     "legacy_model_settings_ignored": [], "legacy_model_settings_code": None}),
                 "time_tracking": time_tracking, "cameras": cameras, "camera_error": camera_error,
                 "journal": self._isolated(self._journal, {"state": "UNAVAILABLE", "error_code": "DIAGNOSTICS_UNAVAILABLE"}),
-                "scene": self._isolated(self._scene, {"model_available": False, "error_code": "DIAGNOSTICS_UNAVAILABLE"}),
                 "recordings": self._isolated(self._recordings, {"sessions": [], "storage": None}),
                 "processes": self._isolated(self._processes, {"recorders": [], "playbacks": []}), "archive": archive}
 

@@ -20,10 +20,8 @@ from fastapi.templating import Jinja2Templates
 
 from app.ai.face_recognition import EmbeddingStore
 from app.ai.model_bundle import ModelBundle
-from app.ai.providers import provider_label, resolve_providers
+from app.ai.providers import provider_label
 from app.ai.worker import build_ai_worker, build_enroll_engine, loaded_providers
-from app.ai.scene_detector import SceneObjectDetector
-from app.ai.scene_segmenter import SceneSegmenter
 from app.api.attendance import router as attendance_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
@@ -33,7 +31,6 @@ from app.api.recordings import router as recordings_router
 from app.api.settings import router as settings_router
 from app.api.debug import router as debug_router
 from app.api.setup_transfer import router as setup_transfer_router
-from app.api.scenes import router as scenes_router
 from app.config import BASE_DIR, settings
 from app.database.database import SessionLocal, engine, init_db
 from app.database.models import AttendanceCamera, Camera
@@ -50,8 +47,6 @@ from app.services.diagnostics_service import DiagnosticsService, SafeLogFilter
 from app.services.setup_transfer_service import SetupTransferService
 from app.services.gallery_migration import rebuild_gallery
 from app.services.human_journal import HumanJournal
-from app.services.scene_service import SceneService
-from app.services.scene_assistance import SceneAssistanceService
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,27 +90,6 @@ async def lifespan(app: FastAPI):
     app.state.setup_transfer = None
     app.state.diagnostics = DiagnosticsService(app.state, engine, settings)
     app.state.manager = ReaderManager()
-    app.state.scene_service = SceneService(engine, app.state.manager)
-    app.state.scene_segmenter = None
-    app.state.scene_error = None
-    if bundle is not None:
-        try:
-            app.state.scene_segmenter = SceneSegmenter(bundle)
-        except Exception as exc:
-            app.state.scene_error = getattr(exc, "code", "SCENE_MODEL_UNAVAILABLE")
-            logger.error("Scene assistance unavailable: %s", app.state.scene_error)
-    else:
-        app.state.scene_error = "SCENE_MODEL_UNAVAILABLE"
-    app.state.scene_detector = None
-    app.state.scene_detector_error = None
-    if bundle is not None and bundle.component_status.get("scene_detector") == "READY":
-        try:
-            app.state.scene_detector = SceneObjectDetector(bundle, resolve_providers(settings.ai_device))
-        except Exception as exc:
-            app.state.scene_detector_error = getattr(exc, "code", "SCENE_DETECTOR_UNAVAILABLE")
-            logger.error("Scene detector unavailable: %s", app.state.scene_detector_error)
-    app.state.scene_assistance = SceneAssistanceService(
-        app.state.scene_service, app.state.scene_segmenter, app.state.scene_detector)
     app.state.recordings = None
     app.state.recording_error = None
     try:
@@ -198,8 +172,7 @@ async def lifespan(app: FastAPI):
     app.state.ai_providers = loaded_providers(
         detector=worker.service.detector if worker is not None else None,
         live=worker.service.faces if worker is not None else None,
-        enroll=app.state.face_engine,
-        scene=app.state.scene_segmenter, scene_detector=app.state.scene_detector)
+        enroll=app.state.face_engine)
 
     with SessionLocal() as session:
         saved_sources = [
@@ -236,9 +209,6 @@ async def lifespan(app: FastAPI):
         # stop timestamp before stopping readers or notification delivery.
         if app.state.ai_worker is not None:
             app.state.ai_worker.stop()
-        app.state.scene_close_result = asdict(app.state.scene_assistance.close())
-        if not app.state.scene_close_result["closed"]:
-            logger.error("Scene native work unresolved at shutdown: %s", app.state.scene_close_result)
         app.state.journal_close_result = asdict(app.state.human_journal.close())
         if not app.state.journal_close_result["drained"]:
             logger.error("Journal shutdown incomplete: %s", app.state.journal_close_result)
@@ -257,7 +227,6 @@ app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "app" / "templates")
 
 app.include_router(cameras_router)
-app.include_router(scenes_router)
 app.include_router(employees_router)
 app.include_router(workplaces_router)
 app.include_router(human_visits_router, prefix="/api/global-persons")
