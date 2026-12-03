@@ -7,6 +7,7 @@ from PIL import Image
 
 from app.ai.model_bundle import ModelBundle, ModelBundleError
 from app.ai.providers import model_providers
+from app.ai.tracker import iou_xyxy
 
 logger = logging.getLogger("app.ai.detector")
 _SIZE = 640
@@ -71,6 +72,23 @@ class PersonDetector:
                 np.clip(native[1::2], 0, height, out=native[1::2])
                 if native[2] > native[0] and native[3] > native[1]:
                     people.append((native, float(score)))
-            # D-FINE is end-to-end: no YOLO decoder or additional NMS.
-            outcomes.append(people)
+            outcomes.append(self._suppress_duplicates(people))
         return outcomes
+
+    @staticmethod
+    def _suppress_duplicates(people):
+        """Remove dominated alternate boxes before tracking and face ownership.
+
+        Keep competing scores and spatially distinct weak people: a shared face
+        must still be rejected rather than assigned to the strongest neighbour.
+        """
+        if len(people) < 2:
+            return people
+        retained = []
+        for candidate in sorted(people, key=lambda item: item[1], reverse=True):
+            box, score = candidate
+            if any(score * 2 < other_score and iou_xyxy(box, other_box) > .5
+                   for other_box, other_score in retained):
+                continue
+            retained.append(candidate)
+        return retained

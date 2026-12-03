@@ -6,6 +6,7 @@ matching, quality checks, receipt metadata and recognition voting are production
 """
 import sys
 import traceback
+import tempfile
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from pathlib import Path
@@ -21,6 +22,7 @@ from app.rtsp.reader import FramePacket
 from test_attendance_recognition import (
     CHECKER, MODEL_ID, STAMP, database, face, load_store, vector,
 )
+from test_model_bundle import BundleFixture, color_detector_fixture
 
 TESTS = []
 PERSON = np.array([100., 0., 300., 500.], dtype=np.float32)
@@ -472,6 +474,46 @@ def test_unsampled_unknown_keeps_last_quality_reason_without_fresh_evidence():
         eligible = process(service, 3, 10.5).detections[0]
         assert eligible.identity_reason_codes == ()
         assert eligible.fresh_face_evidence.supporting_frame_sequences == (3,)
+
+
+@test
+def test_real_detector_duplicates_do_not_fragment_track_or_block_confirmation():
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[:, :, 2] = 255
+    with tempfile.TemporaryDirectory() as directory, database() as engine:
+        detector = color_detector_fixture(BundleFixture(Path(directory)), people=[
+            ([110., 0., 290., 500.], .3), (PERSON, .99),
+        ])
+        service = RecognitionService(detector, Faces(), load_store(engine), min_hits=1)
+        outcomes = [process(service, seq, 10. + (seq - 1) * .5, frame=frame)
+                    for seq in (1, 2, 3)]
+        assert all(len(outcome.person_regions) == 1 for outcome in outcomes)
+        tracks = [outcome.observed_tracks[0] for outcome in outcomes]
+        assert [track.track_id for track in tracks] == [1, 1, 1]
+        assert [track.employee_id for track in tracks] == [None, None, 1]
+        assert tracks[-1].fresh_face_evidence.supporting_frame_sequences == (1, 2, 3)
+        assert not tracks[-1].identity_reason_codes
+
+
+@test
+def test_real_detector_preserves_neighbours_that_make_face_ownership_ambiguous():
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[:, :, 2] = 255
+    # Strong, heavily overlapping people must both survive; so must a weak
+    # spatially distinct neighbour whose head shares the observed face centre.
+    for neighbour in (([130., 0., 330., 500.], .9), ([200., 0., 400., 500.], .2)):
+        with tempfile.TemporaryDirectory() as directory, database() as engine:
+            detector = color_detector_fixture(BundleFixture(Path(directory)),
+                                              people=[(PERSON, .99), neighbour])
+            faces = Faces([face(bbox=np.array([80., 30., 180., 130.]))])
+            service = RecognitionService(detector, faces, load_store(engine), min_hits=1)
+            first = process(service, 1, 10., frame=frame)
+            assert len(first.person_regions) == 2
+            assert "AMBIGUOUS_FACE" in first.observed_tracks[0].identity_reason_codes
+            for seq in (2, 3, 4):
+                outcome = process(service, seq, 10. + (seq - 1) * .5, frame=frame)
+                assert len(outcome.person_regions) == 2
+                assert all(track.employee_id is None for track in outcome.detections)
 
 
 if __name__ == "__main__":

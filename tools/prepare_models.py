@@ -1015,7 +1015,8 @@ def prepare_bundle(output: Path, cache: Path, device: str, reference_image: Path
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "models/store-v1")
+    parser.add_argument("--output", type=Path, default=ROOT / "models/prepared",
+                        help="Inactive bundle destination; activate separately with update.bat models")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--cache", type=Path, default=ROOT / ".model-build/cache")
     parser.add_argument("--reference-image", type=Path, help="Optional authorized local image; never copied into the bundle")

@@ -54,7 +54,7 @@ RTSP Reader (фоновый поток, авто-реконнект)
 
 ## Стек
 
-- Python 3.11+, FastAPI, SQLAlchemy, SQLite (WAL)
+- Python 3.12 x64 для Windows-установки, FastAPI, SQLAlchemy, SQLite (WAL)
 - FFmpeg / ffprobe (RTSP over TCP, декодирование)
 - OpenCV, numpy
 - ONNX Runtime GPU/CPU, YuNet, AuraFace, OSNet AIN; SciPy и scikit-image
@@ -82,25 +82,39 @@ macOS/Linux сама по себе не включает их: небезопа�
 
 ### 2. Python-зависимости
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate           # Windows
-source .venv/bin/activate        # macOS / Linux
-python -m pip install -r requirements.txt
+Установите CPython **3.12 x64**, FFmpeg/ffprobe и актуальный
+[Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+Затем откройте новый терминал.
+Получите готовый bundle моделей у сопровождающего приложения: это каталог с
+`manifest.json`, `generations/`, notices и build report, не только ONNX-файлы.
+
+```bat
+install.bat --profile cpu --bundle C:\packages\models
+rem Для NVIDIA вместо cpu укажите nvidia.
+start_server.bat
 ```
+Обычная установка требует `release.json` из готового выпуска и проверяет его,
+а не создаёт новые хеши вместо утраченного inventory. Для установки именно из
+доверенного checkout исходников явно добавьте `--from-source` к `install.bat`.
 
-**Важно (GPU)**: не оставляйте CPU- и GPU-дистрибутивы `onnxruntime` вместе:
-они предоставляют один Python-модуль. PyTorch нужен только отдельному окружению
-экспорта моделей, не серверу. Для NVIDIA после установки зависимостей:
 
-```bash
-python -m pip uninstall -y onnxruntime
-python -m pip install --no-deps --force-reinstall onnxruntime-gpu
-```
+Скрипт создаёт отдельное окружение в `.runtimes/`, устанавливает закреплённые
+колёса из `requirements/windows-cpu.lock` или `windows-nvidia.lock` с SHA256,
+проверяет зависимости, FFmpeg, модели и фактическое исполнение выбранного
+provider. При ошибке активное окружение не переключается. Новая установка
+слушает только localhost; доступ из доверенной LAN включается явно через
+`--listen lan`. Уже существующий `.env` не перезаписывается. Telegram в новом
+конфиге выключен. Интернет нужен для установки зависимостей, не для обычной
+локальной работы; модели при старте не скачиваются.
 
-Для CPU удалите оба дистрибутива, установите только `onnxruntime` и выберите
-`AI_DEVICE=cpu`. CPU подходит для ручной работы/разработки, но не доказывает
-готовность автоматического учёта на целевой установке.
+Для существующей установки используйте `update.bat apply`, не переустановку
+поверх рабочего venv. `requirements.txt` — входные требования разработки,
+не воспроизводимый production-профиль. PyTorch/exporter остаётся отдельно.
+CPU/GPU-дистрибутивы ORT не смешиваются. CPU не доказывает достаточную
+производительность для заданного числа камер.
+
+Остановите сервер **и watcher** перед переключением. Полные команды обновления,
+отката и восстановления после прерывания: [RUNBOOK, установка](RUNBOOK.md#1-install-and-run).
 
 ### 3. CUDA (Windows, опционально)
 
@@ -111,15 +125,11 @@ major CUDA для всех вариантов пакета. Сверяйтесь
 [официальной таблицей CUDA EP](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)
 и инструкцией выбранного пакета.
 
-Официальная документация предлагает установку runtime-зависимостей через extras:
-
-```bash
-python -m pip install "onnxruntime-gpu[cuda,cudnn]"
-```
-
-Используйте ту же выбранную версию/источник ORT, что и для самого GPU-пакета;
-не смешивайте случайные колёса CUDA 12/13. Это не установка драйвера NVIDIA.
-Для сборки без этих extras следуйте инструкции её поставщика.
+Профиль `nvidia` фиксирует ONNX Runtime и согласованные Windows-колёса
+CUDA/cuDNN вместе с транзитивными зависимостями; драйвер NVIDIA устанавливается
+отдельно. Не ставьте произвольные extras или другой ORT поверх выбранного
+окружения. Проверка `update.bat doctor --profile nvidia --inference` должна
+увидеть реальное исполнение CUDA-узлов, а не только доступный provider.
 
 Windows-поиск DLL приложения: `CUDA_DLL_PATH` → `bin/cuda/` проекта →
 NVIDIA-пакеты текущего venv → поддерживаемый соседний torch →
@@ -131,18 +141,23 @@ NVIDIA-пакеты текущего venv → поддерживаемый со�
 
 ### 4. Проверенный коммерчески разрешённый набор моделей
 
-Сервер читает только `AI_MODEL_MANIFEST=models/store-v1/manifest.json`.
-Во время запуска модели не скачиваются. Подготовьте их отдельным окружением:
+Сервер читает `AI_MODEL_MANIFEST` (по умолчанию `models/store-v1/manifest.json`).
+Оператор устанавливает готовый bundle; следующая сборка — только для
+сопровождающего приложения, в отдельном окружении:
 
 ```bat
-py -m venv .model-build
+py -3.14 -m venv .model-build
 .model-build\Scripts\python.exe -m pip install -r tools\model_build_requirements.txt
-.model-build\Scripts\python.exe tools\prepare_models.py --output models/store-v1 --device cpu
+.model-build\Scripts\python.exe tools\prepare_models.py --output models/prepared --device cpu
 ```
 
 Для проверки CUDA и допустимых FP16-вариантов используйте `--device cuda`.
 Ошибочная конверсия не заменяет рабочий набор; вместо неё остаётся полная FP32-модель.
 Проверяются реальные N=1/4 и все 17 векторов, а не только объявленные размеры.
+Не направляйте сборщик в активный `AI_MODEL_MANIFEST`. Для model-only обновления
+остановите сервер и watcher, затем выполните
+`update.bat models --bundle models\prepared --profile cpu` (либо `nvidia`).
+Перед заменой manifest сохраняются БД и конфигурация; старые generations остаются.
 Профиль CUDA проверяет исполнение тяжёлых узлов; список доступных провайдеров этого не доказывает.
 
 | Назначение | Выбранный источник | Грант |

@@ -598,18 +598,27 @@ def loader_does_not_create_runtime_sessions_or_use_network():
             assert set(fixture.load().component_status.values()) == {"READY"}
 
 
-def color_detector_fixture(fixture, *, dynamic=True):
+def color_detector_fixture(fixture, *, dynamic=True, people=None):
     import numpy as np
     from onnx import numpy_helper
     inputs, outputs = fixture.specifications["person"]
+    if people is None:
+        people = [([192., 192., 416., 416.], 1.)]
+    classes = np.ones((1, 300), dtype=np.int64)
+    native_boxes = np.zeros((1, 300, 4), dtype=np.float32)
+    weights = np.zeros((1, 300), dtype=np.float32)
+    for index, (box, score) in enumerate(people):
+        classes[0, index] = 0
+        native_boxes[0, index] = box
+        weights[0, index] = score
     initializers = [
         numpy_helper.from_array(np.array([0], dtype=np.int64), "zero"),
         numpy_helper.from_array(np.array([1], dtype=np.int64), "one_axis"),
         numpy_helper.from_array(np.array([300], dtype=np.int64), "count"),
         numpy_helper.from_array(np.array([4], dtype=np.int64), "four"),
-        numpy_helper.from_array(np.array([[0] + [1] * 299], dtype=np.int64), "classes"),
-        numpy_helper.from_array(np.tile(np.array([[[192., 192., 416., 416.]]],
-                                                dtype=np.float32), (1, 300, 1)), "square"),
+        numpy_helper.from_array(classes, "classes"),
+        numpy_helper.from_array(native_boxes, "square"),
+        numpy_helper.from_array(weights, "score_weights"),
     ]
     if not dynamic:
         initializers.append(numpy_helper.from_array(np.array([1], dtype=np.int64), "one_batch"))
@@ -623,7 +632,8 @@ def color_detector_fixture(fixture, *, dynamic=True):
         helper.make_node("Unsqueeze", ["red_mean", "one_axis"], ["score_column"]),
         helper.make_node("Identity", ["score_column"], ["score_batch"]) if dynamic else
         helper.make_node("Gather", ["score_column", "zero"], ["score_batch"], axis=0),
-        helper.make_node("Expand", ["score_batch", "rows"], ["scores"]),
+        helper.make_node("Expand", ["score_batch", "rows"], ["raw_scores"]),
+        helper.make_node("Mul", ["raw_scores", "score_weights"], ["scores"]),
         helper.make_node("Expand", ["classes", "rows"], ["labels"]),
         helper.make_node("Expand", ["square", "box_shape"], ["boxes"]),
     ]
@@ -680,6 +690,66 @@ def dfine_rejects_actual_batch_shape_mismatch_instead_of_dropping_a_camera():
             assert exc.code == "MODEL_CONTRACT_INVALID" and exc.component == "person"
         else:
             raise AssertionError("A malformed batch silently dropped a camera")
+
+
+@test
+def dfine_removes_dominated_duplicates_after_clipping_regardless_of_query_order():
+    import numpy as np
+    people = [
+        ([-100., 0., 300., 500.], .2),
+        ([20., 0., 260., 500.], .3),
+        ([0., 0., 300., 500.], .9),
+        ([400., 0., 620., 500.], .2),
+    ]
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[:, :, 2] = 255
+    for candidates in (people, people[::-1]):
+        with tempfile.TemporaryDirectory() as directory:
+            detector = color_detector_fixture(BundleFixture(Path(directory)), people=candidates)
+            result = detector.detect(frame)
+            np.testing.assert_allclose([box for box, _score in result],
+                                       [[0., 0., 300., 500.], [400., 0., 620., 500.]])
+            np.testing.assert_allclose([score for _box, score in result], [.9, .2])
+            # Suppression is per frame, not across a batch or a dark neighbour.
+            batched = detector.detect_batch([frame, np.zeros_like(frame), frame])
+            assert [len(rows) for rows in batched] == [2, 0, 2]
+
+
+@test
+def dfine_retains_competing_people_and_conservative_overlap_boundaries():
+    import numpy as np
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[:, :, 2] = 255
+    first = [0., 0., 200., 500.]
+    cases = [
+        ([(first, .9), ([20., 0., 220., 500.], .8)], [first, [20., 0., 220., 500.]]),
+        ([(first, .9), (first, .45)], [first, first]),
+        ([(first, .2), (first, .2)], [first, first]),
+        ([(first, .9), ([0., 0., 100., 500.], .2)], [first, [0., 0., 100., 500.]]),
+        ([(first, .9), ([100., 0., 300., 500.], .2)], [first, [100., 0., 300., 500.]]),
+        ([], []),
+    ]
+    for people, expected in cases:
+        with tempfile.TemporaryDirectory() as directory:
+            detector = color_detector_fixture(BundleFixture(Path(directory)), people=people)
+            result = detector.detect(frame)
+            assert len(result) == len(expected)
+            if expected:
+                np.testing.assert_allclose([box for box, _score in result], expected)
+
+
+@test
+def dfine_does_not_suppress_a_distinct_person_through_a_discarded_duplicate():
+    import numpy as np
+    people = [([0., 0., 200., 500.], .9), ([50., 0., 250., 500.], .3),
+              ([100., 0., 300., 500.], .1)]
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[:, :, 2] = 255
+    with tempfile.TemporaryDirectory() as directory:
+        detector = color_detector_fixture(BundleFixture(Path(directory)), people=people)
+        result = detector.detect(frame)
+        np.testing.assert_allclose([box for box, _score in result],
+                                   [[0., 0., 200., 500.], [100., 0., 300., 500.]])
 
 
 if __name__ == "__main__":

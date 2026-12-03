@@ -7,6 +7,7 @@
     http://localhost:8000
 """
 import logging
+import os
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -46,6 +47,7 @@ from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
 from app.time_utils import utcnow
 from app.services.telegram_service import TelegramNotifier
 from app.media.process_guard import MediaProcessGuard
+from app.installation_guard import server_process_lock
 from app.services.recording_service import RecordingManager
 from app.media.playback import PlaybackManager
 from app.services.settings_service import SettingsService
@@ -74,7 +76,7 @@ for _log in (logging.getLogger(), logging.getLogger("uvicorn"),
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def _application_lifespan(app: FastAPI):
     # Self-containing job must precede even incumbent live-reader/probe children.
     # Its sole handle intentionally survives lifespan teardown until process death.
     MediaProcessGuard.initialize()
@@ -294,6 +296,15 @@ async def lifespan(app: FastAPI):
         logger.info("Приложение остановлено")
         diagnostic_logger.removeHandler(app.state.diagnostics.ring)
         app.state.diagnostics.ring.close()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Evaluation must never create deployment state beside the real application.
+    root = Path(os.environ.get("NA_MESTE_EVALUATION_ROOT", BASE_DIR))
+    with server_process_lock(root):
+        async with _application_lifespan(app):
+            yield
 
 
 app = FastAPI(title="Мониторинг", lifespan=lifespan)
