@@ -1,11 +1,15 @@
-"""Manual recording, bounded local timelines and process-local browser playback."""
+"""Local recording, bounded catalog queries and process-local browser playback."""
 from datetime import datetime, timezone
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from sqlalchemy.orm import Session
 
 from app.api.operator_security import require_operator_request
+from app.database.database import get_db
+from app.media import recording_catalog
 from app.services.recording_service import RecordingManager, SessionView
 from app.media.playback import timestamp
 
@@ -77,11 +81,30 @@ def get_playback_manager(request: Request):
     return manager
 
 
+CameraIds = Annotated[list[Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]] | None, Query(max_length=200)]
+PageLimit = Annotated[int, Query(ge=1, le=5000)]
+PageOffset = Annotated[int, Query(ge=0, le=9_007_199_254_740_991)]
+
+
 @router.get("/timeline")
-def timeline(camera_id: int = Query(gt=0),
-             start: str = Query(alias="from"), end: str = Query(alias="to"),
-             manager=Depends(get_playback_manager)):
-    return manager.timeline(camera_id, start, end)
+def timeline(start: str = Query(alias="from"), end: str = Query(alias="to"),
+             camera_id: CameraIds = None, grouped: bool = False,
+             limit: PageLimit = 2000, offset: PageOffset = 0, db: Session = Depends(get_db)):
+    return recording_catalog.timeline(db, camera_id, start, end, grouped=grouped, limit=limit, offset=offset)
+
+
+@router.get("/days")
+def days(start: str = Query(alias="from"), end: str = Query(alias="to"),
+         camera_id: CameraIds = None, limit: PageLimit = 1000, offset: PageOffset = 0,
+         db: Session = Depends(get_db)):
+    return recording_catalog.days(db, camera_id, start, end, limit=limit, offset=offset)
+
+
+@router.get("/cameras")
+def cameras(start: str = Query(alias="from"), end: str = Query(alias="to"),
+            camera_id: CameraIds = None, limit: PageLimit = 200, offset: PageOffset = 0,
+            db: Session = Depends(get_db)):
+    return recording_catalog.cameras(db, camera_id, start, end, limit=limit, offset=offset)
 
 
 @router.post("/playbacks", status_code=202, dependencies=[Depends(require_operator_request)])

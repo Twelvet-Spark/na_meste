@@ -102,9 +102,11 @@ A visit shows its details, saved person image, aligned face and events. The empl
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 
-## 5. Manual recording and local playback
+## 5. Local recording and playback
 
 On a camera page, explicitly start **Локальная запись** for **1–1440 minutes**, after confirming retention. Default/max request duration is 24 hours, not retention. Stop finalizes the last usable partial segment. Recording uses a separate FFmpeg process, copies H.264/HEVC video without audio, and does not run recognition or generate attendance events.
+
+Automatic recording is configured by camera profile: `continuous_recording=true` selects 24/7; otherwise `recording_intervals` applies (empty means manual only). Windows use the site's attendance UTC offset, not browser time. A disabled camera never auto-records; hidden cameras and cameras without AI can still record. One camera has one recorder; an overlapping manual start returns 409. When there is history, disable the camera instead of deleting it.
 
 `RECORDING_ROOT` defaults to `data/recordings` (relative paths resolve from the app root). Defaults: 14-day retention, **150 GB** total media budget, **2 GB** free-space reserve. Active files and playback cache count toward the budget; safe old unoccupied files can expire earlier under pressure. If space cannot be freed safely, recording/playback stops rather than exceeding policy. Timestamps approximate server receipt, not camera exposure.
 
@@ -112,7 +114,7 @@ At `/recordings`, choose a camera and a search interval up to 24 hours. Only vid
 
 Select a segment/time for progressive browser HLS playback. Requires FFmpeg/ffprobe and `libx264`; H.264/HEVC are transcoded without audio. hls.js is served locally, with native HLS where supported. Only **one converter** is allowed; one playback covers at most one hour of continuous recording. ±10-second/time jumps beyond the buffer create a new request; actual gaps require choosing the next recording. Playback speed is 1×.
 
-Cache is capped at 2 GB within the media budget. After cache expiry, resume creates a request at the saved historical time, not live. Leaving/changing playback closes that playback, not manual recording. Interrupted recordings are marked interrupted on restart and are not resumed. Historical local files remain associated with their old source/time; playback never updates work hours or offers employee/face search.
+Cache is capped at 2 GB within the media budget. After cache expiry, resume creates a request at the saved historical time, not live. Leaving/changing playback closes only playback. On restart unfinished sessions become interrupted; scheduled cameras get new sessions when due, but manual requests are not resumed. Historical local files stay associated with their original source/time; playback never updates work hours or offers employee/face search.
 
 Windows storage ownership and Job containment fail closed. Unsupported/unavailable containment/storage can return 503; this is not a reason to bypass isolation or run extra workers.
 

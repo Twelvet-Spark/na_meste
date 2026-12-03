@@ -75,15 +75,15 @@ class Backoff:
 
     def __init__(self, max_delay: float = 30.0):
         self.max_delay = max_delay
-        self._attempt = 0
+        self._delay = 1.0
 
     def next(self) -> float:
-        delay = min(2.0 ** self._attempt, self.max_delay)
-        self._attempt += 1
+        delay = min(self._delay, self.max_delay)
+        self._delay = min(delay * 2, self.max_delay)
         return delay
 
     def reset(self) -> None:
-        self._attempt = 0
+        self._delay = 1.0
 
 
 @dataclass(frozen=True, slots=True)

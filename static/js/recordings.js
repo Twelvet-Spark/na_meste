@@ -257,7 +257,8 @@
       const data = await ui.api(`/api/recordings/timeline?${params}`, { cache: 'no-store' });
       if (token !== searchGeneration) return;
       renderTimeline(data);
-      ui.message($('recordings-search-status'), `Найдено фрагментов: ${data.intervals.length}. Разрывов: ${data.gaps.length}.`);
+      const partial = data.next_offset === null ? '' : ' Показана часть результатов. Сократите период поиска.';
+      ui.message($('recordings-search-status'), `Найдено фрагментов: ${data.intervals.length}. Разрывов: ${data.gaps.length}.${partial}`);
       return token;
     } catch (error) {
       if (token === searchGeneration) {

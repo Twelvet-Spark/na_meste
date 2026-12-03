@@ -46,7 +46,7 @@ TESTS = []
 BASE = datetime(2026, 11, 12, 10, 0, 0)
 ACTIVE = {"STARTING", "RECORDING", "RECONNECTING", "STOPPING"}
 VIEW_KEYS = {"id", "camera_id", "camera_name", "source_revision", "requested_at",
-             "started_at", "deadline_at", "ended_at", "status", "reason_code",
+             "started_at", "deadline_at", "ended_at", "status", "reason_code", "automatic",
              "bytes_recorded", "available_from", "available_to"}
 SECRET = "do-not-expose-recording-password"
 
@@ -1933,6 +1933,267 @@ def test_playback_cache_only_exhaustion_stops_worker_with_response_leased_output
         r.clock.advance(121)
         storage.enforce()
         assert all(not path.exists() for path in paths), "Completed responses leaked their cache leases"
+
+def set_recording_profile(r, **changes):
+    path = f"/api/cameras/{r.source.id}"
+    revision = r.client.json("GET", path)["profile"]["revision"]
+    return r.client.json("PUT", f"{path}/profile", {"expected_revision": revision, **changes})
+
+
+def automatic_session(r, *, after=None, revision=None):
+    return eventually(lambda: next((row for row in rows(r.engine, "recording_sessions")
+                                    if row["camera_id"] == r.source.id and row["status"] in ACTIVE
+                                    and row["id"] != after and (revision is None or row["source_revision"] == revision)),
+                                   None))
+
+
+@test
+def test_24h_automatic_startup_rotation_source_change_disable_and_restart():
+    with rig(start_manager=False) as r:
+        set_recording_profile(r, continuous_recording=True, ai_enabled=False)
+        with r.engine.begin() as db:
+            db.exec_driver_sql("UPDATE camera_profiles SET hidden=1 WHERE camera_id=?", (r.source.id,))
+        r.manager = r.make_manager()
+        first = automatic_session(r)
+        first_process = eventually(lambda: r.factory.processes and r.factory.processes[0])
+        first_path = first_process.appear()
+        eventually(lambda: current(r, first["id"])["status"] == "RECORDING")
+        result = r.client.json("GET", "/api/cameras")[0]
+        assert result["automatic_recording"]["active"] and result["recording"]["automatic"]
+        assert result["profile"]["ai_enabled"] is False
+        status = r.client.json("GET", "/api/recordings/status")
+        assert status["sessions"][0]["automatic"] and status["sessions"][0]["status"] == "RECORDING"
+        rejects(409, lambda: r.manager.start(r.source.id, uuid4(), 60), "RECORDING_ALREADY_ACTIVE")
+        rejects(409, lambda: r.manager.stop(first["id"]), "AUTOMATIC_RECORDING_CONTROLLED_BY_PROFILE")
+        assert r.client.request("DELETE", f"/api/cameras/{r.source.id}")[0] == 409
+        assert first_process.poll() is None
+        r.clock.advance(86400)
+        second = automatic_session(r, after=first["id"])
+        second_process = eventually(lambda: len(r.factory.processes) == 2 and r.factory.processes[-1])
+        assert first_process.poll() is not None and first_path.exists()
+        r.manager.source_changed(update(r, channel=2))
+        third = automatic_session(r, after=second["id"], revision=2)
+        third_process = eventually(lambda: len(r.factory.processes) == 3 and r.factory.processes[-1])
+        assert second_process.poll() is not None
+        r.manager.shutdown()
+        assert third_process.poll() is not None
+        r.manager = r.make_manager()
+        fourth = automatic_session(r, after=third["id"], revision=2)
+        fourth_process = eventually(lambda: len(r.factory.processes) == 4 and r.factory.processes[-1])
+        set_recording_profile(r, continuous_recording=False)
+        eventually(lambda: current(r, fourth["id"])["status"] == "STOPPED")
+        assert fourth_process.poll() is not None and first_path.exists()
+        assert start(r, seconds=60)["automatic"] is False
+
+
+@test
+def test_weekly_overnight_uses_site_offset_and_half_open_boundaries_after_restart():
+    with rig(start_manager=False, policy={"attendance_utc_offset_minutes": 330}) as r:
+        window = {"weekday": 6, "start_minute": 23 * 60, "end_minute": 60}
+        response = set_recording_profile(r, recording_intervals=[window])
+        assert response["profile"]["recording_intervals"] == [
+            {"weekday": 0, "start_minute": 0, "end_minute": 60},
+            {"weekday": 6, "start_minute": 1380, "end_minute": 1440}]
+        # Sunday at 22:59:59 local, a different day/week from UTC at local midnight.
+        r.clock.utc = datetime(2026, 11, 15, 17, 29, 59)
+        r.manager = r.make_manager()
+        assert r.client.json("GET", "/api/cameras")[0]["automatic_recording"]["scheduled_now"] is False
+        assert not rows(r.engine, "recording_sessions")
+        r.clock.advance(1)
+        first = automatic_session(r)
+        process = eventually(lambda: r.factory.processes and r.factory.processes[0])
+        r.clock.advance(3600)
+        r.manager.shutdown()
+        assert process.poll() is not None
+        r.manager = r.make_manager()
+        inside = automatic_session(r, after=first["id"])
+        inside_process = eventually(lambda: len(r.factory.processes) == 2 and r.factory.processes[-1])
+        r.clock.advance(3600)
+        eventually(lambda: current(r, inside["id"])["reason_code"] == "RECORDING_OUTSIDE_SCHEDULE")
+        assert inside_process.poll() is not None
+        r.manager.shutdown()
+        r.manager = r.make_manager()
+        assert r.client.json("GET", "/api/cameras")[0]["automatic_recording"]["scheduled_now"] is False
+        assert len(rows(r.engine, "recording_sessions")) == 2
+
+
+@test
+def test_automatic_reconnects_with_backoff_without_expiring_manual_owner():
+    with rig() as r:
+        manual = start(r, seconds=60)
+        manual_process = r.factory.processes[0]
+        set_recording_profile(r, continuous_recording=True)
+        assert manual_process.poll() is None
+        r.clock.advance(60)
+        automatic = automatic_session(r, after=manual["id"])
+        process = eventually(lambda: len(r.factory.processes) == 2 and r.factory.processes[-1])
+        assert manual_process.poll() is not None
+        process.terminate()
+        eventually(lambda: current(r, automatic["id"])["status"] == "RECONNECTING")
+        r.factory.failure = True
+        r.clock.advance(1)
+        # The connection is inserted before Popen. Wait for the committed launch
+        # failure (after backoff starts), not just for that pre-admission row.
+        eventually(lambda: current(r, automatic["id"])["reason_code"] == "MEDIA_LAUNCH_FAILED")
+        r.factory.failure = False
+        r.clock.advance(1)
+        assert len(r.factory.processes) == 2
+        r.clock.advance(2)
+        following = eventually(lambda: len(r.factory.processes) == 3 and r.factory.processes[-1])
+        following.appear()
+        eventually(lambda: current(r, automatic["id"])["status"] == "RECORDING")
+        r.manager.source_changed(update(r, enabled=False))
+        eventually(lambda: current(r, automatic["id"])["reason_code"] == "CAMERA_DISABLED")
+        assert following.poll() is not None
+        r.manager.source_changed(update(r, enabled=True))
+        automatic_session(r, after=automatic["id"])
+
+
+@test
+def test_deleting_scheduled_camera_without_history_prevents_future_admission():
+    with rig(policy={"attendance_utc_offset_minutes": 0}) as r:
+        set_recording_profile(r, recording_intervals=[{"weekday": 3, "start_minute": 601, "end_minute": 602}])
+        assert r.client.request("DELETE", f"/api/cameras/{r.source.id}")[0] == 204
+        r.clock.advance(60)
+        r.manager.shutdown()
+        r.manager = r.make_manager()
+        assert r.client.json("GET", "/api/cameras") == []
+        assert not rows(r.engine, "recording_sessions") and not r.factory.processes
+
+
+@test
+def test_automatic_storage_rotates_oldest_then_reports_and_recovers_from_full():
+    with rig(policy={"recording_min_free_bytes": 10, "recording_max_bytes": 500_000_000,
+                     "frame_stall_timeout": 90}) as r:
+        set_recording_profile(r, continuous_recording=True)
+        automatic = automatic_session(r)
+        process = eventually(lambda: r.factory.processes and r.factory.processes[0])
+        paths = []
+        for i in range(2):
+            path = process.appear(sequence=i)
+            paths.append(path)
+            eventually(lambda: len(rows(r.engine, "recording_segments")) == i + 1)
+            r.clock.advance(60)
+            process.close_segment(sequence=i, start=60 * i, end=60 * (i + 1))
+            eventually(lambda: sum(row["state"] == "READY" for row in rows(r.engine, "recording_segments")) == i + 1)
+        owned_root = r.directory.resolve()
+        assert r.root.resolve().is_relative_to(owned_root)
+        sentinel = r.directory / "not-in-recordings.mkv"
+        sentinel.write_bytes(b"not managed")
+        total, _, reserve = r.manager.storage.usage()
+        r.manager.storage.configure_limits(14, total + reserve - 1)
+        eventually(lambda: not paths[0].exists())
+        assert paths[1].exists() and process.poll() is None
+        r.factory.free = 0
+        eventually(lambda: current(r, automatic["id"])["reason_code"] == "STORAGE_FULL")
+        status = r.client.json("GET", "/api/recordings/status")
+        assert status["storage"]["reason_code"] == "STORAGE_FULL"
+        assert status["storage"]["free_bytes"] == 0
+        assert r.client.json("GET", "/api/cameras")[0]["automatic_recording"]["reason_code"] == "STORAGE_FULL"
+        assert sentinel.read_bytes() == b"not managed" and process.poll() is not None
+        r.factory.free = 10**12
+        automatic_session(r, after=automatic["id"])
+
+
+@test
+def test_browse_without_camera_ids_and_calendar_respect_coverage_and_pagination():
+    with playback_rig(duration=60, policy={"attendance_utc_offset_minutes": 330}) as r:
+        append_local_segment(r, start_seconds=8 * 3600 + 29 * 60 + 30, duration=60)
+        with Session(r.engine) as db:
+            other = camera_service.create_camera(db, camera_service.CameraCreate(
+                name="Other", nvr_host="fixture.invalid", username="operator", password=SECRET, channel=2))
+        with r.engine.begin() as db:
+            db.exec_driver_sql("UPDATE recording_segments SET camera_id=? WHERE started_at>?",
+                               (other.id, BASE + timedelta(hours=1)))
+        params = "from=2026-11-12T10:00:00Z&to=2026-11-12T20:00:00Z"
+        def browse(route, suffix=""):
+            return r.client.json("GET", f"/api/recordings/{route}?{params}{suffix}")
+
+        result = browse("timeline")
+        assert [item["camera_id"] for item in result["cameras"]] == [r.source.id, other.id]
+        first = browse("timeline", f"&camera_id={other.id}&camera_id={r.source.id}&limit=1")
+        assert first["next_offset"] == 1 and sum(len(item["intervals"]) for item in first["cameras"]) == 1
+        second = browse("timeline", "&limit=1&offset=1")
+        assert second["cameras"][0]["intervals"][0]["state"] == "READY"
+        assert second["next_offset"] is None
+        assert timeline(r)["camera_id"] == r.source.id
+        days = browse("days")
+        assert days["utc_offset_minutes"] == 330
+        assert days["cameras"] == [{"camera_id": r.source.id, "days": ["2026-11-12"]},
+                                   {"camera_id": other.id, "days": ["2026-11-12", "2026-11-13"]}]
+        assert browse("days", f"&camera_id={other.id}")["cameras"] == days["cameras"][1:]
+        assert [item["camera_id"] for item in browse("cameras")["cameras"]] == [r.source.id, other.id]
+        assert browse("days", "&limit=1&offset=2")["cameras"] == [
+            {"camera_id": other.id, "days": ["2026-11-13"]}]
+        assert browse("cameras", "&limit=1")["next_offset"] == 1
+        assert browse("timeline", f"&camera_id={r.source.id}&grouped=true")["cameras"][0]["camera_id"] == r.source.id
+        with r.engine.begin() as db:
+            db.exec_driver_sql("UPDATE recording_segments SET state='EXPIRED' WHERE camera_id=?", (other.id,))
+        assert [item["camera_id"] for item in browse("days")["cameras"]] == [r.source.id]
+        assert [item["camera_id"] for item in browse("cameras")["cameras"]] == [r.source.id]
+        r.client.json("GET", "/api/recordings/timeline?" + params + "&camera_id=0", status=422)
+        r.client.json("GET", "/api/recordings/timeline?" + params + "&camera_id=999", status=404)
+        r.client.json("GET", "/api/recordings/days?from=2025-01-01T00:00:00Z&to=2026-04-01T00:00:00Z", status=422)
+        assert_media_private(result)
+
+
+@test
+def test_automatic_first_launch_failure_backs_off_without_creating_more_sessions():
+    with rig(start_manager=False) as r:
+        set_recording_profile(r, continuous_recording=True)
+        r.factory.failure = True
+        r.manager = r.make_manager()
+        session = automatic_session(r)
+        eventually(lambda: current(r, session["id"])["reason_code"] == "MEDIA_LAUNCH_FAILED")
+        assert len(rows(r.engine, "recording_connections")) == 1
+        r.clock.advance(1)
+        eventually(lambda: sum(row["closed_at"] is not None for row in rows(r.engine, "recording_connections")) == 2)
+        r.factory.failure = False
+        r.clock.advance(1)
+        assert not r.factory.processes
+
+        def retry():
+            if r.factory.processes:
+                return r.factory.processes[-1]
+            r.clock.advance(.25)
+
+        process = eventually(retry)
+        launches = sorted(utc(row["created_at"]) for row in rows(r.engine, "recording_connections"))
+        assert len(launches) == 3 and launches[2] - launches[1] >= timedelta(seconds=2)
+        process.appear()
+        eventually(lambda: current(r, session["id"])["status"] == "RECORDING")
+        assert len(rows(r.engine, "recording_sessions")) == 1
+
+
+@test
+def test_automatic_holds_slot_until_stubborn_recorder_exits_then_resumes():
+    with rig() as r:
+        set_recording_profile(r, continuous_recording=True)
+        first = automatic_session(r)
+        process = eventually(lambda: r.factory.processes and r.factory.processes[0])
+        with patch("app.media.recorder.stop_process", side_effect=OSError("fixture still running")):
+            set_recording_profile(r, continuous_recording=False)
+            eventually(lambda: current(r, first["id"])["reason_code"] == "MEDIA_STOP_PENDING")
+            set_recording_profile(r, continuous_recording=True)
+            assert len(rows(r.engine, "recording_sessions")) == 1 and process.poll() is None
+        process.finish()
+        next_session = automatic_session(r, after=first["id"])
+        assert current(r, first["id"])["ended_at"] and next_session["source_revision"] == 1
+
+
+@test
+def test_camera_catalog_prefers_running_session_at_same_clock_instant():
+    with rig() as r:
+        manual = start(r, request_id="00000000-0000-4000-8000-000000000001")
+        r.manager.stop(manual["id"])
+        set_recording_profile(r, continuous_recording=True)
+        session = automatic_session(r, after=manual["id"])
+        process = eventually(lambda: len(r.factory.processes) == 2 and r.factory.processes[-1])
+        process.appear()
+        eventually(lambda: current(r, session["id"])["status"] == "RECORDING")
+        camera = r.client.json("GET", "/api/cameras")[0]
+        assert camera["recording"]["id"] == session["id"] and camera["automatic_recording"]["active"]
+        assert r.client.json("GET", f"/api/recordings/sessions?camera_id={r.source.id}&limit=1")[0]["id"] == session["id"]
 
 
 if __name__ == "__main__":

@@ -96,13 +96,14 @@ def camera_responses_carry_profile_and_attendance_state():
         assert [c["id"] for c in cameras] == [1, 2, 3]
         assert cameras[0]["profile"] == dict(
             workplace_id=None, workplace_name=None, workplace_active=None,
-            ai_enabled=True, ai_fps=None, time_tracking=False, revision=0)
+            ai_enabled=True, ai_fps=None, time_tracking=False, revision=0,
+            continuous_recording=False, recording_intervals=[])
         assert cameras[0]["attendance"] == dict(source_revision=1)
         saved = f.client.json("PUT", "/api/cameras/1/profile", dict(
             expected_revision=0, workplace_id=1, ai_fps=2.5))
         assert saved["profile"] == dict(workplace_id=1, workplace_name="Касса", workplace_active=True,
                                         ai_enabled=True, ai_fps=2.5, time_tracking=False,
-                                        revision=1)
+                                        revision=1, continuous_recording=False, recording_intervals=[])
 
 
 @test
@@ -260,6 +261,35 @@ def deleting_a_camera_removes_its_profile():
         f.client.json("DELETE", "/api/cameras/3", status=204)
         with Session(f.engine) as db:
             assert db.get(CameraProfile, 3) is None and db.get(CameraProfile, 1) is not None
+
+@test
+def weekly_recording_is_atomic_and_bulk_toggles_24h_without_erasing_intervals():
+    with fixture() as f:
+        weekly = [{"weekday": 3, "start_minute": 600, "end_minute": 660}]
+        saved = f.client.json("PUT", "/api/cameras/1/profile",
+                              {"expected_revision": 0, "recording_intervals": weekly})["profile"]
+        assert saved["recording_intervals"] == weekly and saved["revision"] == 1
+        f.client.json("PUT", "/api/cameras/1/profile",
+                      {"expected_revision": 0, "recording_intervals": []}, status=409)
+        for change in (
+            {"recording_intervals": weekly + [{"weekday": 3, "start_minute": 650, "end_minute": 670}]},
+            {"recording_intervals": [{"weekday": 6, "start_minute": 1380, "end_minute": 60},
+                                     {"weekday": 0, "start_minute": 30, "end_minute": 90}]},
+            {"recording_intervals": None},
+            {"recording_intervals": [{"weekday": 0, "start_minute": 0, "end_minute": 0}]},
+            {"continuous_recording": None},
+        ):
+            f.client.json("PUT", "/api/cameras/1/profile", {"expected_revision": 1, **change}, status=422)
+            assert profile(f, 1) == saved
+        request = {"camera_ids": [1, 999, 2]}
+        result = f.client.json("POST", "/api/cameras/bulk", {**request, "action": "RECORD_ON"})
+        assert [item["ok"] for item in result["results"]] == [True, False, True]
+        assert profile(f, 1)["continuous_recording"] and profile(f, 2)["continuous_recording"]
+        f.client.json("POST", "/api/cameras/bulk", {**request, "action": "RECORD_OFF"})
+        assert not profile(f, 1)["continuous_recording"] and not profile(f, 2)["continuous_recording"]
+        assert profile(f, 1)["recording_intervals"] == weekly and profile(f, 1)["revision"] == 3
+        assert profile(f, 2)["recording_intervals"] == []
+
 
 
 if __name__ == "__main__":

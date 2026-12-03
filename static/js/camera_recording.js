@@ -21,8 +21,10 @@
     SOURCE_CHANGED: 'Подключение камеры изменилось. При необходимости начните новую запись.',
     CAMERA_DISABLED: 'Камера отключена. Существующую запись можно остановить независимо от живого видео.',
     RECORDING_ALREADY_ACTIVE: 'Для камеры уже выполняется запись. Обновите состояние.',
+    AUTOMATIC_RECORDING_CONTROLLED_BY_PROFILE: 'Автоматическая запись управляется профилем камеры.',
+    RECORDING_OUTSIDE_SCHEDULE: 'Автоматическая запись вне расписания или отключена.',
     CLOCK_DISCONTINUITY: 'Часы сервера изменились. Запись прервана, чтобы не присваивать кадрам неверное время.',
-    APPLICATION_RESTART: 'Сервер был перезапущен. Автоматического возобновления нет.',
+    APPLICATION_RESTART: 'Сервер был перезапущен. Ручную запись запустите снова; автоматическое расписание применяется при запуске.',
     APPLICATION_SHUTDOWN: 'Сервер завершил работу.',
     MEDIA_PROCESS_FAILED: 'Процесс записи завершился с ошибкой. Проверьте подключение и повторите запрос.',
     MEDIA_FINALIZATION_FAILED: 'Последний фрагмент не удалось завершить. Проверьте диск и состояние сервера.',
@@ -41,10 +43,13 @@
   function render() {
     const active = session && activeStates.has(session.status);
     startButton.disabled = busy || !available || !cameraEnabled || active;
-    stopButton.disabled = busy || !active || session.status === 'STOPPING';
-    byId('recording-state').textContent = session ? `${labels[session.status] || session.status}${session.reason_code ? '. ' + (reasons[session.reason_code] || 'Причина: ' + session.reason_code) : ''}` : 'Запись не ведётся';
+    stopButton.disabled = busy || !active || session.automatic || session.status === 'STOPPING';
+    const reason = session?.automatic && session.reason_code === 'STORAGE_FULL'
+      ? 'Недостаточно места. Автоматическая запись продолжится, когда место освободится.'
+      : reasons[session?.reason_code] || `Причина: ${session?.reason_code}`;
+    byId('recording-state').textContent = session ? `${session.automatic ? 'Авто: ' : ''}${labels[session.status] || session.status}${session.reason_code ? '. ' + reason : ''}` : 'Запись не ведётся';
     byId('recording-started').textContent = formatTime(session?.started_at);
-    byId('recording-deadline').textContent = formatTime(session?.deadline_at);
+    byId('recording-deadline').textContent = formatTime(session?.automatic ? null : session?.deadline_at);
     byId('recording-bytes').textContent = session ? `${(session.bytes_recorded / 1000000).toLocaleString('ru-RU', { maximumFractionDigits: 1 })} МБ` : '—';
     elapsed();
   }

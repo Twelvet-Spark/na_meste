@@ -94,10 +94,10 @@ async def lifespan(app: FastAPI):
             engine, settings.recording_root, app.state.manager.ffmpeg, app.state.manager.ffprobe)
     except HTTPException as exc:
         app.state.recording_error = exc.detail
-        logger.warning("Manual recording unavailable: %s", exc.detail)
+        logger.warning("Local recording unavailable: %s", exc.detail)
     except Exception:
         app.state.recording_error = "MEDIA_STORAGE_UNAVAILABLE"
-        logger.warning("Manual recording unavailable: MEDIA_STORAGE_UNAVAILABLE")
+        logger.warning("Local recording unavailable: MEDIA_STORAGE_UNAVAILABLE")
     app.state.playbacks = None
     app.state.playback_error = None
     if app.state.recordings is not None:
@@ -203,7 +203,7 @@ async def lifespan(app: FastAPI):
             try:
                 app.state.recordings.shutdown()
             except Exception:
-                logger.warning("Manual recording shutdown incomplete: MEDIA_STOP_PENDING")
+                logger.warning("Local recording shutdown incomplete: MEDIA_STOP_PENDING")
         # Join the sole producer first, then drain/persist its evidence and durable
         # stop timestamp before stopping readers or notification delivery.
         if app.state.ai_worker is not None:

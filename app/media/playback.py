@@ -183,19 +183,6 @@ class PlaybackManager:
                 RecordingGap.started_at).all() if row.ended_at is None or row.ended_at > start]
         return rows, gaps
 
-    def timeline(self, camera_id, start, end):
-        start, end = bounds(start, end)
-        self._require_camera(camera_id)
-        rows, gaps = self._local(camera_id, start, end)
-        return {
-            "camera_id": camera_id, "from": iso(start), "to": iso(end),
-            "time_basis": "approximate_server_recording_time",
-            "intervals": [{"id": row.id, "from": iso_start(max(start, row.start)),
-                           "to": iso(min(end, row.end)), "state": state} for row, state in rows],
-            "gaps": [{"from": iso_start(max(start, lower)), "to": iso(min(end, upper or end)),
-                      "reason": reason} for lower, upper, reason in gaps],
-        }
-
     def _local_selection(self, camera_id, at):
         rows, gaps = self._local(camera_id, at - timedelta(days=1), at + timedelta(days=1))
         pieces = []

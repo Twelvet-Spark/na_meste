@@ -37,6 +37,7 @@ from app.services import camera_service as service
 from app.services.camera_service import ConnectionTestRequest
 from app.api.operator_security import require_operator_request
 from app.services.dahua_service import DahuaSetup
+from app.time_utils import utcnow
 
 logger = logging.getLogger("app.api.cameras")
 
@@ -100,7 +101,8 @@ def _camera_or_404(db: Session, camera_id: int):
 
 
 def _camera_response(camera, manager: ReaderManager, request: Request, db: Session,
-                     profiles: dict | None = None, counts: tuple[int, int, int] | None = None) -> dict:
+                     profiles: dict | None = None, counts: tuple[int, int, int] | None = None,
+                     latest: dict | None = None) -> dict:
     """Камера без пароля + live-статус + счётчики людей (AI)."""
     data = service.camera_out(db, camera, profiles)
     data.update(manager.status(camera.id))
@@ -108,9 +110,29 @@ def _camera_response(camera, manager: ReaderManager, request: Request, db: Sessi
         counts = _overlay_counts(request, (camera.id,)).get(camera.id, (0, 0, 0))
     data["people_count"], data["known_count"], data["unknown_count"] = counts
     recordings = getattr(request.app.state, "recordings", None)
-    sessions = recordings.list_sessions(camera_id=camera.id, limit=1) if recordings is not None else []
-    data["recording"] = sessions[0].model_dump(mode="json") if sessions else None
+    if latest is None:
+        latest = recordings.latest_sessions([camera.id]) if recordings is not None else {}
+    session = latest.get(camera.id)
+    data["recording"] = session.model_dump(mode="json") if session else None
     data["recording_available"] = recordings is not None
+    profile = data["profile"] or {}
+    intervals = profile.get("recording_intervals", ())
+    continuous = profile.get("continuous_recording", False)
+    weekday, minute = service.recording_clock(recordings.now() if recordings is not None else utcnow())
+    scheduled = camera.enabled and (continuous or any(
+        entry["weekday"] == weekday and entry["start_minute"] <= minute < entry["end_minute"]
+        for entry in intervals))
+    session = data["recording"]
+    automatic = session if session and session["automatic"] else None
+    blocked = (recordings.storage_error or recordings.automatic_error if recordings is not None
+               else getattr(request.app.state, "recording_error", None))
+    data["automatic_recording"] = {
+        "mode": "continuous" if continuous else "weekly" if intervals else "manual",
+        "scheduled_now": scheduled,
+        "active": automatic is not None and automatic["status"] == "RECORDING",
+        "status": automatic["status"] if automatic else None,
+        "reason_code": (blocked if scheduled else None) or (automatic["reason_code"] if automatic else None),
+    }
     return data
 
 
@@ -208,7 +230,9 @@ def api_list_cameras(
     camera_ids = [camera.id for camera in cameras]
     profiles = service.profiles_by_camera(db, camera_ids)
     counts = _overlay_counts(request, camera_ids)
-    return [_camera_response(c, manager, request, db, profiles, counts.get(c.id, (0, 0, 0))) for c in cameras]
+    recordings = getattr(request.app.state, "recordings", None)
+    latest = recordings.latest_sessions(camera_ids) if recordings is not None else {}
+    return [_camera_response(c, manager, request, db, profiles, counts.get(c.id, (0, 0, 0)), latest) for c in cameras]
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_operator_request)])
@@ -290,7 +314,8 @@ class BulkCameraAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     camera_ids: list[StrictInt] = Field(min_length=1, max_length=200)
-    action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF"]
+    action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF",
+                    "RECORD_ON", "RECORD_OFF"]
     workplace_id: StrictInt | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -305,6 +330,7 @@ class BulkCameraAction(BaseModel):
 _BULK_PROFILE_CHANGES = {
     "AI_ON": {"ai_enabled": True}, "AI_OFF": {"ai_enabled": False},
     "TIME_ON": {"time_tracking": True}, "TIME_OFF": {"time_tracking": False},
+    "RECORD_ON": {"continuous_recording": True}, "RECORD_OFF": {"continuous_recording": False},
 }
 
 

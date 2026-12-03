@@ -3,21 +3,23 @@ import hashlib
 import json
 import logging
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import count
 from typing import Optional
 from uuid import UUID
 from typing import Literal
 
 from fastapi import HTTPException
+from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, field_validator, model_validator
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database.database import immediate_session
 from app.database.models import (
-    Camera, CameraProfile, HumanJournalGap, HumanVisit, OperatorRequest, PresenceSegment,
-    RecordingSession, RecordingSegment, Workplace,
+    Camera, CameraProfile, CameraRecordingInterval, HumanJournalGap, HumanVisit, OperatorRequest,
+    PresenceSegment, RecordingSession, RecordingSegment, Workplace,
 )
 from app.rtsp.source import CONNECTION_FIELDS, CameraDeletion, CameraSource
 from app.rtsp.dahua import build_rtsp_url, normalize_host
@@ -256,15 +258,27 @@ def list_cameras(db: Session) -> list[Camera]:
 
 
 def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
-    """Profile and source revision for many cameras in one query."""
+    """Batch profile, recording schedule and source revision."""
+    ids = list(ids)
+    intervals = {}
+    for camera_id, weekday, start, end in db.query(
+        CameraRecordingInterval.camera_id, CameraRecordingInterval.weekday,
+        CameraRecordingInterval.start_minute, CameraRecordingInterval.end_minute,
+    ).filter(CameraRecordingInterval.camera_id.in_(ids)).order_by(
+        CameraRecordingInterval.camera_id, CameraRecordingInterval.weekday,
+        CameraRecordingInterval.start_minute,
+    ):
+        intervals.setdefault(camera_id, []).append({"weekday": weekday, "start_minute": start, "end_minute": end})
     rows = db.query(CameraProfile, Workplace.name, Workplace.active).outerjoin(
         Workplace, Workplace.id == CameraProfile.workplace_id).filter(
-        CameraProfile.camera_id.in_(list(ids))).all()
+        CameraProfile.camera_id.in_(ids)).all()
     return {profile.camera_id: {
         "profile": {"workplace_id": profile.workplace_id, "workplace_name": workplace_name,
                     "workplace_active": workplace_active,
                     "ai_enabled": profile.ai_enabled, "ai_fps": profile.ai_fps,
-                    "time_tracking": profile.time_tracking, "revision": profile.revision},
+                    "time_tracking": profile.time_tracking, "revision": profile.revision,
+                    "continuous_recording": profile.continuous_recording,
+                    "recording_intervals": intervals.get(profile.camera_id, [])},
         "attendance": {"source_revision": profile.source_revision}}
         for profile, workplace_name, workplace_active in rows}
 
@@ -277,6 +291,14 @@ def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None
     return data
 
 
+class RecordingIntervalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weekday: StrictInt = Field(ge=0, le=6)
+    start_minute: StrictInt = Field(ge=0, lt=1440)
+    end_minute: StrictInt = Field(ge=0, le=1440)
+
+
 class CameraProfileUpdate(BaseModel):
     """Only supplied fields change; null workplace unassigns and null ai_fps restores the default rate."""
     model_config = ConfigDict(extra="forbid")
@@ -285,10 +307,35 @@ class CameraProfileUpdate(BaseModel):
     ai_enabled: StrictBool | None = None
     ai_fps: float | None = Field(default=None, gt=0, le=30, allow_inf_nan=False)
     time_tracking: StrictBool | None = None
+    continuous_recording: StrictBool | None = None
+    recording_intervals: list[RecordingIntervalInput] | None = Field(default=None, max_length=10080)
+
+    @field_validator("recording_intervals")
+    @classmethod
+    def normalize_recording_intervals(cls, intervals):
+        if intervals is None:
+            return None
+        canonical = []
+        for interval in intervals:
+            if interval.start_minute == interval.end_minute:
+                raise ValueError("Интервал записи не может иметь нулевую длину")
+            if interval.start_minute < interval.end_minute:
+                canonical.append(interval)
+            else:
+                canonical.append(RecordingIntervalInput(
+                    weekday=interval.weekday, start_minute=interval.start_minute, end_minute=1440))
+                if interval.end_minute:
+                    canonical.append(RecordingIntervalInput(
+                        weekday=(interval.weekday + 1) % 7, start_minute=0, end_minute=interval.end_minute))
+        canonical.sort(key=lambda item: (item.weekday, item.start_minute))
+        for before, after in zip(canonical, canonical[1:]):
+            if before.weekday == after.weekday and before.end_minute > after.start_minute:
+                raise ValueError("Интервалы записи не могут пересекаться")
+        return canonical
 
     @model_validator(mode="after")
     def validate_update(self):
-        for name in ("ai_enabled", "time_tracking"):
+        for name in ("ai_enabled", "time_tracking", "continuous_recording", "recording_intervals"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} не может быть null")
         return self
@@ -304,6 +351,7 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
     engine = db.get_bind().engine
     db.rollback()
     changes = data.model_dump(exclude_unset=True, exclude={"expected_revision"})
+    recording_intervals = changes.pop("recording_intervals", None)
     try:
         with immediate_session(engine, publish=True) as writer:
             if writer.get(Camera, camera_id) is None:
@@ -330,12 +378,43 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
                 if getattr(row, name) != value:
                     setattr(row, name, value)
                     changed = True
+            if recording_intervals is not None:
+                existing = writer.query(CameraRecordingInterval).filter_by(camera_id=camera_id).order_by(
+                    CameraRecordingInterval.weekday, CameraRecordingInterval.start_minute)
+                if recording_intervals != [
+                    {"weekday": entry.weekday, "start_minute": entry.start_minute, "end_minute": entry.end_minute}
+                    for entry in existing
+                ]:
+                    existing.order_by(None).delete(synchronize_session=False)
+                    writer.add_all(CameraRecordingInterval(camera_id=camera_id, **entry)
+                                   for entry in recording_intervals)
+                    changed = True
             if changed:
                 row.revision += 1
                 row.updated_at = utcnow()
         db.expire_all()
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Database unavailable; camera settings were not saved") from exc
+
+
+def recording_clock(now: datetime) -> tuple[int, int]:
+    local = now + timedelta(minutes=settings.attendance_utc_offset_minutes)
+    return local.weekday(), local.hour * 60 + local.minute
+
+
+def scheduled_recording_sources(db: Session, now: datetime, *, camera_id: int | None = None):
+    """Eligible enabled cameras; callers may narrow the query inside admission."""
+    weekday, minute = recording_clock(now)
+    interval = db.query(CameraRecordingInterval.camera_id).filter(
+        CameraRecordingInterval.camera_id == Camera.id,
+        CameraRecordingInterval.weekday == weekday,
+        CameraRecordingInterval.start_minute <= minute,
+        CameraRecordingInterval.end_minute > minute,
+    ).exists()
+    query = db.query(Camera.id, CameraProfile.source_revision).join(
+        CameraProfile, CameraProfile.camera_id == Camera.id).filter(
+        Camera.enabled.is_(True), or_(CameraProfile.continuous_recording.is_(True), interval))
+    return query if camera_id is None else query.filter(Camera.id == camera_id)
 
 
 def camera_snapshot(db: Session, camera_id: int) -> CameraSource | None:
@@ -387,6 +466,10 @@ def _batch_result(result: dict) -> dict:
             "workplace_id", "workplace_name", "workplace_active",
             "ai_enabled", "ai_fps", "time_tracking", "revision",
         )} if profile is not None else None)
+        if profile is not None:
+            # A batch creates new, manual-only profiles. Replay the creation
+            # snapshot, never today's schedule or arbitrary keys from an old receipt.
+            camera["profile"].update(continuous_recording=False, recording_intervals=[])
         attendance = row.get("attendance")
         camera["attendance"] = ({"source_revision": attendance["source_revision"]}
                                 if attendance is not None else None)
