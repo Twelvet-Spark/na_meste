@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database.database import immediate_session
 from app.database.models import (
-    Camera, CameraProfile, CameraRecordingInterval, HumanJournalGap, HumanVisit, OperatorRequest,
+    Camera, CameraGroup, CameraProfile, CameraRecordingInterval, HumanJournalGap, HumanVisit, OperatorRequest,
     PresenceSegment, RecordingSession, RecordingSegment, Workplace,
 )
 from app.rtsp.source import CONNECTION_FIELDS, CameraDeletion, CameraSource
@@ -253,34 +253,66 @@ def get_camera(db: Session, camera_id: int) -> Optional[Camera]:
     return db.get(Camera, camera_id)
 
 
-def list_cameras(db: Session) -> list[Camera]:
-    return db.query(Camera).order_by(Camera.channel, Camera.id).all()
+def _profile_query(db: Session, *entities):
+    return db.query(*entities, CameraProfile, Workplace.name, Workplace.active, CameraGroup.name).select_from(
+        CameraProfile).outerjoin(Workplace, Workplace.id == CameraProfile.workplace_id).outerjoin(
+        CameraGroup, CameraGroup.id == CameraProfile.group_id)
 
 
-def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
-    """Batch profile, recording schedule and source revision."""
-    ids = list(ids)
-    intervals = {}
+def camera_catalog(db: Session, *, group_id: int | Literal["none"] | None, hidden: bool | None,
+                   ai: bool | None, q: str | None) -> tuple[list[Camera], dict[int, dict]]:
+    query = _profile_query(db, Camera).join(Camera, Camera.id == CameraProfile.camera_id)
+    if group_id is not None:
+        query = query.filter(CameraProfile.group_id == (None if group_id == "none" else group_id))
+    if hidden is not None:
+        query = query.filter(CameraProfile.hidden == hidden)
+    if ai is not None:
+        query = query.filter(CameraProfile.ai_enabled == ai)
+    needle = q.strip().casefold() if q else ""
+    cameras, profiles = [], {}
+    for camera, profile, workplace_name, workplace_active, group_name in query.order_by(Camera.channel, Camera.id):
+        # SQLite LIKE/LOWER are ASCII-only. This catalog search is literal, not glob syntax.
+        if needle and not (needle in camera.name.casefold() or needle in camera.nvr_host.casefold()
+                           or needle in str(camera.channel)):
+            continue
+        cameras.append(camera)
+        profiles[camera.id] = _profile_view(profile, workplace_name, workplace_active, group_name)
+    _add_recording_intervals(db, profiles)
+    return cameras, profiles
+
+
+def _add_recording_intervals(db: Session, profiles: dict[int, dict]) -> None:
+    if not profiles:
+        return
     for camera_id, weekday, start, end in db.query(
         CameraRecordingInterval.camera_id, CameraRecordingInterval.weekday,
         CameraRecordingInterval.start_minute, CameraRecordingInterval.end_minute,
-    ).filter(CameraRecordingInterval.camera_id.in_(ids)).order_by(
+    ).filter(CameraRecordingInterval.camera_id.in_(profiles)).order_by(
         CameraRecordingInterval.camera_id, CameraRecordingInterval.weekday,
         CameraRecordingInterval.start_minute,
     ):
-        intervals.setdefault(camera_id, []).append({"weekday": weekday, "start_minute": start, "end_minute": end})
-    rows = db.query(CameraProfile, Workplace.name, Workplace.active).outerjoin(
-        Workplace, Workplace.id == CameraProfile.workplace_id).filter(
-        CameraProfile.camera_id.in_(ids)).all()
-    return {profile.camera_id: {
+        profiles[camera_id]["profile"]["recording_intervals"].append(
+            {"weekday": weekday, "start_minute": start, "end_minute": end})
+
+
+def _profile_view(profile, workplace_name, workplace_active, group_name) -> dict:
+    return {
         "profile": {"workplace_id": profile.workplace_id, "workplace_name": workplace_name,
                     "workplace_active": workplace_active,
+                    "group_id": profile.group_id, "group_name": group_name, "hidden": profile.hidden,
                     "ai_enabled": profile.ai_enabled, "ai_fps": profile.ai_fps,
                     "time_tracking": profile.time_tracking, "revision": profile.revision,
-                    "continuous_recording": profile.continuous_recording,
-                    "recording_intervals": intervals.get(profile.camera_id, [])},
-        "attendance": {"source_revision": profile.source_revision}}
-        for profile, workplace_name, workplace_active in rows}
+                    "continuous_recording": profile.continuous_recording, "recording_intervals": []},
+        "attendance": {"source_revision": profile.source_revision},
+    }
+
+
+def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
+    profiles = {profile.camera_id: _profile_view(profile, workplace_name, workplace_active, group_name)
+                for profile, workplace_name, workplace_active, group_name in
+                _profile_query(db).filter(CameraProfile.camera_id.in_(ids))}
+    _add_recording_intervals(db, profiles)
+    return profiles
 
 
 def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None = None) -> dict:
@@ -300,10 +332,12 @@ class RecordingIntervalInput(BaseModel):
 
 
 class CameraProfileUpdate(BaseModel):
-    """Only supplied fields change; null workplace unassigns and null ai_fps restores the default rate."""
+    """Partial profile update; null group/workplace unassigns, null AI rate restores its default."""
     model_config = ConfigDict(extra="forbid")
 
     workplace_id: StrictInt | None = Field(default=None, gt=0)
+    group_id: StrictInt | None = Field(default=None, gt=0)
+    hidden: StrictBool | None = None
     ai_enabled: StrictBool | None = None
     ai_fps: float | None = Field(default=None, gt=0, le=30, allow_inf_nan=False)
     time_tracking: StrictBool | None = None
@@ -335,7 +369,7 @@ class CameraProfileUpdate(BaseModel):
 
     @model_validator(mode="after")
     def validate_update(self):
-        for name in ("ai_enabled", "time_tracking", "continuous_recording", "recording_intervals"):
+        for name in ("ai_enabled", "time_tracking", "continuous_recording", "recording_intervals", "hidden"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} не может быть null")
         return self
@@ -361,6 +395,9 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
                 raise HTTPException(503, "Camera profile unavailable")
             if expected_revision is not None and row.revision != expected_revision:
                 raise HTTPException(409, "Настройки камеры изменились; обновите страницу")
+            group_id = changes.get("group_id")
+            if group_id is not None and writer.get(CameraGroup, group_id) is None:
+                raise HTTPException(422, "Группа камер не найдена")
             workplace_id = changes.get("workplace_id")
             if workplace_id is not None:
                 workplace = writer.get(Workplace, workplace_id)
@@ -469,7 +506,8 @@ def _batch_result(result: dict) -> dict:
         if profile is not None:
             # A batch creates new, manual-only profiles. Replay the creation
             # snapshot, never today's schedule or arbitrary keys from an old receipt.
-            camera["profile"].update(continuous_recording=False, recording_intervals=[])
+            camera["profile"].update(group_id=None, group_name=None, hidden=False,
+                                     continuous_recording=False, recording_intervals=[])
         attendance = row.get("attendance")
         camera["attendance"] = ({"source_revision": attendance["source_revision"]}
                                 if attendance is not None else None)

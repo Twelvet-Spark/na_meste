@@ -10,6 +10,7 @@
   const summary = document.getElementById('summary');
   const empty = document.getElementById('empty');
   const retry = document.getElementById('camera-retry');
+  const includeHidden = $('camera-include-hidden');
   const cards = new Map();
   const selected = new Set();
   const tabNodes = new Map();
@@ -118,7 +119,9 @@
     const boxes = node('div', 'boxes-overlay'); boxes.setAttribute('aria-hidden', 'true');
     link.append(image, unavailable, boxes);
     image.addEventListener('load', () => {
-      if (card.camera.enabled && card.camera.status === 'ONLINE') { image.hidden = false; unavailable.hidden = true; }
+      if (!card.camera.profile.hidden && card.camera.enabled && card.camera.status === 'ONLINE') {
+        image.hidden = false; unavailable.hidden = true;
+      }
     });
     image.addEventListener('error', () => { image.hidden = true; unavailable.hidden = false; card.boxes.replaceChildren(); });
     const head = node('div', 'cam-card-head');
@@ -179,15 +182,16 @@
     card.recording.textContent = camera.recording_available === false ? 'Запись: состояние недоступно'
       : recordingStates[camera.recording?.status] || 'Запись не ведётся';
     card.image.alt = `Предпросмотр: ${camera.name}`;
-    if (!camera.enabled || camera.status !== 'ONLINE') {
+    if (camera.profile.hidden || !camera.enabled || camera.status !== 'ONLINE') {
       card.previewAbort?.abort();
       card.boxes.replaceChildren();
       card.image.hidden = true; card.unavailable.hidden = false;
-      card.unavailable.textContent = camera.enabled ? 'Нет свежего видео' : 'Камера отключена';
+      card.unavailable.textContent = camera.profile.hidden ? 'Камера скрыта'
+        : camera.enabled ? 'Нет свежего видео' : 'Камера отключена';
     }
   }
   function previewVisible(card) {
-    if (document.hidden || !card.element.isConnected || !card.element.getClientRects().length) return false;
+    if (card.camera.profile.hidden || document.hidden || !card.element.isConnected || !card.element.getClientRects().length) return false;
     const rect = card.element.getBoundingClientRect();
     return rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
   }
@@ -257,7 +261,8 @@
   }
   async function loadCameras() {
     const ticket = ++sequence;
-    const results = await Promise.allSettled([ui.api('/api/cameras'), ui.api('/api/workplaces')]);
+    const catalog = includeHidden.checked ? '/api/cameras?include_hidden=true' : '/api/cameras';
+    const results = await Promise.allSettled([ui.api(catalog), ui.api('/api/workplaces')]);
     if (ticket !== sequence) return;
     const errors = [];
     if (results[1].status === 'fulfilled') { workplaces = results[1].value; renderWorkplaces(); }
@@ -276,7 +281,7 @@
     } else errors.push(`Не удалось обновить камеры. Показаны последние данные. ${results[0].reason.message}`);
     renderTabs(); renderSelection();
     const online = cameras.filter((camera) => camera.status === 'ONLINE').length;
-    summary.textContent = [cameras.length ? `Камер: ${cameras.length} · онлайн: ${online}` : 'Камеры ещё не добавлены.', ...errors].join(' ');
+    summary.textContent = [cameras.length ? `Камер в списке: ${cameras.length} · онлайн: ${online}` : 'В списке нет камер.', ...errors].join(' ');
     retry.hidden = errors.length === 0;
     refreshPreviews();
   }
@@ -316,6 +321,7 @@
     button.addEventListener('click', () => window.CameraSetup.openAdd(button));
   }
   retry.addEventListener('click', loadCameras);
+  includeHidden.addEventListener('change', loadCameras);
   window.addEventListener('cameras-changed', loadCameras);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) loadCameras();

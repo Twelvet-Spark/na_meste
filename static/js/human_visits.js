@@ -283,7 +283,7 @@
       UI.message($('visits-filter-status'), 'Не удалось загрузить варианты фильтра. ' + error.message + ' Обновите страницу, чтобы повторить.', 'error');
     }
   }
-  choices('/api/cameras', $('visits-camera'));
+  choices('/api/cameras?include_hidden=true', $('visits-camera'));
   choices('/api/employees', $('visits-employee'));
   load();
 })();

@@ -331,7 +331,7 @@
     const retry = $('recordings-cameras-retry');
     retry.disabled = true; select.disabled = true; $('recordings-find').disabled = true;
     try {
-      const cameras = await ui.api('/api/cameras');
+      const cameras = await ui.api('/api/cameras?include_hidden=true');
       if (leaving) return false;
       select.replaceChildren();
       for (const camera of cameras) {

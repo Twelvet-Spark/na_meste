@@ -15,6 +15,7 @@
     <section class="panel" aria-label="Подключённые камеры">
       <div class="directory-summary">
         <p id="summary" class="muted" role="status" aria-live="polite">Загрузка камер…</p>
+        <label class="checkbox-field"><input id="camera-include-hidden" type="checkbox">Показать скрытые</label>
         <button id="camera-retry" class="btn" type="button" hidden>Повторить загрузку</button>
       </div>
       <p class="muted small">Рамки показывают людей и известные системе имена. «Человек, %» — оценка детектора; сходство лица — не вероятность личности.</p>
@@ -24,7 +25,7 @@
         <p id="camera-tab-empty" class="empty" hidden>На этой вкладке пока нет камер. Выберите камеры во вкладке «Все» и назначьте им рабочее место.</p>
       </div>
       <div id="camera-card-store" hidden></div>
-      <div id="empty" class="empty" hidden><p>Добавьте первую камеру Dahua или несколько каналов регистратора.</p><button id="camera-empty-add" class="btn primary" type="button">Добавить устройство</button></div>
+      <div id="empty" class="empty" hidden><button id="camera-empty-add" class="btn primary" type="button">Добавить устройство</button></div>
     </section>
     <section id="camera-bulk" class="camera-bulk" aria-label="Действия с выбранными камерами" hidden>
       <div class="camera-bulk-heading">

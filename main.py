@@ -23,6 +23,7 @@ from app.ai.model_bundle import ModelBundle
 from app.ai.providers import provider_label
 from app.ai.worker import build_ai_worker, build_enroll_engine, loaded_providers
 from app.api.attendance import router as attendance_router
+from app.api.camera_groups import router as camera_groups_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
 from app.api.workplaces import router as workplaces_router
@@ -226,6 +227,7 @@ app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "app" / "templates")
 
 app.include_router(cameras_router)
+app.include_router(camera_groups_router)
 app.include_router(employees_router)
 app.include_router(workplaces_router)
 app.include_router(human_visits_router, prefix="/api/global-persons")

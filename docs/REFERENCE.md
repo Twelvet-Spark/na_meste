@@ -408,6 +408,54 @@ ffprobe -v error -rtsp_transport tcp -select_streams v:0 \
   -of json "rtsp://USER:ENCODED_PASSWORD@192.0.2.10:554/cam/realmonitor?channel=1&subtype=0"
 ```
 
+## Каталог камер и группы
+
+- `GET /api/cameras`: обычный список исключает скрытые камеры. `include_hidden=true`
+  возвращает также скрытые; явный `hidden=true|false` сильнее `include_hidden`.
+  `group_id=<ID>` выбирает группу, `group_id=none` — камеры без группы.
+  `ai=true|false` фильтрует сохранённый `profile.ai_enabled`, а не наличие кадра
+  или запущенного AI. `q` ищет буквальное вхождение в имени, хосте или номере
+  канала, независимо от регистра, в том числе для кириллицы. Фильтры сочетаются.
+- Камера возвращает `profile.group_id`, `profile.group_name` (оба `null` без
+  группы), `profile.hidden`, `profile.ai_enabled`, `profile.ai_fps` (переопределение),
+  `profile.time_tracking`, `profile.continuous_recording`, `profile.recording_intervals`
+  и `profile.revision`. Состояние потока сохраняется в `status`, `current_fps`
+  и `last_frame_at`. `GET /api/cameras/{id}` доступен и для скрытой камеры.
+- `GET /api/camera-groups`: `{id,name,sort_order,revision,camera_count}` для каждой
+  группы, в порядке `sort_order`, затем `id`. Считаются и скрытые, и отключённые
+  камеры. `POST` с `{"name":"Склад"}` добавляет в конец; имя 1–80 символов
+  после удаления пробелов по краям, регистр не влияет на уникальность (409).
+  `PUT /api/camera-groups/{id}` принимает `{"name":"Новый склад","expected_revision":2}`;
+  устаревшая ревизия — 409. `PUT /api/camera-groups/order` принимает `{"ids":[7,2]}`
+  — полный порядок существующих групп без повторов; возвращает обновлённый список.
+  `DELETE /api/camera-groups/{id}` возвращает 204: камеры остаются, у них снимается
+  группа; если открыт черновик их профиля, его прежняя ревизия больше не подходит.
+- `PUT /api/cameras/{id}/profile`: добавьте `group_id` (ID или `null`) и/или
+  `hidden` (строго `true` или `false`) к `expected_revision`. Неуказанные поля
+  сохраняются; неизвестная группа — 422. В `POST /api/cameras/bulk` с
+  `camera_ids` (1–200) действия `HIDE` / `SHOW` переключают только видимость,
+  `SET_GROUP` требует явно переданный `group_id` (в том числе `null` для снятия).
+  Ответ содержит `results` в порядке ID запроса; ошибка камеры не откатывает
+  остальные. Группа и видимость не меняют включённость, AI, источник,
+  расписание и режим записи. Журнал, записи и управление запрашивают скрытые
+  камеры, когда им нужен полный каталог.
+
+`camera.ai` в списке и карточке: `status` (`DISABLED`, `OFF`, `UNAVAILABLE`,
+`WAITING`, `PROCESSING`, `DEGRADED`, `ERROR`), `reason_codes`, `target_fps`
+(настройка камеры или общая частота для включённой камеры с AI),
+`processed_fps_10s` (успешно обработанные кадры за последние 10 с / 10) и
+`people_count` (число людей по свежему доступному наблюдению). Отсутствующие
+измерения — `null`, а `0` означает наблюдаемый ноль. Частота декодирования
+потока не заменяет частоту обработки AI.
+
+`GET /api/cameras/ai-summary` не зависит от видимости: `ai_enabled_cameras`
+считает все профили с AI, `eligible_cameras` — их включённые камеры,
+`measured_cameras` — число из них с телеметрией, `processing_cameras` — число
+с успешной обработкой за последние 10 с. `target_fps` суммируется по
+включённым камерам с AI; `processed_fps_10s` — только по измеренным (`null`,
+если нет ни одной с телеметрией). `worker_available` сообщает о наличии
+источника AI-телеметрии. Сводка не оценивает вместимость оборудования.
+
 ## curl-примеры
 
 Все POST/PUT/DELETE и другие изменяющие запросы отправляйте с

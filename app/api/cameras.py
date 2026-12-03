@@ -16,11 +16,11 @@
 import logging
 import time
 import threading
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 from sqlalchemy.orm import Session
@@ -29,7 +29,7 @@ from fastapi.routing import APIRoute
 
 from app.config import settings
 from app.database.database import get_db, publication_guard
-from app.database.models import AttendanceRuntime, CameraProfile
+from app.database.models import AttendanceRuntime, Camera, CameraProfile
 from app.rtsp.manager import ReaderManager
 from app.rtsp.jpeg_cache import JPEG_QUALITY
 from app.rtsp.reader import CameraStatus, FramePacket, RTSPReader
@@ -41,16 +41,30 @@ from app.time_utils import utcnow
 
 logger = logging.getLogger("app.api.cameras")
 
-def _overlay_counts(request: Request, camera_ids) -> dict[int, tuple[int, int, int]]:
-    state = _detection_state(request)
-    if state is None:
-        return {}
-    counts = {}
-    for camera_id in camera_ids:
-        data = state.camera(camera_id)
-        if data is not None:
-            counts[camera_id] = (data["people_count"], data["known_count"], data["unknown_count"])
-    return counts
+def _ai_metrics(request: Request):
+    return getattr(getattr(request.app.state, "ai_worker", None), "metrics", None)
+
+
+def _ai_status(enabled, profile, worker_available, measurement):
+    target = (profile["ai_fps"] or settings.ai_fps) if enabled and profile.get("ai_enabled") else None
+    fps = None
+    reasons = []
+    if not enabled:
+        status = "DISABLED"
+    elif target is None:
+        status = "OFF"
+    elif not worker_available:
+        status = "UNAVAILABLE"
+    else:
+        fps = measurement["processed_fps_10s"] if measurement is not None else None
+        reasons = measurement["reason_codes"] if measurement is not None else []
+        if any(reason != "CAPACITY_DEGRADED" for reason in reasons):
+            status = "ERROR"
+        elif reasons:
+            status = "DEGRADED"
+        else:
+            status = "PROCESSING" if fps else "WAITING"
+    return {"status": status, "target_fps": target, "processed_fps_10s": fps, "reason_codes": reasons}
 
 
 class _CameraRoute(APIRoute):
@@ -101,21 +115,34 @@ def _camera_or_404(db: Session, camera_id: int):
 
 
 def _camera_response(camera, manager: ReaderManager, request: Request, db: Session,
-                     profiles: dict | None = None, counts: tuple[int, int, int] | None = None,
-                     latest: dict | None = None) -> dict:
+                     profiles: dict | None = None, latest: dict | None = None,
+                     ai_runtime: tuple[bool, dict | None] | None = None) -> dict:
     """Камера без пароля + live-статус + счётчики людей (AI)."""
     data = service.camera_out(db, camera, profiles)
     data.update(manager.status(camera.id))
-    if counts is None:
-        counts = _overlay_counts(request, (camera.id,)).get(camera.id, (0, 0, 0))
-    data["people_count"], data["known_count"], data["unknown_count"] = counts
+    if ai_runtime is None:
+        metrics = _ai_metrics(request)
+        ai_runtime = (metrics is not None, metrics.snapshot(camera.id, time.monotonic()) if metrics else None)
+    profile = data["profile"] or {}
+    data["ai"] = _ai_status(camera.enabled, profile, *ai_runtime)
+    state = _detection_state(request)
+    observed = state.camera(camera.id) if state is not None else None
+    data["people_count"], data["known_count"], data["unknown_count"] = (
+        (observed["people_count"], observed["known_count"], observed["unknown_count"])
+        if observed is not None else (0, 0, 0)
+    )
+    target = data["ai"]["target_fps"]
+    data["ai"]["people_count"] = (
+        observed["people_count"] if observed is not None and ai_runtime[0] and target is not None
+        and data.get("status") == "ONLINE" and observed.get("source_revision") == data["attendance"]["source_revision"]
+        and observed["age_ms"] < max(2000., 3000. / target) else None
+    )
     recordings = getattr(request.app.state, "recordings", None)
     if latest is None:
         latest = recordings.latest_sessions([camera.id]) if recordings is not None else {}
     session = latest.get(camera.id)
     data["recording"] = session.model_dump(mode="json") if session else None
     data["recording_available"] = recordings is not None
-    profile = data["profile"] or {}
     intervals = profile.get("recording_intervals", ())
     continuous = profile.get("continuous_recording", False)
     weekday, minute = service.recording_clock(recordings.now() if recordings is not None else utcnow())
@@ -225,14 +252,50 @@ def api_list_cameras(
     request: Request,
     db: Session = Depends(get_db),
     manager: ReaderManager = Depends(get_manager),
+    *,
+    group_id: int | Literal["none"] | None = None,
+    hidden: bool | None = None,
+    include_hidden: bool = False,
+    ai: bool | None = None,
+    q: Annotated[str | None, Query(max_length=255)] = None,
 ):
-    cameras = service.list_cameras(db)
-    camera_ids = [camera.id for camera in cameras]
-    profiles = service.profiles_by_camera(db, camera_ids)
-    counts = _overlay_counts(request, camera_ids)
+    if isinstance(group_id, int) and not 0 < group_id < 2**63:
+        raise HTTPException(422, "Некорректный номер группы")
+    visible = hidden if hidden is not None else (None if include_hidden else False)
+    cameras, profiles = service.camera_catalog(db, group_id=group_id, hidden=visible, ai=ai, q=q)
+    if not cameras:
+        return []
     recordings = getattr(request.app.state, "recordings", None)
-    latest = recordings.latest_sessions(camera_ids) if recordings is not None else {}
-    return [_camera_response(c, manager, request, db, profiles, counts.get(c.id, (0, 0, 0)), latest) for c in cameras]
+    latest = recordings.latest_sessions(profiles) if recordings is not None else {}
+    metrics = _ai_metrics(request)
+    measurements = metrics.snapshots(time.monotonic()) if metrics is not None else {}
+    return [_camera_response(c, manager, request, db, profiles, latest,
+                             (metrics is not None, measurements.get(c.id))) for c in cameras]
+
+
+@router.get("/ai-summary")
+def api_ai_summary(request: Request, db: Session = Depends(get_db)):
+    """Real 10-second throughput, including hidden cameras. Unknown is not zero."""
+    metrics = _ai_metrics(request)
+    measurements = metrics.snapshots(time.monotonic()) if metrics is not None else {}
+    configured = eligible = measured = processing = 0
+    target = actual = 0.
+    for camera_id, enabled, ai_fps in db.query(Camera.id, Camera.enabled, CameraProfile.ai_fps).join(
+        CameraProfile, CameraProfile.camera_id == Camera.id
+    ).filter(CameraProfile.ai_enabled.is_(True)):
+        configured += 1
+        if not enabled:
+            continue
+        eligible += 1
+        target += ai_fps or settings.ai_fps
+        if camera_id in measurements:
+            fps = measurements[camera_id]["processed_fps_10s"]
+            measured += 1
+            processing += fps > 0
+            actual += fps
+    return {"worker_available": metrics is not None, "ai_enabled_cameras": configured,
+            "eligible_cameras": eligible, "measured_cameras": measured, "processing_cameras": processing,
+            "target_fps": round(target, 3), "processed_fps_10s": round(actual, 3) if measured else None}
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_operator_request)])
@@ -315,8 +378,9 @@ class BulkCameraAction(BaseModel):
 
     camera_ids: list[StrictInt] = Field(min_length=1, max_length=200)
     action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF",
-                    "RECORD_ON", "RECORD_OFF"]
+                    "RECORD_ON", "RECORD_OFF", "SET_GROUP", "HIDE", "SHOW"]
     workplace_id: StrictInt | None = Field(default=None, gt=0)
+    group_id: StrictInt | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -324,6 +388,8 @@ class BulkCameraAction(BaseModel):
             raise ValueError("camera_ids must be unique positive identifiers")
         if (self.action == "ASSIGN_WORKPLACE") != ("workplace_id" in self.model_fields_set):
             raise ValueError("workplace_id is required for, and only for, ASSIGN_WORKPLACE")
+        if (self.action == "SET_GROUP") != ("group_id" in self.model_fields_set):
+            raise ValueError("group_id is required for, and only for, SET_GROUP")
         return self
 
 
@@ -331,6 +397,7 @@ _BULK_PROFILE_CHANGES = {
     "AI_ON": {"ai_enabled": True}, "AI_OFF": {"ai_enabled": False},
     "TIME_ON": {"time_tracking": True}, "TIME_OFF": {"time_tracking": False},
     "RECORD_ON": {"continuous_recording": True}, "RECORD_OFF": {"continuous_recording": False},
+    "HIDE": {"hidden": True}, "SHOW": {"hidden": False},
 }
 
 
@@ -342,18 +409,21 @@ def api_bulk_cameras(
     manager: ReaderManager = Depends(get_manager),
 ):
     """Each camera commits on its own; one failure is reported without stopping the rest."""
+    if payload.action == "SET_GROUP":
+        update = service.CameraProfileUpdate(group_id=payload.group_id)
+    elif payload.action == "ASSIGN_WORKPLACE":
+        update = service.CameraProfileUpdate(workplace_id=payload.workplace_id)
+    elif payload.action in _BULK_PROFILE_CHANGES:
+        update = service.CameraProfileUpdate(**_BULK_PROFILE_CHANGES[payload.action])
+    else:
+        update = service.CameraUpdate(enabled=payload.action == "ENABLE")
     results = []
     for camera_id in payload.camera_ids:
         try:
             if payload.action in ("ENABLE", "DISABLE"):
-                _apply_camera_update(request, db, manager, camera_id,
-                                     service.CameraUpdate(enabled=payload.action == "ENABLE"))
+                _apply_camera_update(request, db, manager, camera_id, update)
             else:
-                changes = ({"workplace_id": payload.workplace_id} if payload.action == "ASSIGN_WORKPLACE"
-                           else _BULK_PROFILE_CHANGES[payload.action])
-                _camera_or_404(db, camera_id)
-                service.update_profile(db, camera_id, service.CameraProfileUpdate(**changes),
-                                       expected_revision=None)
+                service.update_profile(db, camera_id, update, expected_revision=None)
             results.append({"camera_id": camera_id, "ok": True, "detail": None})
         except HTTPException as exc:
             results.append({"camera_id": camera_id, "ok": False, "detail": str(exc.detail)})

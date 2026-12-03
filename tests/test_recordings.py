@@ -286,8 +286,10 @@ def rig(*, start_manager=True, policy=None):
                 name="Recording door", nvr_host="fixture.invalid", username="operator", password=SECRET))
         app = FastAPI()
         app.include_router(api.router)
+        from app.api.camera_groups import router as camera_groups_router
         from app.api.cameras import router as cameras_router
         app.include_router(cameras_router)
+        app.include_router(camera_groups_router)
         app.state.manager = SimpleNamespace(
             ffprobe="ffprobe-fixture", status=lambda _id: {"status": "OFFLINE"},
             start=lambda _source: None, sync=lambda _source, _changed: None, stop=lambda _deletion: None)
@@ -1950,15 +1952,14 @@ def automatic_session(r, *, after=None, revision=None):
 @test
 def test_24h_automatic_startup_rotation_source_change_disable_and_restart():
     with rig(start_manager=False) as r:
-        set_recording_profile(r, continuous_recording=True, ai_enabled=False)
-        with r.engine.begin() as db:
-            db.exec_driver_sql("UPDATE camera_profiles SET hidden=1 WHERE camera_id=?", (r.source.id,))
+        set_recording_profile(r, continuous_recording=True, ai_enabled=False, hidden=True)
         r.manager = r.make_manager()
         first = automatic_session(r)
         first_process = eventually(lambda: r.factory.processes and r.factory.processes[0])
         first_path = first_process.appear()
         eventually(lambda: current(r, first["id"])["status"] == "RECORDING")
-        result = r.client.json("GET", "/api/cameras")[0]
+        assert r.client.json("GET", "/api/cameras") == []
+        result = r.client.json("GET", "/api/cameras?include_hidden=true")[0]
         assert result["automatic_recording"]["active"] and result["recording"]["automatic"]
         assert result["profile"]["ai_enabled"] is False
         status = r.client.json("GET", "/api/recordings/status")
@@ -2194,6 +2195,31 @@ def test_camera_catalog_prefers_running_session_at_same_clock_instant():
         camera = r.client.json("GET", "/api/cameras")[0]
         assert camera["recording"]["id"] == session["id"] and camera["automatic_recording"]["active"]
         assert r.client.json("GET", f"/api/recordings/sessions?camera_id={r.source.id}&limit=1")[0]["id"] == session["id"]
+
+
+@test
+def regrouping_and_hiding_leave_manual_and_automatic_recorders_running():
+    with rig() as r:
+        manual = start(r, seconds=60)
+        manual_process = r.factory.processes[0]
+        group = r.client.json("POST", "/api/camera-groups", {"name": "Склад"}, status=201)["id"]
+        schedule = [{"weekday": 2, "start_minute": 60, "end_minute": 120}]
+        set_recording_profile(r, recording_intervals=schedule, continuous_recording=True)
+        saved = set_recording_profile(r, group_id=group, hidden=True)
+        assert saved["recording"]["id"] == manual["id"] and not saved["recording"]["automatic"]
+        assert saved["attendance"]["source_revision"] == 1 and manual_process.poll() is None
+        r.clock.advance(60)
+        auto = automatic_session(r, after=manual["id"])
+        process = eventually(lambda: len(r.factory.processes) == 2 and r.factory.processes[-1])
+        process.appear()
+        eventually(lambda: current(r, auto["id"])["status"] == "RECORDING")
+        assert r.client.request("DELETE", f"/api/camera-groups/{group}")[0] == 204
+        result = r.client.json("GET", "/api/cameras?include_hidden=true")[0]
+        assert result["profile"]["group_id"] is None and result["profile"]["hidden"]
+        assert result["profile"]["recording_intervals"] == schedule and result["profile"]["continuous_recording"]
+        assert result["recording"]["id"] == auto["id"] and result["automatic_recording"]["active"]
+        assert result["attendance"]["source_revision"] == auto["source_revision"] == 1
+        assert process.poll() is None and len(r.factory.processes) == 2
 
 
 if __name__ == "__main__":

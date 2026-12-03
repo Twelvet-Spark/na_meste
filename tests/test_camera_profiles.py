@@ -5,21 +5,26 @@ The router, services and transactions are real; only the RTSP reader manager is 
 recording fake, so no camera, FFmpeg or model is touched.
 """
 import sys
+import time
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api import cameras as cameras_api
+from app.api import camera_groups as camera_groups_api, cameras as cameras_api
+from app.ai.inference_metrics import InferenceMetrics
+from app.config import settings
 from app.database.database import get_db
-from app.database.models import CameraProfile, Workplace
+from app.database.models import Camera, CameraGroup, CameraProfile, Workplace
 from app.services import camera_service
 from operator_test_support import Client
 from test_operator_storage import database, schema
@@ -76,13 +81,14 @@ def fixture(cameras=3):
         app = FastAPI()
         app.state.manager = manager
         app.include_router(cameras_api.router)
+        app.include_router(camera_groups_api.router)
 
         def isolated_db():
             with Session(engine) as db:
                 yield db
 
         app.dependency_overrides[get_db] = isolated_db
-        yield SimpleNamespace(client=Client(app), engine=engine, manager=manager)
+        yield SimpleNamespace(client=Client(app), app=app, engine=engine, manager=manager)
 
 
 def profile(f, camera_id):
@@ -97,13 +103,14 @@ def camera_responses_carry_profile_and_attendance_state():
         assert cameras[0]["profile"] == dict(
             workplace_id=None, workplace_name=None, workplace_active=None,
             ai_enabled=True, ai_fps=None, time_tracking=False, revision=0,
-            continuous_recording=False, recording_intervals=[])
+            continuous_recording=False, recording_intervals=[], group_id=None, group_name=None, hidden=False)
         assert cameras[0]["attendance"] == dict(source_revision=1)
         saved = f.client.json("PUT", "/api/cameras/1/profile", dict(
             expected_revision=0, workplace_id=1, ai_fps=2.5))
         assert saved["profile"] == dict(workplace_id=1, workplace_name="Касса", workplace_active=True,
                                         ai_enabled=True, ai_fps=2.5, time_tracking=False,
-                                        revision=1, continuous_recording=False, recording_intervals=[])
+                                        revision=1, continuous_recording=False, recording_intervals=[],
+                                        group_id=None, group_name=None, hidden=False)
 
 
 @test
@@ -289,6 +296,161 @@ def weekly_recording_is_atomic_and_bulk_toggles_24h_without_erasing_intervals():
         assert not profile(f, 1)["continuous_recording"] and not profile(f, 2)["continuous_recording"]
         assert profile(f, 1)["recording_intervals"] == weekly and profile(f, 1)["revision"] == 3
         assert profile(f, 2)["recording_intervals"] == []
+
+
+@test
+def camera_groups_enforce_russian_uniqueness_revision_and_complete_order():
+    path = "/api/camera-groups"
+    with fixture() as f:
+        first = f.client.json("POST", path, {"name": "  Въезд Ё  "}, status=201)
+        second = f.client.json("POST", path, {"name": "Склад"}, status=201)
+        a, b = first["id"], second["id"]
+        assert first["name"] == "Въезд Ё"
+        f.client.json("POST", path, {"name": "вЪЕЗД ё"}, status=409)
+        for name in ("   ", "ф" * 81, "Склад\x00"):
+            f.client.json("POST", path, {"name": name}, status=422)
+        assert [row["id"] for row in f.client.json("GET", path)] == [a, b]
+        for invalid in ([b], [b, b], [b, 999]):
+            f.client.json("PUT", path + "/order", {"ids": invalid}, status=422)
+        ordered = f.client.json("PUT", path + "/order", {"ids": [b, a]})
+        assert [row["id"] for row in ordered] == [b, a]
+        assert [row["id"] for row in f.client.json("GET", path)] == [b, a]
+        current = ordered[0]["revision"]
+        assert current > second["revision"]
+        f.client.json("PUT", f"{path}/{b}", {"name": "въезд ё", "expected_revision": current}, status=409)
+        renamed = f.client.json("PUT", f"{path}/{b}", {"name": "Склад 2", "expected_revision": current})
+        assert renamed["revision"] == current + 1
+        f.client.json("PUT", f"{path}/{b}", {"name": "Склад 3", "expected_revision": current}, status=409)
+        for method, url, body in (
+            ("POST", path, {"name": "Двор"}),
+            ("PUT", path + "/order", {"ids": [a, b]}),
+            ("PUT", f"{path}/{b}", {"name": "Двор", "expected_revision": current + 1}),
+            ("DELETE", f"{path}/{b}", None),
+        ):
+            assert f.client.request(method, url, body, operator=False)[0] == 403
+
+
+@test
+def a_group_can_be_appended_after_an_imported_maximum_sort_order():
+    path = "/api/camera-groups"
+    with fixture() as f, Session(f.engine) as db:
+        db.add(CameraGroup(name="Из переноса", sort_order=2**63 - 1))
+        db.commit()
+        f.client.json("POST", path, {"name": "Новая группа"}, status=201)
+        assert [row["name"] for row in f.client.json("GET", path)] == ["Из переноса", "Новая группа"]
+
+
+@test
+def groups_and_visibility_preserve_source_and_recording_and_deleting_group_invalidates_draft():
+    with fixture() as f:
+        group_id = f.client.json("POST", "/api/camera-groups", {"name": "Склад"}, status=201)["id"]
+        path = "/api/cameras/1"
+        schedule = [{"weekday": 0, "start_minute": 60, "end_minute": 120}]
+        saved = f.client.json("PUT", path + "/profile", {"expected_revision": 0, "group_id": group_id,
+                              "hidden": True, "recording_intervals": schedule, "continuous_recording": True})
+        assert saved["enabled"] and saved["status"] == "ONLINE" and saved["profile"]["ai_enabled"]
+        assert saved["profile"]["group_id"] == group_id and saved["profile"]["group_name"] == "Склад"
+        assert saved["profile"]["hidden"] is True
+        assert f.client.json("GET", "/api/camera-groups")[0]["camera_count"] == 1
+        for changes in ({"group_id": 999, "hidden": False}, {"hidden": None}, {"hidden": "true"}):
+            f.client.json("PUT", path + "/profile", {"expected_revision": 1, **changes}, status=422)
+            assert profile(f, 1) == saved["profile"]
+        f.client.json("PUT", path + "/profile", {"expected_revision": 0, "hidden": False}, status=409)
+        assert f.client.request("DELETE", f"/api/camera-groups/{group_id}")[0] == 204
+        after = f.client.json("GET", path)
+        assert after["attendance"] == saved["attendance"]
+        assert after["profile"] == {**saved["profile"], "group_id": None, "group_name": None, "revision": 2}
+        assert after["automatic_recording"]["mode"] == "continuous" and not f.manager.synced
+        f.client.json("PUT", path + "/profile", {"expected_revision": 1, "hidden": False}, status=409)
+
+
+@test
+def bulk_group_hide_show_continue_past_a_missing_camera():
+    with fixture() as f:
+        group_id = f.client.json("POST", "/api/camera-groups", {"name": "Двор"}, status=201)["id"]
+        url = "/api/cameras/bulk"
+        candidates = {"camera_ids": [1, 999, 2]}
+        for changes in ({"action": "SET_GROUP"}, {"action": "SHOW", "group_id": None}):
+            f.client.json("POST", url, {**candidates, **changes}, status=422)
+        for changes, expected in (
+            ({"action": "SET_GROUP", "group_id": group_id}, (group_id, False)),
+            ({"action": "HIDE"}, (group_id, True)),
+            ({"action": "SHOW"}, (group_id, False)),
+            ({"action": "SET_GROUP", "group_id": None}, (None, False)),
+        ):
+            response = f.client.json("POST", url, {**candidates, **changes})
+            assert [row["ok"] for row in response["results"]] == [True, False, True]
+            for camera_id in (1, 2):
+                current = profile(f, camera_id)
+                assert (current["group_id"], current["hidden"]) == expected and current["ai_enabled"]
+        assert profile(f, 3)["revision"] == 0 and not f.manager.synced
+
+
+@test
+def catalog_filters_combine_and_metadata_queries_do_not_grow_with_camera_count():
+    with fixture() as f:
+        group = f.client.json("POST", "/api/camera-groups", {"name": "Склад"}, status=201)["id"]
+        with f.engine.begin() as conn:
+            conn.execute(Camera.__table__.insert(), [
+                dict(id=i, name=f"ПРИЁМ {i}%", nvr_host="NVR.EXAMPLE", username="u", password="p",
+                     channel=17, stream_type="main", enabled=True)
+                for i in range(10, 1010)
+            ])
+            conn.execute(CameraProfile.__table__.insert(), [
+                dict(camera_id=i, group_id=group, hidden=i % 2 == 0, ai_enabled=i % 2 == 1, time_tracking=False)
+                for i in range(10, 1010)
+            ])
+        queries = []
+        def count_select(_conn, _cursor, sql, *_):
+            if sql.lstrip().upper().startswith("SELECT"):
+                queries.append(sql)
+        event.listen(f.engine, "before_cursor_execute", count_select)
+        try:
+            list_path = "/api/cameras"
+            assert [c["id"] for c in f.client.json("GET", list_path + "?group_id=none")] == [1, 2, 3]
+            small = len(queries)
+            queries.clear()
+            all_rows = f.client.json("GET", list_path + "?include_hidden=true")
+            assert len(all_rows) == 1003 and len(queries) == small
+            assert len(f.client.json("GET", list_path)) == 503
+            for needle in ("приём ", "nvr.example", "17"):
+                params = urlencode(dict(group_id=group, hidden="true", ai="false", q=needle))
+                rows = f.client.json("GET", f"{list_path}?{params}")
+                assert len(rows) == 500 and rows[0]["id"] == 10 and rows[-1]["id"] == 1008, needle
+            literal = urlencode(dict(q="приём 10%", ai="false", hidden="true"))
+            assert [c["id"] for c in f.client.json("GET", f"{list_path}?{literal}")] == [10]
+            assert f.client.json("GET", list_path + "?q=%5F") == []
+            assert len(f.client.json("GET", list_path + "?include_hidden=true&hidden=false")) == 503
+        finally:
+            event.remove(f.engine, "before_cursor_execute", count_select)
+
+
+@test
+def ai_summary_distinguishes_streaming_configuration_and_unmeasured_inference():
+    with fixture() as f:
+        f.client.json("PUT", "/api/cameras/1/profile", {"expected_revision": 0, "ai_fps": 2, "hidden": True})
+        f.client.json("PUT", "/api/cameras/2/profile", {"expected_revision": 0, "ai_fps": 3})
+        f.client.json("PUT", "/api/cameras/3", {"enabled": False})
+        path = "/api/cameras/ai-summary"
+        summary = f.client.json("GET", path)
+        assert summary == {"worker_available": False, "ai_enabled_cameras": 3, "eligible_cameras": 2,
+                           "processing_cameras": 0, "measured_cameras": 0, "target_fps": 5.0,
+                           "processed_fps_10s": None}
+        metrics = InferenceMetrics()
+        now = time.monotonic()
+        metrics.configure(1, 2., now - 1.)
+        metrics.complete(1, now - .8, now - .5)
+        metrics.configure(3, settings.ai_fps, now - 1.)
+        metrics.complete(3, now - .8, now - .5)  # A recently disabled camera may still have samples.
+        f.app.state.ai_worker = SimpleNamespace(metrics=metrics)
+        summary = f.client.json("GET", path)
+        assert summary == {"worker_available": True, "ai_enabled_cameras": 3, "eligible_cameras": 2,
+                           "processing_cameras": 1, "measured_cameras": 1, "target_fps": 5.0,
+                           "processed_fps_10s": .1}
+        a, b, c = f.client.json("GET", "/api/cameras?include_hidden=true")
+        assert a["ai"]["processed_fps_10s"] == .1 and a["ai"]["target_fps"] == 2.
+        assert b["ai"]["processed_fps_10s"] is None and b["ai"]["target_fps"] == 3.
+        assert c["ai"]["processed_fps_10s"] is None and c["ai"]["target_fps"] is None
 
 
 
