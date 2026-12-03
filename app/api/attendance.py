@@ -1,4 +1,4 @@
-"""Door-gate calibration and work-time views over presence segments, with audited corrections."""
+"""Door-gate calibration and work-time views over presence segments."""
 import base64
 import time
 from typing import Literal
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.doorway import DoorwayCalibration
 from app.api.operator_security import require_operator_request
-from app.attendance_types import AttendanceDate, CorrectionInput, RevokeInput, milliseconds
+from app.attendance_types import AttendanceDate, milliseconds
 from app.config import settings
 from app.database.database import get_db, immediate_session, read_snapshot
 from app.database.models import AttendanceCamera, Camera, CameraProfile
@@ -269,27 +269,3 @@ def attendance_report_xlsx(request: Request, from_date: AttendanceDate, to_date:
 def attendance_timeline(request: Request, employee_id: int, date: AttendanceDate):
     as_of = _now()
     return _read(request, lambda db: reports.timeline(db, employee_id, date, as_of))
-
-
-@router.get("/corrections")
-def list_corrections(request: Request, employee_id: int | None = None,
-                     from_date: AttendanceDate | None = None, to_date: AttendanceDate | None = None):
-    return _read(request, lambda db: reports.list_corrections(db, from_date, to_date, employee_id))
-
-
-def _write(request: Request, action):
-    try:
-        return action(_presence(request).engine)
-    except SQLAlchemyError as exc:
-        raise HTTPException(503, "Work-time storage unavailable; the correction was not saved") from exc
-
-
-@router.post("/corrections/{kind}", dependencies=[Depends(require_operator_request)])
-def create_correction(kind: Literal["manual", "exclusion"], payload: CorrectionInput, request: Request):
-    return _write(request, lambda engine: reports.create_correction(engine, kind, payload, _now()))
-
-
-@router.post("/corrections/{kind}/{correction_id}/revoke", dependencies=[Depends(require_operator_request)])
-def revoke_correction(kind: Literal["manual", "exclusion"], correction_id: int, payload: RevokeInput,
-                      request: Request):
-    return _write(request, lambda engine: reports.revoke_correction(engine, kind, correction_id, payload, _now()))

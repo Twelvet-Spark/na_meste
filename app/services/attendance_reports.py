@@ -1,6 +1,6 @@
-"""Work-time views built from one caller-owned SQLite read snapshot, plus audited corrections.
+"""Work-time views built from one caller-owned SQLite read snapshot.
 
-Presence segments, door crossings and corrections are loaded once and fed to the pure
+Presence segments and door crossings are loaded once and fed to the pure
 `compute_day`; nothing here decides what counts as work time.
 """
 import csv
@@ -17,33 +17,24 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
-from app.attendance_types import CorrectionInput, RevokeInput, milliseconds
 from app.config import settings
-from app.database.database import immediate_session
-from app.database.models import (
-    Camera, DoorCrossing, Employee, EmployeeWorkplace, ManualPresenceInterval, PresenceExclusion,
-    PresenceSegment, Workplace,
-)
-from app.services.work_time import Crossing, DayResult, Mark, Span, compute_day, subtract
+from app.database.models import Camera, DoorCrossing, Employee, EmployeeWorkplace, PresenceSegment, Workplace
+from app.services.work_time import Crossing, DayResult, Mark, compute_day
 from app.time_utils import attendance_iso, day_bounds, local_date
 
 MAX_REPORT_DAYS = 366
-CORRECTION_LIMIT = 500
-_CORRECTION_MODELS = {"manual": ManualPresenceInterval, "exclusion": PresenceExclusion}
 _RANGE_ERROR = "Укажите период от 1 до 366 дней"
 
 
 @dataclass
 class EmployeeInputs:
     segments: list[Mark] = field(default_factory=list)
-    manual: list[Span] = field(default_factory=list)
     crossings: list[Crossing] = field(default_factory=list)
-    exclusions: list[Span] = field(default_factory=list)
 
 
 def _inputs(db: Session, lower: datetime, upper: datetime, employee_id: int | None = None, *,
             employee_ids: list[int] | None = None) -> dict[int, EmployeeInputs]:
-    """Everything overlapping [lower, upper), grouped by employee; revoked corrections are ignored."""
+    """Everything overlapping [lower, upper), grouped by employee."""
     result: dict[int, EmployeeInputs] = defaultdict(EmployeeInputs)
 
     def scoped(query, model):
@@ -58,16 +49,11 @@ def _inputs(db: Session, lower: datetime, upper: datetime, employee_id: int | No
     for row in scoped(db.query(DoorCrossing), DoorCrossing).filter(
             DoorCrossing.occurred_at >= lower, DoorCrossing.occurred_at < upper):
         result[row.employee_id].crossings.append(Crossing(row.occurred_at, row.direction, row.camera_id))
-    for model, target in ((ManualPresenceInterval, "manual"), (PresenceExclusion, "exclusions")):
-        for row in scoped(db.query(model), model).filter(
-                model.revoked_at.is_(None), model.started_at < upper, model.ended_at > lower):
-            getattr(result[row.employee_id], target).append(Span(row.started_at, row.ended_at))
     return result
 
 
 def _day(data: EmployeeInputs, lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
-    return compute_day(segments=data.segments, manual=data.manual, crossings=data.crossings,
-                       exclusions=data.exclusions, lower=lower, upper=upper, as_of=as_of)
+    return compute_day(segments=data.segments, crossings=data.crossings, lower=lower, upper=upper, as_of=as_of)
 
 
 def _ms(value: timedelta) -> int:
@@ -86,7 +72,7 @@ def _source(mark: Mark | None) -> str | None:
         return None
     if mark.source == "SEGMENT":
         return "FACE" if mark.face_seen else "REID"
-    return mark.source  # "MANUAL" or "DOOR"
+    return mark.source  # "DOOR"
 
 
 def active_view(db: Session, as_of: datetime) -> dict:
@@ -156,9 +142,7 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
         for current, data in inputs.items():
             overlapping = EmployeeInputs(
                 [m for m in data.segments if m.start < day_upper and m.end >= day_lower],
-                [s for s in data.manual if s.start < day_upper and s.end > day_lower],
-                [c for c in data.crossings if day_lower <= c.at < day_upper],
-                [s for s in data.exclusions if s.start < day_upper and s.end > day_lower])
+                [c for c in data.crossings if day_lower <= c.at < day_upper])
             result = _day(overlapping, day_lower, day_upper, as_of)
             if result.first is None:
                 continue
@@ -166,7 +150,7 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
                 "date": day.isoformat(), "employee_id": current, "employee_name": names.get(current, ""),
                 "worked_ms": _ms(result.worked), "first_seen_at": attendance_iso(result.first),
                 "last_seen_at": attendance_iso(result.last), "sessions": len(result.sessions),
-                "method": result.method, "has_manual": bool(overlapping.manual),
+                "method": result.method,
                 "face_seen": any(m.face_seen for m in overlapping.segments),
             })
             total = totals.setdefault(current, {"employee_id": current, "employee_name": names.get(current, ""),
@@ -203,11 +187,7 @@ def report_csv(report: dict) -> bytes:
                      "Последнее появление", "Сессий", "Расчёт", "Примечания"))
     for row in report["rows"]:
         hours, minutes = _hours_minutes(row["worked_ms"])
-        notes = []
-        if row["has_manual"]:
-            notes.append("вручную")
-        elif not row["face_seen"]:
-            notes.append("только по внешности")
+        notes = [] if row["face_seen"] else ["только по внешности"]
         writer.writerow((row["date"], _csv_text(row["employee_name"]), hours, minutes,
                          row["first_seen_at"][11:16], row["last_seen_at"][11:16], row["sessions"],
                          "Итог дня" if row["method"] == "FINAL" else "День идёт", ", ".join(notes)))
@@ -280,14 +260,6 @@ def report_xlsx(report: dict) -> bytes:
     return output.getvalue()
 
 
-def _correction_view(kind: str, row, employee_name: str | None) -> dict:
-    return {"kind": kind.upper(), "id": row.id, "employee_id": row.employee_id, "employee_name": employee_name,
-            "started_at": attendance_iso(row.started_at), "ended_at": attendance_iso(row.ended_at),
-            "actor": row.actor, "reason": row.reason, "created_at": attendance_iso(row.created_at),
-            "revoked_at": attendance_iso(row.revoked_at), "revoked_by": row.revoked_by,
-            "revoke_reason": row.revoke_reason}
-
-
 def timeline(db: Session, employee_id: int, day: date, as_of: datetime) -> dict:
     employee = db.get(Employee, employee_id)
     if employee is None:
@@ -296,92 +268,18 @@ def timeline(db: Session, employee_id: int, day: date, as_of: datetime) -> dict:
     cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
     data = _inputs(db, lower, upper, employee_id).get(employee_id, EmployeeInputs())
     result = _day(data, lower, upper, as_of)
-    cuts = data.exclusions
     segments = [{"camera_id": m.camera_id, "camera_name": cameras.get(m.camera_id),
                  "started_at": attendance_iso(m.start), "last_seen_at": attendance_iso(m.end),
-                 "face_seen": m.face_seen, "excluded": not subtract([m], cuts)}
+                 "face_seen": m.face_seen}
                 for m in sorted(data.segments, key=lambda m: (m.start, m.end))]
     crossings = [{"camera_id": c.camera_id, "camera_name": cameras.get(c.camera_id), "direction": c.direction,
-                  "occurred_at": attendance_iso(c.at),
-                  "excluded": any(cut.start <= c.at < cut.end for cut in cuts)}
+                  "occurred_at": attendance_iso(c.at)}
                  for c in sorted(data.crossings, key=lambda c: c.at)]
-    corrections = {"manual": [], "exclusion": []}
-    for kind, model in _CORRECTION_MODELS.items():
-        rows = db.query(model).filter(
-            model.employee_id == employee_id, model.started_at < upper, model.ended_at > lower).order_by(
-                model.started_at, model.id)
-        corrections[kind] = [_correction_view(kind, row, employee.name) for row in rows]
     return {"date": day.isoformat(), "method": result.method, "worked_ms": _ms(result.worked),
             "sessions": [{"started_at": attendance_iso(s.start), "ended_at": attendance_iso(s.end)}
                          for s in result.sessions],
-            "segments": segments, "crossings": crossings, "manual": corrections["manual"],
-            "exclusions": corrections["exclusion"],
+            "segments": segments, "crossings": crossings,
             "door_gaps": [{"started_at": attendance_iso(g.start), "ended_at": attendance_iso(g.end)}
                           for g in result.door_gaps]}
 
 
-def list_corrections(db: Session, from_date: date | None, to_date: date | None, employee_id: int | None) -> dict:
-    if from_date is not None and to_date is not None and to_date < from_date:
-        raise HTTPException(422, _RANGE_ERROR)
-    items = []
-    for kind, model in _CORRECTION_MODELS.items():
-        query = db.query(model)
-        if employee_id is not None:
-            query = query.filter(model.employee_id == employee_id)
-        if from_date is not None:
-            query = query.filter(model.ended_at > day_bounds(from_date)[0])
-        if to_date is not None:
-            query = query.filter(model.started_at < day_bounds(to_date)[1])
-        items.extend((kind, row) for row in query.order_by(model.started_at.desc(), model.id.desc()).limit(
-            CORRECTION_LIMIT))
-    names = _names(db, {row.employee_id for _kind, row in items})
-    items.sort(key=lambda pair: (pair[1].started_at, pair[1].id), reverse=True)
-    return {"items": [_correction_view(kind, row, names.get(row.employee_id))
-                      for kind, row in items[:CORRECTION_LIMIT]]}
-
-
-def insert_correction(writer: Session, kind: str, payload: CorrectionInput, now: datetime) -> dict:
-    """Insert within the caller's transaction, including grouped journal corrections."""
-    model = _CORRECTION_MODELS[kind]
-    values = {"employee_id": payload.employee_id, "started_at": milliseconds(payload.started_at),
-              "ended_at": milliseconds(payload.ended_at), "actor": payload.actor, "reason": payload.reason}
-    employee = writer.get(Employee, payload.employee_id)
-    if employee is None:
-        raise HTTPException(404, "Сотрудник не найден")
-    existing = writer.query(model).filter_by(request_id=str(payload.request_id)).one_or_none()
-    if existing is not None:
-        if any(getattr(existing, name) != value for name, value in values.items()):
-            raise HTTPException(409, "request_id уже использован с другими данными")
-        return _correction_view(kind, existing, employee.name)
-    if values["ended_at"] > now:
-        raise HTTPException(422, "Время в будущем недопустимо")
-    row = model(request_id=str(payload.request_id), created_at=now, **values)
-    writer.add(row)
-    writer.flush()
-    return _correction_view(kind, row, employee.name)
-
-
-def create_correction(engine, kind: str, payload: CorrectionInput, now: datetime) -> dict:
-    with immediate_session(engine) as writer:
-        return insert_correction(writer, kind, payload, now)
-
-
-def revoke_correction_row(writer: Session, kind: str, correction_id: int, payload: RevokeInput,
-                          now: datetime, *, allow_revoked=False) -> dict:
-    model = _CORRECTION_MODELS[kind]
-    row = writer.get(model, correction_id)
-    if row is None:
-        raise HTTPException(404, "Корректировка не найдена")
-    if row.revoked_at is not None:
-        if not allow_revoked:
-            raise HTTPException(409, "Корректировка уже отменена")
-    else:
-        row.revoked_at, row.revoked_by, row.revoke_reason = now, payload.actor, payload.reason
-        writer.flush()
-    employee = writer.get(Employee, row.employee_id)
-    return _correction_view(kind, row, employee.name if employee is not None else None)
-
-
-def revoke_correction(engine, kind: str, correction_id: int, payload: RevokeInput, now: datetime) -> dict:
-    with immediate_session(engine) as writer:
-        return revoke_correction_row(writer, kind, correction_id, payload, now)

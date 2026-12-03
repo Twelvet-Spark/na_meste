@@ -1,4 +1,4 @@
-// Read-only evidence stays separate from independently retriable corrections.
+// Read-only evidence of one camera visit: facts, saved images and events.
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -22,7 +22,6 @@
   let version = 0;
   const urls = new Map();
   let loading = false;
-  const corrections = window.JournalCorrections;
 
   function time(value) { return value ? value.replace('T', ' ').replace(/Z$/, ' UTC') : '—'; }
   function duration(value) {
@@ -43,7 +42,7 @@
     const element = document.createElement('a'); element.href = href; element.textContent = text; return element;
   }
   function controls() {
-    $('visit-refresh').disabled = loading || corrections.locked();
+    $('visit-refresh').disabled = loading;
     root.setAttribute('aria-busy', String(loading));
   }
   function renderVisit() {
@@ -134,14 +133,14 @@
     for (const kind of ['photo', 'face']) {
       clearImage(kind); UI.message($(`visit-${kind}-status`), labels.EXPIRED);
     }
-    renderVisit(); corrections.update(visit, { evidenceOnly: true }); controls();
+    renderVisit(); controls();
   }
 
   async function loadVisit() {
-    if (loading || corrections.locked()) return;
+    if (loading) return;
     const ticket = ++version;
     clearTimeout(expiryTimer);
-    loading = true; faceDigest = null; corrections.setLoading(true); controls();
+    loading = true; faceDigest = null; controls();
     UI.message($('visit-status'), 'Загружаем наблюдение…');
     try {
       const result = await UI.api(endpoint, { cache: 'no-store' });
@@ -158,13 +157,11 @@
         ? 'Наблюдение не найдено. Вернитесь к журналу.' : 'Не удалось загрузить наблюдение. ' + error.message + ' Повторите загрузку.', 'error');
     } finally {
       if (ticket === version) {
-        loading = false; corrections.setLoading(false);
-        if (visit) corrections.update(visit);
+        loading = false;
         controls();
       }
     }
   }
-  root.addEventListener('journal-lock', controls);
   $('visit-refresh').addEventListener('click', loadVisit);
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {

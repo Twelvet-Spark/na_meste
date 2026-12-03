@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,9 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.api import attendance
 from app.database.database import get_db
-from app.database.models import (
-    DoorCrossing, ManualPresenceInterval, PresenceExclusion, PresenceSegment,
-)
+from app.database.models import DoorCrossing, PresenceSegment
 from app.services.presence_recorder import PresenceRecorder
 from operator_test_support import Client
 from test_presence_recorder import database
@@ -79,11 +76,6 @@ def get(client, url, status=200):
     return data
 
 
-def correction(**values):
-    return {"request_id": str(uuid4()), "actor": " Operator ", "reason": " Wrong camera ", "employee_id": 1,
-            "started_at": "2026-03-10T09:00:00+05:00", "ended_at": "2026-03-10T10:00:00+05:00", **values}
-
-
 DAY_URL = "from_date=2026-03-10&to_date=2026-03-10"
 
 
@@ -94,7 +86,7 @@ def report_gives_final_day_hours_and_live_hours_for_a_running_day():
         report = get(client, f"/api/attendance/report?{DAY_URL}")
         (row,) = report["rows"]
         assert row["worked_ms"] == 21600000 and row["method"] == "FINAL" and row["sessions"] == 2
-        assert (row["employee_name"], row["face_seen"], row["has_manual"]) == ("Анна", True, False)
+        assert (row["employee_name"], row["face_seen"]) == ("Анна", True)
         assert row["first_seen_at"] == "2026-03-10T09:00:00+05:00" and row["last_seen_at"] == "2026-03-10T18:00:00+05:00"
         assert report["totals"] == [{"employee_id": 1, "employee_name": "Анна", "worked_ms": 21600000, "days": 1}]
         assert (report["live_gap_minutes"], report["day_gap_minutes"], report["utc_offset_minutes"]) == (35, 120, 300)
@@ -177,70 +169,6 @@ def timeline_shows_sessions_door_gaps_and_excluded_rows():
         assert [s["camera_name"] for s in line["segments"]] == ["Вход", "Зал"]
         assert [c["direction"] for c in line["crossings"]] == ["EXIT", "ENTRY"]
         get(client, "/api/attendance/timeline?employee_id=99&date=2026-03-10", 404)
-
-
-@test
-def corrections_create_replay_conflict_validate_and_revoke():
-    with api() as (client, engine):
-        seed_day(engine)
-        payload = correction()
-        code, _h, first = client.request("POST", "/api/attendance/corrections/exclusion", payload)
-        assert code == 200 and first["kind"] == "EXCLUSION" and first["actor"] == "Operator"
-        assert first["reason"] == "Wrong camera" and first["revoked_at"] is None
-        assert first["started_at"] == "2026-03-10T09:00:00+05:00"
-        # Excluding 09:00-10:00 moves the first sighting to 10:00 and leaves 5 hours.
-        (row,) = get(client, f"/api/attendance/report?{DAY_URL}")["rows"]
-        assert row["worked_ms"] == 18000000 and row["first_seen_at"] == "2026-03-10T10:00:00+05:00"
-        assert client.request("POST", "/api/attendance/corrections/exclusion", payload)[2] == first
-        different = dict(payload, ended_at="2026-03-10T10:30:00+05:00")
-        code, _h, conflict = client.request("POST", "/api/attendance/corrections/exclusion", different)
-        assert code == 409 and conflict["detail"] == "request_id уже использован с другими данными"
-        with Session(engine) as db:
-            assert db.query(PresenceExclusion).count() == 1
-        revoked = client.request("POST", f"/api/attendance/corrections/exclusion/{first['id']}/revoke",
-                                 {"actor": "Boss", "reason": "Mistake"})[2]
-        assert revoked["revoked_by"] == "Boss" and revoked["revoke_reason"] == "Mistake" and revoked["revoked_at"]
-        code, _h, again = client.request("POST", f"/api/attendance/corrections/exclusion/{first['id']}/revoke",
-                                         {"actor": "Boss", "reason": "Again"})
-        assert code == 409 and again["detail"] == "Корректировка уже отменена"
-        (row,) = get(client, f"/api/attendance/report?{DAY_URL}")["rows"]
-        assert row["worked_ms"] == 21600000
-        listed = get(client, f"/api/attendance/corrections?{DAY_URL}")["items"]
-        assert [(i["id"], i["revoked_by"], i["employee_name"]) for i in listed] == [(first["id"], "Boss", "Анна")]
-        assert client.request("POST", "/api/attendance/corrections/manual/999/revoke",
-                              {"actor": "a", "reason": "r"})[0] == 404
-
-
-@test
-def manual_interval_adds_time_and_is_flagged_in_the_report():
-    with api() as (client, engine):
-        seed(engine, 1, 1, local(9), local(10))
-        code, _h, row = client.request("POST", "/api/attendance/corrections/manual", correction(
-            started_at="2026-03-10T10:00:00+05:00", ended_at="2026-03-10T12:00:00+05:00"))
-        assert code == 200 and row["kind"] == "MANUAL"
-        (day,) = get(client, f"/api/attendance/report?{DAY_URL}")["rows"]
-        assert day["worked_ms"] == 3 * 3600000 and day["has_manual"] is True
-        with Session(engine) as db:
-            assert db.query(ManualPresenceInterval).count() == 1
-
-
-@test
-def corrections_reject_bad_input_and_foreign_requests():
-    with api() as (client, _engine):
-        post = lambda body, kind="manual": client.request("POST", f"/api/attendance/corrections/{kind}", body)
-        assert post(correction(), "manual")[0] == 200
-        assert post(correction(employee_id=99))[0] == 404
-        future = correction(started_at="2026-03-11T09:00:00+05:00", ended_at="2026-03-11T16:00:00+05:00")
-        code, _h, data = post(future)
-        assert code == 422 and data["detail"] == "Время в будущем недопустимо"
-        too_long = correction(started_at="2026-03-09T09:00:00+05:00", ended_at="2026-03-10T09:00:01+05:00")
-        assert post(too_long)[0] == 422
-        assert post(correction(ended_at="2026-03-10T08:00:00+05:00"))[0] == 422
-        assert post(correction(started_at="2026-03-10T09:00:00"))[0] == 422      # no UTC offset
-        assert post(dict(correction(), reason="   "))[0] == 422
-        assert post(correction(), "other")[0] == 422
-        code, _h, _d = client.request("POST", "/api/attendance/corrections/manual", correction(), operator=False)
-        assert code == 403
 
 
 @test

@@ -207,7 +207,7 @@ def test_events_stay_visit_scoped_and_omit_internal_vectors():
 
 
 @test
-def test_removed_identity_sample_and_learning_routes_are_gone():
+def test_removed_identity_sample_learning_and_time_routes_are_gone():
     with api() as (client, engine):
         identifier = visit(engine)
         base = f"/api/global-persons/visits/{identifier}"
@@ -215,7 +215,8 @@ def test_removed_identity_sample_and_learning_routes_are_gone():
                                ("POST", "/employee-sample"), ("POST", "/employee-photo"),
                                ("POST", "/employee-sample/remove"), ("GET", "/employee-samples"),
                                ("POST", "/learning/analyze"), ("POST", "/learning/feedback"),
-                               ("GET", "/learning/history")]:
+                               ("GET", "/learning/history"), ("POST", "/time/preview"), ("POST", "/time/apply"),
+                               ("POST", "/time/undo"), ("GET", "/time/history")]:
             status, _headers, _body = client.request(method, base + suffix)
             assert status in (404, 405), (method, suffix, status)
         for path in ("/api/global-persons/99", "/api/global-persons", "/api/recognition-learning/examples"):

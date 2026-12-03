@@ -1,4 +1,4 @@
-"""Pure per-day work-time computation: bridging, door gaps, exclusions, day clipping.
+"""Pure per-day work-time computation: bridging, door gaps, day clipping.
 
 Run: .venv/Scripts/python.exe tests/test_work_time.py
 """
@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.services.work_time import Crossing, Mark, Span, compute_day, subtract
+from app.services.work_time import Crossing, Mark, Span, compute_day
 
 TESTS = []
 LOWER = datetime(2026, 3, 10)
@@ -35,9 +35,9 @@ def ms(delta):
     return int(delta.total_seconds() * 1000)
 
 
-def day(*, segments=(), manual=(), crossings=(), exclusions=(), as_of=None):
-    return compute_day(segments=list(segments), manual=list(manual), crossings=list(crossings),
-                       exclusions=list(exclusions), lower=LOWER, upper=UPPER, as_of=as_of or UPPER)
+def day(*, segments=(), crossings=(), as_of=None):
+    return compute_day(segments=list(segments), crossings=list(crossings),
+                       lower=LOWER, upper=UPPER, as_of=as_of or UPPER)
 
 
 MORNING_AND_AFTERNOON = [seg(at(9), at(12)), seg(at(15), at(18))]
@@ -102,27 +102,11 @@ def exit_followed_by_a_sighting_inside_without_entry_is_bridged():
 
 
 @test
-def exclusion_removes_segment_time_and_a_crossing_inside_it_but_not_manual_time():
-    segments = [seg(at(9), at(12))]
-    cut = Span(at(10), at(11))
-    result = day(segments=segments, exclusions=[cut], as_of=at(13))
-    assert ms(result.worked) == ms(2 * H) and len(result.sessions) == 2
-    # A finished day bridges the one-hour hole (absences up to 120 minutes still count).
-    assert ms(day(segments=segments, exclusions=[cut]).worked) == ms(3 * H)
-    # A crossing inside the exclusion is dropped, so it cannot close a door gap.
-    crossings = [Crossing(at(10, 30), "EXIT", 7), Crossing(at(10, 50), "ENTRY", 7)]
-    plain = day(segments=segments, exclusions=[cut], crossings=crossings, as_of=at(13))
-    assert not plain.door_gaps and ms(plain.worked) == ms(2 * H)
-    kept = day(segments=segments, exclusions=[cut], manual=[Span(at(10, 15), at(10, 45))], as_of=at(13))
-    assert ms(kept.worked) == ms(3 * H)
-
-
-@test
 def local_midnight_splits_a_segment_between_days():
     crossing_midnight = [seg(at(22), at(26))]
     today = day(segments=crossing_midnight)
     assert ms(today.worked) == ms(2 * H) and today.last == UPPER
-    next_day = compute_day(segments=crossing_midnight, manual=[], crossings=[], exclusions=[],
+    next_day = compute_day(segments=crossing_midnight, crossings=[],
                            lower=UPPER, upper=UPPER + timedelta(days=1), as_of=UPPER + timedelta(days=2))
     assert ms(next_day.worked) == ms(2 * H) and next_day.first == UPPER
 
@@ -133,9 +117,6 @@ def last_sighting_exactly_at_midnight_belongs_to_the_new_day():
     result = day(segments=segments, as_of=LOWER + H)
     assert result.first == LOWER and result.last == LOWER + 30 * M
     assert result.worked == 30 * M, result
-    # A manual interval's exclusive end is not a real sighting at midnight.
-    manual_only = day(manual=[Span(LOWER - H, LOWER)], as_of=LOWER + H)
-    assert manual_only.first is None and not manual_only.sessions
 
 
 @test
@@ -157,14 +138,6 @@ def last_mark_prefers_a_sighting_over_a_door_mark_at_the_same_instant():
     result = day(segments=[seg(at(9), at(10), face=False)], crossings=[Crossing(at(10), "EXIT", 7)],
                  as_of=at(10, 1))
     assert result.last_mark.source == "SEGMENT" and result.last_mark.face_seen is False
-
-
-@test
-def subtract_keeps_both_outer_pieces_and_the_fields():
-    pieces = subtract([seg(at(9), at(12), camera=5)], [Span(at(10), at(11))])
-    assert [(p.start, p.end, p.camera_id) for p in pieces] == [(at(9), at(10), 5), (at(11), at(12), 5)]
-    assert subtract([seg(at(9), at(9))], [Span(at(9), at(10))]) == []
-    assert len(subtract([seg(at(9), at(10))], [Span(at(10), at(11))])) == 1
 
 
 if __name__ == "__main__":

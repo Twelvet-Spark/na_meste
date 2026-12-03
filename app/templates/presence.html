@@ -14,7 +14,6 @@
   <nav class="tabs" role="tablist" aria-label="Рабочее время">
     <button type="button" id="tab-now" role="tab" aria-selected="true" aria-controls="panel-now" data-tab="now">Сейчас на месте</button>
     <button type="button" id="tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" tabindex="-1">Отчёт</button>
-    <button type="button" id="tab-corrections" role="tab" aria-selected="false" aria-controls="panel-corrections" data-tab="corrections" tabindex="-1">Корректировки</button>
   </nav>
 
   <section class="panel attendance-tabpanel" id="panel-now" role="tabpanel" aria-labelledby="tab-now">
@@ -41,34 +40,7 @@
     <p id="report-summary" class="muted" role="status">Выберите период — до 366 дней.</p>
     <div id="report-results"></div>
   </section>
-
-  <section class="panel attendance-tabpanel" id="panel-corrections" role="tabpanel" aria-labelledby="tab-corrections" hidden>
-    <div class="panel-head"><h2>Корректировки</h2><span class="muted zone-label"></span></div>
-    <form id="correction-form" class="attendance-form">
-      <fieldset class="attendance-actions">
-        <legend class="muted">Тип корректировки</legend>
-        <label><input type="radio" name="kind" value="manual" checked> Добавить время</label>
-        <label><input type="radio" name="kind" value="exclusion"> Исключить время</label>
-      </fieldset>
-      <div class="attendance-fields">
-        <label class="field">Сотрудник<select name="employee_id" required></select></label>
-        <label class="field">Дата<input type="date" name="date" required></label>
-        <label class="field">Время с<input type="time" name="time_from" required></label>
-        <label class="field">Время по<input type="time" name="time_to" required></label>
-        <label class="field">Оператор<input name="actor" maxlength="100" required autocomplete="name"></label>
-        <label class="field">Причина<textarea name="reason" maxlength="1000" required rows="2"></textarea></label>
-      </div>
-      <p class="muted">Время указывается по часам рабочего места. Если «по» не позже «с», конец приходится на следующий день.</p>
-      <div id="correction-error" class="test-result err" role="alert" hidden></div>
-      <p id="correction-result" role="status"></p>
-      <div class="attendance-actions"><button class="btn primary" type="submit">Сохранить корректировку</button></div>
-    </form>
-    <h3>Корректировки за период отчёта <span id="corrections-range" class="muted"></span></h3>
-    <div id="corrections-error" class="test-result err" role="alert" hidden></div>
-    <div class="table-wrap"><table class="table"><thead><tr><th>Тип</th><th>Сотрудник</th><th>Интервал</th><th>Оператор</th><th>Причина</th><th>Создано</th><th>Состояние</th><th></th></tr></thead><tbody id="corrections-rows"></tbody></table></div>
-    <p id="corrections-empty" class="empty" hidden>Корректировок за период нет.</p>
-  </section>
-  <p class="attendance-help muted">Доступ — только localhost, доверенная локальная сеть или VPN. Не публикуйте эти страницы и API в интернете: учётных записей и аутентификации нет, подпись оператора не является проверкой личности.</p>
+  <p class="attendance-help muted">Доступ — только localhost, доверенная локальная сеть или VPN. Не публикуйте эти страницы и API в интернете: учётных записей и аутентификации нет.</p>
 </main>
 {% endblock %}
 {% block scripts %}<script src="/static/js/presence.js"></script>{% endblock %}

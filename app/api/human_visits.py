@@ -8,16 +8,13 @@ from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from app.api.operator_security import require_operator_request
 from app.database.database import get_db
 from app.database.models import Camera, Employee, HumanVisit, HumanVisitEvent
-from app.services.visit_time_service import VisitTimeService, VisitTimeInput, VisitTimeApplyInput, VisitTimeUndoInput
-from app.attendance_types import milliseconds
-from app.time_utils import attendance_iso, utcnow
+from app.time_utils import utcnow
 
 router = APIRouter(prefix="/visits", tags=["human-visits"])
 
@@ -172,8 +169,6 @@ def api_get_visit(visit_id: UUID, db: Session = Depends(get_db)):
                   face_quality=_public_scalars(visit.face_quality, _FACE_QUALITY))
     result["photo_sha256"] = (hashlib.sha256(visit.snapshot).hexdigest()
                               if result["photo_status"] == "AVAILABLE" and visit.snapshot else None)
-    result["time_bounds"] = {"started_at": attendance_iso(milliseconds(visit.started_at)),
-                             "ended_at": attendance_iso(milliseconds(visit.last_seen_at))}
     return result
 
 
@@ -212,30 +207,3 @@ def api_visit_events(visit_id: UUID, limit: Annotated[int, Query(ge=1, le=1000)]
                         HumanVisitEvent.occurred_at.desc(), HumanVisitEvent.id.desc()).limit(limit).all()
     return [{"id": row.id, "type": row.type, "occurred_at": _iso(row.occurred_at),
              "payload": _public_scalars(row.payload, _EVENT_FIELDS)} for row in rows]
-
-
-def _time_service(request, db):
-    return VisitTimeService(db.get_bind(), getattr(request.app.state, "presence", None), now=utcnow)
-
-
-@router.post("/{visit_id}/time/preview", dependencies=[Depends(require_operator_request)])
-def api_preview_visit_time(visit_id: UUID, payload: VisitTimeInput, request: Request,
-                           db: Session = Depends(get_db)):
-    return _time_service(request, db).preview(visit_id, payload)
-
-
-@router.post("/{visit_id}/time/apply", dependencies=[Depends(require_operator_request)])
-def api_apply_visit_time(visit_id: UUID, payload: VisitTimeApplyInput, request: Request,
-                         db: Session = Depends(get_db)):
-    return _time_service(request, db).apply(visit_id, payload)
-
-
-@router.post("/{visit_id}/time/undo", dependencies=[Depends(require_operator_request)])
-def api_undo_visit_time(visit_id: UUID, payload: VisitTimeUndoInput, request: Request,
-                        db: Session = Depends(get_db)):
-    return _time_service(request, db).undo(visit_id, payload)
-
-
-@router.get("/{visit_id}/time/history")
-def api_visit_time_history(visit_id: UUID, request: Request, db: Session = Depends(get_db)):
-    return _time_service(request, db).history(visit_id)

@@ -1032,9 +1032,3 @@ main > .panel + .panel { margin-top: 20px; }
 #visit-detail details { margin-block: 20px; }
 #visit-detail summary { cursor: pointer; padding-block: 12px; }
 #visit-detail .attendance-audit p { overflow-wrap: anywhere; }
-.journal-time-bounds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-#visit-detail table { font-variant-numeric: tabular-nums; }
-#time-result th, #time-result td { white-space: nowrap; overflow-wrap: normal; }
-@media (max-width: 650px) {
-  .journal-time-bounds { grid-template-columns: 1fr; }
-}

@@ -33,37 +33,6 @@
       </div>
       <dl class="attendance-facts" id="visit-image-facts"></dl>
     </section>
-    <section class="panel" aria-labelledby="time-title">
-      <div class="panel-head"><h2 id="time-title">Исправить рабочее время отдельно</h2></div>
-      <p>По умолчанию часы не меняются. Ручной интервал засчитывает всё выбранное время, включая пропуски наблюдений.</p>
-      <label class="setup-check"><input id="time-enabled" type="checkbox"> Подготовить исправление часов для сотрудника, узнанного по лицу</label>
-      <form id="time-form" autocomplete="off" hidden>
-        <fieldset id="time-fields" class="plain-fieldset">
-          <legend class="sr-only">Интервал рабочего времени</legend>
-          <p id="time-owner"></p>
-          <div class="journal-time-bounds">
-            <label class="field">Начало<input id="time-start" type="datetime-local" step="0.001" required></label>
-            <label class="field">Конец<input id="time-end" type="datetime-local" step="0.001" required></label>
-          </div>
-          <p id="time-zone" class="field-help"></p>
-          <label class="field">Исключить ошибочное автоматическое время другого сотрудника<select id="time-exclude"><option value="">Не исключать</option></select></label>
-          <p class="field-help">Исключение действует на все камеры. Ручные интервалы другого сотрудника останутся.</p>
-          <label class="field">Оператор<input id="time-actor" required maxlength="100"></label>
-          <label class="field">Причина исправления или отмены<textarea id="time-reason" required maxlength="1000" rows="2"></textarea></label>
-        </fieldset>
-        <button class="btn" id="time-preview" type="submit">Рассчитать изменение</button>
-        <div id="time-result" hidden>
-          <div class="table-wrap" tabindex="0" role="region" aria-label="Дневные итоги, таблицу можно прокручивать"><table class="table"><caption>Изменение дневных итогов</caption><thead><tr><th>Сотрудник / дата</th><th>Метод</th><th>До</th><th>После</th><th>Разница</th></tr></thead><tbody id="time-rows"></tbody></table></div>
-          <p>Итоги включают объединение близких интервалов: изменение может быть больше выбранной длительности. Подтверждается показанная разница. Текущие дневные итоги могут расти; если изменятся разница, ручные исправления или параметры учёта, понадобится новый расчёт.</p>
-          <label class="setup-check"><input id="time-confirm" type="checkbox"> Подтверждаю показанное изменение часов</label>
-          <button class="btn primary" id="time-apply" type="button" disabled>Применить изменение часов</button>
-        </div>
-      </form>
-      <p id="time-status" class="form-status" role="status" aria-live="polite"></p>
-      <button class="btn" id="time-retry" type="button" hidden>Повторить тот же запрос часов</button>
-      <details><summary>История исправлений часов и отмена</summary><ol id="time-history" class="attendance-audit"></ol></details>
-      <p><a href="/presence">Проверить итоговый отчёт рабочего времени</a></p>
-    </section>
     <section class="panel" aria-labelledby="visit-events-title">
       <div class="panel-head"><h2 id="visit-events-title">События наблюдения</h2><span class="muted">Время в UTC</span></div>
       <p id="visit-events-status" class="form-status" role="status" aria-live="polite"></p>
@@ -73,6 +42,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/journal_corrections.js"></script>
 <script src="/static/js/human_visit_detail.js"></script>
 {% endblock %}
