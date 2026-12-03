@@ -275,6 +275,7 @@ def face_failure_preserves_worker_journal(stage, *, warmup):
             # Consume commit acknowledgements without manufacturing another frame.
             worker.step()
 
+        assert worker.face_inference_unavailable() is None
         initial_cameras = (1, 2, 3)
         for index in range(warmup):
             submit(initial_cameras, advance=.5 if index else 0.)
@@ -294,6 +295,7 @@ def face_failure_preserves_worker_journal(stage, *, warmup):
         faces.failure = stage
         delay = (2. if warmup == 3 else .5) if stage == "detect" and warmup else .3 if warmup else 0.
         submit(all_cameras, advance=delay)
+        assert worker.face_inference_unavailable() is True
         failed_at = clock.utc
         baseline = {}
         for camera_id in all_cameras:
@@ -328,6 +330,7 @@ def face_failure_preserves_worker_journal(stage, *, warmup):
         # A fast subsequent analyzed frame must not hammer either failed native stage.
         attempts = (faces.failed_detection_calls, faces.failed_embedding_calls)
         submit(all_cameras, advance=.25)
+        assert worker.face_inference_unavailable() is True
         assert (faces.failed_detection_calls, faces.failed_embedding_calls) == attempts
         for camera_id in (1, 2):
             assert worker.state.camera(camera_id)["tracks"][0]["employee_id"] == (1 if warmup == 3 else None)
@@ -372,6 +375,9 @@ def face_failure_preserves_worker_journal(stage, *, warmup):
         assert all("FACE_MODEL_UNAVAILABLE" not in worker.state.camera(camera_id)["tracks"][0]["identity_reason_codes"]
                    for camera_id in all_cameras)
         assert journal.health_snapshot()["state"] == "OK"
+        assert worker.face_inference_unavailable() is False
+        clock.advance(11.)
+        assert worker.face_inference_unavailable() is None
 
 
 def test_face_detection_failure_preserves_confirmed_batch_visits_and_continuity():

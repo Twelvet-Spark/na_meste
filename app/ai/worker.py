@@ -195,6 +195,7 @@ class AIWorker(threading.Thread):
         self._gallery_revision = service.store.revision if service.store is not None else None
         self.scheduler = DeadlineScheduler(settings.ai_batch_size)
         self.metrics = InferenceMetrics()
+        self._face_observation: tuple[float, bool] | None = None
         self._face_probe: FaceProbe | None = None
         self.model_ids = {}
         self._runnable_ids = set()
@@ -270,6 +271,13 @@ class AIWorker(threading.Thread):
             metric["providers"] = loaded_providers(
                 detector=self.service.detector, live=self.service.faces)
         return result
+
+    def face_inference_unavailable(self) -> bool | None:
+        """Recent result for the shared live face models; no fresh batch means unknown."""
+        observation = self._face_observation
+        if observation is None or time.monotonic() - observation[0] >= 10.:
+            return None
+        return observation[1]
 
     def _is_current(self, camera_id, packet, config, reader, epoch, gallery_revision, configurations):
         current_reader = self.manager.get(camera_id)
@@ -350,6 +358,8 @@ class AIWorker(threading.Thread):
             if len(outcomes) != len(submissions):
                 raise ValueError("Recognition batch omitted a camera")
             completed = time.monotonic()
+            # A face failure does not invalidate the person batch or its throughput.
+            self._face_observation = (completed, any(outcome.face_unavailable for outcome in outcomes))
             self._publish_outcomes(submissions, outcomes, revision, started, completed)
         except Exception:
             logger.exception("Inference batch unavailable")

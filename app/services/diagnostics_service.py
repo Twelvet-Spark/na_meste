@@ -206,6 +206,7 @@ class DiagnosticsService:
     _EMPTY_AI_LOAD = {
         "worker_available": None, "eligible_cameras": None, "target_fps": None, "measured_cameras": None,
         "processing_cameras": None, "processed_fps_10s": None, "pending_cameras": None, "oldest_pending_seconds": None,
+        "face_inference_unavailable": None,
     }
 
     def __init__(self, state, engine, active):
@@ -312,6 +313,7 @@ class DiagnosticsService:
         worker = getattr(self.state, "ai_worker", None)
         available = worker is not None and worker.is_alive()
         inference = self._isolated(worker.inference_snapshot, {}) if available else {}
+        face_unavailable = worker.face_inference_unavailable() if available else None
         result = []
         eligible = measured = processing = pending = 0
         target = actual = 0.
@@ -369,6 +371,7 @@ class DiagnosticsService:
             "processing_cameras": processing if measured else None,
             "processed_fps_10s": round(actual, 3) if measured else None,
             "pending_cameras": pending if measured else None, "oldest_pending_seconds": oldest_pending,
+            "face_inference_unavailable": face_unavailable if type(face_unavailable) is bool else None,
         }
 
     def _telegram(self):
@@ -390,10 +393,13 @@ class DiagnosticsService:
             return {"sessions": [], "storage": None,
                     "error_code": safe_code(getattr(self.state, "recording_error", None), "MEDIA_STORAGE_UNAVAILABLE")}
         raw = manager.snapshot()
-        storage = {key: number(raw["storage"].get(key)) for key in (
+        policy = raw["storage"]
+        storage = {key: number(policy.get(key)) for key in (
             "bytes_used", "max_bytes", "free_bytes", "min_free_bytes", "reserve_bytes", "retention_days")}
-        storage["oldest_available"] = timestamp(raw["storage"].get("oldest_available"))
-        storage["quota_shortened_retention"] = raw["storage"].get("quota_shortened_retention") is True
+        reason = policy.get("reason_code")
+        storage["reason_code"] = safe_code(reason, "MEDIA_STORAGE_UNAVAILABLE") if reason else None
+        storage["oldest_available"] = timestamp(policy.get("oldest_available"))
+        storage["quota_shortened_retention"] = policy.get("quota_shortened_retention") is True
         storage["full"] = (storage["free_bytes"] is not None and storage["min_free_bytes"] is not None
                            and storage["free_bytes"] < storage["min_free_bytes"]) or (
             all(storage[key] is not None for key in ("bytes_used", "reserve_bytes", "max_bytes"))
@@ -407,7 +413,8 @@ class DiagnosticsService:
             for key in ("requested_at", "started_at", "deadline_at", "ended_at", "available_from", "available_to"):
                 row[key] = timestamp(item.get(key))
             sessions.append(row)
-        return {"sessions": sessions, "storage": storage, "error_code": "STORAGE_FULL" if storage["full"] else None}
+        return {"sessions": sessions, "storage": storage,
+                "error_code": storage["reason_code"] or ("STORAGE_FULL" if storage["full"] else None)}
 
     def _processes(self):
         from app.media.process_guard import MediaProcessGuard

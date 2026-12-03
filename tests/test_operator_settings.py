@@ -1119,15 +1119,21 @@ def test_diagnostics_distinguishes_unmeasured_ai_from_measured_zero_and_preserve
         assert missing["processed_fps_10s"] is None and missing["pending_cameras"] is None
         metrics = InferenceMetrics()
         metrics.configure(1, 4, 100.)
-        state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: metrics.snapshots(101.))
+        state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: metrics.snapshots(101.),
+                                          face_inference_unavailable=lambda: None)
         zero = f.client.json("GET", "/api/debug/status")["ai"]
         assert (zero["processed_fps_10s"], zero["processing_cameras"], zero["pending_cameras"]) == (0, 0, 0)
+        assert zero["face_inference_unavailable"] is None
+        state.ai_worker.face_inference_unavailable = lambda: True
         metrics.complete(1, 100., 100.5)
         metrics.pending(1, 100.75)
         view = f.client.json("GET", "/api/debug/export")["status"]
         assert (view["ai"]["target_fps"], view["ai"]["processed_fps_10s"], view["ai"]["measured_cameras"]) == (4, .1, 1)
         assert (view["ai"]["processing_cameras"], view["ai"]["pending_cameras"]) == (1, 1)
         assert view["ai"]["oldest_pending_seconds"] == .25
+        assert view["ai"]["face_inference_unavailable"] is True
+        state.ai_worker.face_inference_unavailable = lambda: False
+        assert f.client.json("GET", "/api/debug/status")["ai"]["face_inference_unavailable"] is False
         assert view["telegram"] == {"state": "DISABLED"}
         no_secrets(view)
         from app.services.telegram_service import TelegramNotifier
@@ -1228,6 +1234,24 @@ def test_diagnostics_isolates_individual_failures_and_full_disk_remains_visible(
         assert view["recordings"]["error_code"] == "DIAGNOSTICS_UNAVAILABLE"
         assert view["time_tracking"]["time_tracking_cameras"] == 0
         no_secrets(view)
+
+
+@test
+def test_diagnostics_preserves_recording_storage_failure_with_space_available():
+    with diagnostics() as f:
+        manager = f.app.state.recordings
+        manager._maintenance_stop.set()
+        manager._maintenance.join(timeout=2)
+        assert not manager._maintenance.is_alive()
+        with patch("app.media.storage.shutil.disk_usage", return_value=SimpleNamespace(free=10**12)):
+            for reason, public in [("MEDIA_STORAGE_UNAVAILABLE", "MEDIA_STORAGE_UNAVAILABLE"),
+                                   (URL + TOKEN, "MEDIA_STORAGE_UNAVAILABLE"), (None, None)]:
+                manager.storage_error = reason
+                report = f.client.json("GET", "/api/debug/export")
+                view = report["status"]["recordings"]
+                assert view["storage"]["free_bytes"] == 10**12 and not view["storage"]["full"]
+                assert view["storage"]["reason_code"] == public and view["error_code"] == public
+                no_secrets(report)
 
 
 @test

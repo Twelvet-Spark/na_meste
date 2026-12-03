@@ -106,6 +106,23 @@
     body.replaceChildren(fragment);
     if (href) body.querySelector(`a[href="${href}"]`)?.focus({ preventScroll: true });
   }
+  function recordingIndicator(recordings, tools, processes) {
+    if (tools.error_code || processes.error_code || recordings.error_code === 'DIAGNOSTICS_UNAVAILABLE') return missing;
+    if (recordings.error_code || !processes.containment_available || !tools.ffmpeg_available || !tools.ffprobe_available) return unavailable;
+    const states = new Set();
+    let writing = 0;
+    for (const session of recordings.sessions) {
+      if (session.reason_code === 'MEDIA_STOP_PENDING') return warn('Остановка задерживается');
+      if (session.status === 'RECORDING') writing++;
+      else states.add(session.status);
+    }
+    const active = writing ? ` · пишется: ${writing}` : '';
+    if (states.has('FAILED') || states.has('INTERRUPTED')) return warn('Есть сбои' + active);
+    if (states.has('RECONNECTING')) return warn('Переподключение' + active);
+    if (states.has('STOPPING')) return warn('Останавливается' + active);
+    if (states.has('STARTING')) return warn('Запускается' + active);
+    return writing ? on(`Пишется: ${writing}`) : off('Нет активных');
+  }
   function render(view) {
     currentView = view;
     const { ai, cameras, camera_error: cameraError, tools, models, journal, recordings, processes, telegram } = view;
@@ -124,8 +141,6 @@
       (issue ? issues : otherCameras).push([camera, issue]);
     }
     const storage = recordings.storage;
-    const runningRecordings = recordings.sessions.filter(session => session.status === 'RECORDING').length;
-    const recordingIssues = recordings.sessions.some(session => ['FAILED', 'INTERRUPTED', 'RECONNECTING'].includes(session.status));
     indicator('cameras', cameraError ? unavailable : !cameras.length ? off('Не добавлены') : !enabled ? off('Выключены') :
       badStreams ? error(`Сбои: ${badStreams} из ${enabled}`) : unknownStreams ? warn(`Нет данных: ${unknownStreams} из ${enabled}`) : on(`В сети: ${enabled}`));
     indicator('ai', !ai.enabled ? off('Отключён') : ai.error_code || ai.worker_available === false ? unavailable :
@@ -135,14 +150,15 @@
     indicator('face', models.error_code === 'DIAGNOSTICS_UNAVAILABLE' ? missing : !ai.enabled ? off('AI отключён') :
       ai.worker_available === false || models.component_status.face_detection !== 'READY' || models.component_status.face_recognition !== 'READY' ? unavailable :
       !models.gallery_current ? warn('Галерея не готова') :
-      ai.providers.live_face_recognition?.length ? on('Готово') : missing);
+      ai.face_inference_unavailable === true ? warn('Сбой обработки') :
+      ai.face_inference_unavailable === false && ai.providers.live_face_recognition?.length ? on('Готово') : missing);
     indicator('journal', journal.state === 'OK' && journal.writer_alive && journal.accepting ? on('Сохраняет') :
       journal.state === 'JOURNAL_DEGRADED' ? warn('С разрывами') : unavailable);
-    indicator('recording', recordings.error_code || processes.containment_available === false || tools.ffmpeg_available === false ||
-      tools.ffprobe_available === false ? unavailable : processes.error_code || tools.error_code ? missing :
-      recordingIssues ? warn('Есть сбои') : runningRecordings ? on(`Пишется: ${runningRecordings}`) : off('Нет активных'));
+    indicator('recording', recordingIndicator(recordings, tools, processes));
     const diskMeasured = [storage?.free_bytes, storage?.min_free_bytes, storage?.bytes_used, storage?.reserve_bytes, storage?.max_bytes].every(Number.isFinite);
-    indicator('disk', !storage ? unavailable : storage.full ? error('Нет места') :
+    indicator('disk', !storage ? unavailable :
+      storage.reason_code && storage.reason_code !== 'STORAGE_FULL' ? error('Хранилище недоступно') :
+      storage.full || storage.reason_code === 'STORAGE_FULL' ? error('Нет места') :
       !diskMeasured ? missing : storage.quota_shortened_retention ? warn('Срок сокращён') : on(`Свободно ${gb(storage.free_bytes)}`));
     indicator('telegram', ({ DISABLED: off('Отключён'), TOKEN_REQUIRED: warn('Нет токена'), CHAT_REQUIRED: warn('Нет чата'),
       CONFIGURED: off('Доставка не проверена'), UNAVAILABLE: unavailable })[telegram?.state] || missing);
