@@ -116,6 +116,7 @@ class EmployeeOut(BaseModel):
     usable_faces_count: int = 0
     face_model_id: str | None = None
     faces: list[FaceOut] = Field(default_factory=list)
+    thumbnail_url: str | None = None
     workplaces: list[WorkplaceOut] = Field(default_factory=list)
     needs_name_completion: bool = False
     needs_photo_remediation: bool = False
@@ -162,11 +163,13 @@ def list_employees(db):
 def employee_out(db, employee, *, model_id: str | None = None):
     data = EmployeeOut.model_validate(employee)
     samples = db.query(EmployeeFace.id, EmployeeFace.created_at, EmployeeFace.embedding,
+                       (func.length(EmployeeFace.thumbnail) > 0).label("has_thumbnail"),
                        FaceModelMetadata.model_id, FaceModelMetadata.alignment_id).outerjoin(
         FaceModelMetadata, FaceModelMetadata.face_id == EmployeeFace.id,
     ).filter(EmployeeFace.employee_id == employee.id).order_by(EmployeeFace.id).all()
     data.faces = [FaceOut(id=row.id, created_at=row.created_at,
                           thumbnail_url=f"/api/employees/{employee.id}/faces/{row.id}/thumbnail") for row in samples]
+    data.thumbnail_url = next((face.thumbnail_url for face, row in zip(data.faces, samples) if row.has_thumbnail), None)
     data.faces_count = len(samples)
     data.face_model_id = model_id
     data.usable_faces_count = sum(

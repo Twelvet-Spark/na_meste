@@ -14,12 +14,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from app.api import attendance
+from app.api import attendance, employees
 from app.config import settings
 from app.database.database import get_db
-from app.database.models import PresenceSegment
+from app.database.models import Employee, EmployeeFace, EmployeeWorkplace, PresenceSegment, Workplace
 from app.services import attendance_reports
 from app.services.presence_recorder import PresenceRecorder
 from operator_test_support import Client
@@ -50,6 +51,7 @@ def api(as_of=FINISHED):
         app = FastAPI()
         app.state.presence = PresenceRecorder(engine)
         app.include_router(attendance.router)
+        app.include_router(employees.router)
 
         def isolated_db():
             with Session(engine) as db:
@@ -210,6 +212,66 @@ def active_only_counts_face_confirmed_segments_within_the_live_gap():
         seed(engine, 1, 1, local(15), local(18), face=True)       # last seen 60 min ago
         seed(engine, 1, 1, local(18, 30), local(18, 55), face=False)
         assert get(client, "/api/attendance/active")["items"] == []
+
+@test
+def live_projection_counts_unique_enabled_staff_and_uses_their_first_available_photo():
+    with api(datetime(2026, 3, 10, 13, 10)) as (client, engine):
+        with Session(engine) as db:
+            db.add_all([Employee(id=3, name="Вера", active=True), Employee(id=4, name="Глеб", active=False),
+                        Employee(id=5, name="Дарья", active=True)])
+            db.add_all([Workplace(id=1, name="Склад", name_key="склад"),
+                        Workplace(id=2, name="Офис", name_key="офис")])
+            db.flush()
+            db.add_all([EmployeeWorkplace(employee_id=1, workplace_id=place) for place in (1, 2)])
+            db.add_all([EmployeeFace(id=1, employee_id=1, embedding=b"private", thumbnail=None),
+                        EmployeeFace(id=2, employee_id=1, embedding=b"private", thumbnail=b"photo"),
+                        EmployeeFace(id=3, employee_id=1, embedding=b"private", thumbnail=b"other photo")])
+            db.commit()
+        seed(engine, 1, 1, local(17), local(18))
+        seed(engine, 3, 2, local(18), local(18, 5))
+        seed(engine, 4, 1, local(18), local(18, 5))       # no longer participates in recognition
+        seed(engine, 5, 1, local(18, 20), local(18, 30))  # not observed as of 18:10 local
+        active = get(client, "/api/attendance/active")
+        assert active.get("employee_count") == 4, active
+        assert [person["employee_id"] for person in active["items"]] == [1, 3]
+        anna, vera = active["items"]
+        assert [(place["id"], place["name"]) for place in anna["workplaces"]] == [(2, "Офис"), (1, "Склад")]
+        assert vera["workplaces"] == [] and vera["thumbnail_url"] is None
+        assert anna["thumbnail_url"] == "/api/employees/1/faces/2/thumbnail"
+        code, _headers, raw = client.request("GET", anna["thumbnail_url"])
+        assert code == 200 and raw == b"photo"
+
+
+@test
+def compact_directory_keeps_unassigned_inactive_staff_without_per_employee_queries():
+    with api() as (client, engine):
+        with Session(engine) as db:
+            db.get(Employee, 2).active = False
+            db.add(EmployeeFace(id=1, employee_id=1, embedding=b"private", thumbnail=b"photo"))
+            db.commit()
+        queries = []
+
+        def observe(_connection, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith("SELECT"):
+                queries.append(statement)
+
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            first = get(client, "/api/employees?compact=true")
+            count = len(queries)
+            with Session(engine) as db:
+                db.add_all(Employee(name=f"Сотрудник {i}") for i in range(20))
+                db.commit()
+            queries.clear()
+            expanded = get(client, "/api/employees?compact=true")
+            assert len(queries) == count <= 3
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+        assert len(expanded) == 22
+        assert [(person["id"], person["active"], person["thumbnail_url"], person["workplaces"])
+                for person in first] == [(1, True, "/api/employees/1/faces/1/thumbnail", []), (2, False, None, [])]
+        assert all("employee_faces.embedding" not in statement for statement in queries)
+
 
 
 @test

@@ -5,6 +5,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -12,8 +13,9 @@ from starlette.datastructures import UploadFile
 from app.api.operator_security import require_operator_request
 from app.api.photo_upload import MAX_PHOTO_BYTES, PhotoUploadRoute
 from app.database.database import get_db
-from app.database.models import AttendanceRuntime
+from app.database.models import AttendanceRuntime, Employee
 from app.services import employee_service as service
+from app.services.employee_directory import employee_badges
 
 
 
@@ -125,7 +127,10 @@ def _create(request, db, metadata, contents, lock):
 
 
 @router.get("")
-def api_list_employees(request: Request, db: Session = Depends(get_db)):
+def api_list_employees(request: Request, compact: bool = False, db: Session = Depends(get_db)):
+    if compact:
+        return employee_badges(db, select(Employee.id, Employee.name, Employee.first_name, Employee.last_name,
+                                           Employee.external_id, Employee.active))
     return [_view(request, db, employee)
             for employee in service.list_employees(db)]
 

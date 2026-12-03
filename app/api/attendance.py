@@ -3,6 +3,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.attendance_types import AttendanceDate, milliseconds
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/api/attendance", tags=["attendance"])
 def _presence(request: Request):
     presence = getattr(request.app.state, "presence", None)
     if presence is None:
-        raise HTTPException(503, "Work-time recording unavailable")
+        raise HTTPException(503, "Учёт рабочего времени недоступен")
     return presence
 
 
@@ -26,7 +27,7 @@ def _read(request: Request, reader):
     try:
         return read_snapshot(_presence(request).engine, reader)
     except SQLAlchemyError as exc:
-        raise HTTPException(503, "Work-time storage unavailable; retry the request") from exc
+        raise HTTPException(503, "Хранилище рабочего времени недоступно") from exc
 
 
 def _now():
@@ -57,10 +58,27 @@ def attendance_status(request: Request):
             "cameras": cameras, "recorder": presence.snapshot()}
 
 
+@router.get("/calendar")
+def attendance_calendar():
+    return {"as_of": attendance_iso(_now()), "utc_offset_minutes": settings.attendance_utc_offset_minutes}
+
+
 @router.get("/active")
 def attendance_active(request: Request):
     as_of = _now()
-    return _read(request, lambda db: reports.active_view(db, as_of))
+
+    def read(db):
+        view = reports.active_view(db, as_of)
+        tracked = select(Camera.id).join(CameraProfile, CameraProfile.camera_id == Camera.id).where(
+            Camera.enabled.is_(True), CameraProfile.time_tracking.is_(True), CameraProfile.ai_enabled.is_(True))
+        view["has_tracking_cameras"] = db.scalar(select(tracked.exists()))
+        return view
+
+    view = _read(request, read)
+    worker = getattr(request.app.state, "ai_worker", None)
+    view["worker_alive"] = worker is not None and worker.is_alive()
+    view["recorder_error"] = bool(_presence(request).snapshot()["last_error"])
+    return view
 
 
 @router.get("/report")

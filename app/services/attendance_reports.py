@@ -15,11 +15,12 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import attendance_gaps, settings
 from app.database.models import Camera, Employee, EmployeeWorkplace, PresenceSegment, Workplace
+from app.services.employee_directory import employee_badges
 from app.services.work_time import Mark, compute_day
 from app.time_utils import attendance_iso, day_bounds, local_date
 
@@ -53,36 +54,42 @@ def _ms(value: timedelta) -> int:
     return value // _MILLISECOND
 
 
-def _names(db: Session, ids) -> dict[int, str]:
-    ids = list(ids)
-    if not ids:
-        return {}
-    return {row.id: row.name for row in db.query(Employee.id, Employee.name).filter(Employee.id.in_(ids))}
-
-
 def active_view(db: Session, as_of: datetime) -> dict:
-    """Employees on site now: a live session of today ending within the live gap of `as_of`."""
+    """Live, face-confirmed observations for employees who still participate in recognition."""
     lower, upper = day_bounds(local_date(as_of))
-    inputs = _inputs(db, lower, upper)
-    names = _names(db, inputs)
-    cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
+    segment = PresenceSegment
+    inputs = defaultdict(list)
+    query = select(segment.employee_id, segment.camera_id, segment.started_at, segment.last_seen_at).join(
+        Employee, Employee.id == segment.employee_id).where(
+            *_face_overlap(lower, upper), Employee.active.is_(True), segment.last_seen_at <= as_of)
+    for owner, camera_id, start, end in db.execute(query):
+        inputs[owner].append(Mark(start, end, camera_id))
     live_gap, _ = attendance_gaps()
     threshold = as_of - timedelta(minutes=live_gap)
-    items = []
-    for employee_id, segments in inputs.items():
-        result = compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
-        if not result.sessions or result.sessions[-1].end < threshold:
+    live = {}
+    camera_ids = set()
+    for owner, segments in inputs.items():
+        if not any(mark.end >= threshold for mark in segments):
             continue
-        session, mark = result.sessions[-1], result.last_mark
-        camera_id = mark.camera_id if mark is not None else None
-        items.append({
-            "employee_id": employee_id, "employee_name": names.get(employee_id, ""),
+        result = compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
+        session = result.sessions[-1]
+        camera_id = result.last_mark.camera_id
+        camera_ids.add(camera_id)
+        live[owner] = {
             "since": attendance_iso(session.start), "last_seen_at": attendance_iso(session.end),
-            "last_camera_id": camera_id, "last_camera_name": cameras.get(camera_id),
-            "today_ms": _ms(result.worked), "source": "FACE",
-        })
-    items.sort(key=lambda item: item["employee_name"])
-    return {"as_of": attendance_iso(as_of), "items": items}
+            "last_camera_id": camera_id, "today_ms": _ms(result.worked), "source": "FACE",
+        }
+    items = []
+    if live:
+        cameras = dict(db.execute(select(Camera.id, Camera.name).where(Camera.id.in_(camera_ids))).tuples().all())
+        for person in employee_badges(db, select(Employee.id, Employee.name).where(Employee.id.in_(live))):
+            owner = person["id"]
+            view = live[owner]
+            items.append({"employee_id": owner, "employee_name": person["name"], **view,
+                          "last_camera_name": cameras.get(view["last_camera_id"]),
+                          "workplaces": person["workplaces"], "thumbnail_url": person["thumbnail_url"]})
+    return {"as_of": attendance_iso(as_of), "items": items,
+            "employee_count": db.scalar(select(func.count()).select_from(Employee).where(Employee.active.is_(True)))}
 
 
 def _segment_days(db: Session, lower: datetime, days: int, selected_ids, employee_id: int | None):

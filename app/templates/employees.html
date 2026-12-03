@@ -26,10 +26,11 @@
         <p id="list-error-message" role="alert"></p>
         <button id="btn-retry" type="button" class="btn">Повторить загрузку</button>
       </div>
+      <div id="list-loading" role="status"><span class="skeleton" aria-hidden="true"></span><span class="sr-only">Загрузка сотрудников…</span></div>
       <ul id="employee-list" class="employee-list" aria-label="Сотрудники" aria-busy="true"></ul>
       <div id="empty" class="empty" hidden>
         <h2 id="empty-title">Добавьте первого сотрудника</h2>
-        <p id="empty-description">Укажите имя и фамилию и выберите от 1 до 15 фотографий. Рабочее место — необязательно.</p>
+        <p id="empty-description">Создайте карточку, чтобы добавить сотрудника в справочник.</p>
         <a id="empty-create" class="btn primary" href="/employees/new">Добавить сотрудника</a>
         <button id="clear-filters" type="button" class="btn" hidden>Сбросить фильтры</button>
       </div>

@@ -5,15 +5,21 @@
 {% block title %}Сотрудник{% endblock %}
 
 {% block page_title %}Сотрудник{% endblock %}
+{% block page_actions %}<a class="btn" href="/employees">Все сотрудники</a>{% endblock %}
 {% block page_styles %}
   <link rel="stylesheet" href="/static/css/pages/employees.css">
-  <link rel="stylesheet" href="/static/css/pages/presence.css">
 {% endblock %}
 
 {% block content %}
   <div class="container employee-workspace">
-    <a class="back-link" href="/employees">К списку сотрудников</a>
-    <p id="employee-remediation" class="muted form-status"></p>
+    <div class="employee-identity" id="employee-identity" hidden>
+      <span class="employee-thumb" id="employee-photo">Нет фото</span>
+      <div>
+        <span id="employee-activity" class="status"></span>
+        <p id="employee-remediation" class="muted small"></p>
+      </div>
+    </div>
+    <div id="profile-loading" role="status"><span class="skeleton" aria-hidden="true"></span><span class="sr-only">Загрузка карточки…</span></div>
     <nav class="profile-sections" aria-label="Разделы карточки">
       <a href="#data">Данные</a><a href="#photos">Фотографии</a><a href="#work">Рабочее время</a>
     </nav>
@@ -25,6 +31,7 @@
       <p role="alert">Карточка изменилась в другом окне. Загрузите текущую версию: ваши поля, выбранные файлы и удаления из набора останутся в черновике. Проверьте его и повторите сохранение.</p>
       <button id="reload-conflict" type="button" class="btn">Загрузить версию и применить мой черновик</button>
     </div>
+    <div class="employee-profile-layout">
     <div id="profile-editor" aria-busy="true">
       <section id="data" class="panel" aria-labelledby="data-title">
         <div class="panel-head"><h2 id="data-title">Данные</h2></div>
@@ -35,12 +42,12 @@
               <label class="field">Фамилия<input name="last_name" maxlength="74" autocomplete="family-name"></label>
               <label class="field">Имя<input name="first_name" maxlength="74" autocomplete="given-name"></label>
               <label class="field">Внешний ID <span class="muted">(необязательно)</span><input name="external_id" maxlength="64"></label>
-              <label class="field checkbox-field"><input type="checkbox" name="active" checked> Активен — участвует в распознавании</label>
+              <label class="switch employee-activity-switch"><input type="checkbox" role="switch" name="active" checked> Участвует в распознавании</label>
             </div>
-            <label class="field">Рабочие места <span class="muted">(необязательно)</span>
-              <select name="workplace_ids" multiple size="4" aria-describedby="places-help"></select>
-            </label>
-            <p id="places-help" class="field-help muted">Можно выбрать несколько: Ctrl / ⌘ + щелчок на компьютере. Архивные метки можно оставить или убрать; для новых назначений они недоступны.</p>
+            <fieldset id="workplace-fields" class="plain-fieldset workplace-picker">
+              <legend>Рабочие места <span class="muted">(необязательно)</span></legend>
+              <div class="workplace-options"></div>
+            </fieldset>
             <button id="btn-workplace" type="button" class="btn ghost">Создать рабочее место</button>
             <p id="places-status" class="form-status" role="status" aria-live="polite"></p>
             <button id="places-retry" type="button" class="btn" hidden>Загрузить рабочие места</button>
@@ -50,17 +57,21 @@
         </form>
       </section>
       <section id="photos" class="panel" aria-labelledby="photos-title">
-        <div class="panel-head"><h2 id="photos-title">Фотографии</h2></div>
-        <p class="muted">Сохраните итоговый набор из 1–15 фото. Рекомендуем 3–5 разных ракурсов. Сохраняются только выровненные миниатюры лица и эмбеддинги — исходные фотографии не хранятся.</p>
+        <div class="panel-head">
+          <h2 id="photos-title">Фотографии</h2>
+          <span class="hint">
+            <button type="button" class="btn icon" aria-label="Требования к фото" aria-describedby="profile-photo-help">?</button>
+            <span id="profile-photo-help" class="hint-text" role="tooltip">1–15 фото с одним лицом. JPEG/PNG, до 15 МиБ и 20 мегапикселей на файл. Оригиналы не сохраняются.</span>
+          </span>
+        </div>
         <fieldset id="photo-fields" class="plain-fieldset" disabled>
           <legend class="sr-only">Набор фотографий</legend>
           <div id="photo-drop" class="photo-drop">
-            <label class="field">Выбрать новые фотографии
-              <input type="file" id="file-input" accept="image/jpeg,image/png" multiple aria-describedby="profile-photo-help">
+            <label class="btn photo-file">Выбрать новые фотографии
+              <input type="file" class="sr-only" id="file-input" accept="image/jpeg,image/png" multiple aria-describedby="profile-photo-help">
             </label>
-            <p class="muted">Или перетащите файлы сюда. Выбор и удаление меняют только черновик.</p>
+            <p class="muted">Можно перетащить файлы.</p>
           </div>
-          <p id="profile-photo-help" class="field-help muted">JPEG/PNG, до 15 МиБ и 20 миллионов пикселей на файл. «Заменить» работает и для единственной фотографии, и при заполненном наборе.</p>
           <p id="faces-count" class="photo-count" aria-live="polite"></p>
           <div id="faces-grid" class="faces-grid"></div>
           <p id="photo-status" class="form-status" role="status" aria-live="polite"></p>
@@ -72,13 +83,17 @@
       </section>
     </div>
 
-    <section id="work" class="panel" aria-labelledby="work-title">
-      <div class="panel-head"><h2 id="work-title">Рабочее время</h2><a id="employee-report" class="btn" href="/presence#report">Отчёт по сотруднику</a></div>
-      <p class="muted">Последние 30 дней. Время показано по часам рабочего места. Для текущего дня расчёт предварительный.</p>
-      <div id="work-error" class="test-result err" role="alert" hidden></div>
-      <div class="table-wrap"><table class="table" id="work-table"><thead><tr><th>Дата</th><th>Отработано</th><th>Первое</th><th>Последнее</th><th>Расчёт</th></tr></thead><tbody></tbody></table></div>
-      <p id="work-empty" class="empty" hidden>За последние 30 дней данных нет.</p>
+    <section id="work" class="panel" aria-labelledby="work-title" aria-busy="true">
+      <div class="panel-head"><h2 id="work-title">Часы за 30 дней</h2><a id="employee-report" class="btn" href="/presence#report">Открыть отчёт</a></div>
+      <p class="work-summary"><strong id="work-total"></strong> <span id="work-period" class="muted small"></span></p>
+      <div id="work-loading" role="status"><span class="skeleton" aria-hidden="true"></span><span class="sr-only">Загрузка часов…</span></div>
+      <p id="work-error" class="form-status" role="status"></p>
+      <div id="work-empty" class="empty" hidden><strong class="empty-title">За 30 дней нет наблюдений</strong></div>
+      <div class="table-wrap" id="work-region" tabindex="0" role="region" aria-label="Часы по дням" hidden>
+        <table class="table" id="work-table"><thead><tr><th scope="col">Дата</th><th scope="col">Отработано</th><th scope="col">Наблюдения</th></tr></thead><tbody></tbody></table>
+      </div>
     </section>
+    </div>
   </div>
   <dialog id="workplace-dialog" class="modal" aria-labelledby="workplace-title">
     <h2 id="workplace-title">Новое рабочее место</h2>
@@ -95,6 +110,7 @@
 
 {% block scripts %}
   <script>window.EMPLOYEE_ID = {{ employee_id }};</script>
+  <script src="/static/js/work_time.js"></script>
   <script src="/static/js/employee_form.js"></script>
   <script src="/static/js/employee.js"></script>
 {% endblock %}

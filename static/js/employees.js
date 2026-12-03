@@ -22,7 +22,7 @@
     $('empty').hidden = !loaded || visible.length > 0;
     const filtered = employees.length > 0;
     $('empty-title').textContent = filtered ? 'По этим условиям никто не найден' : 'Добавьте первого сотрудника';
-    $('empty-description').textContent = filtered ? 'Измените запрос или сбросьте фильтры — данные сотрудников не изменятся.' : 'Укажите имя и фамилию и выберите от 1 до 15 фотографий. Рабочее место — необязательно.';
+    $('empty-description').textContent = filtered ? 'Измените запрос или сбросьте фильтры.' : 'Создайте карточку, чтобы добавить сотрудника в справочник.';
     $('empty-create').hidden = filtered; $('clear-filters').hidden = !filtered;
   }
   function renderPlaces() {
@@ -40,17 +40,17 @@
   function renderEmployee(employee) {
     const item = document.createElement('li'); item.className = 'employee-row';
     const thumb = document.createElement('div'); thumb.className = 'employee-thumb';
-    const firstFace = employee.faces?.find((face) => face.thumbnail_url);
-    if (firstFace) {
+    if (employee.thumbnail_url) {
       const image = document.createElement('img'); image.alt = ''; image.loading = 'lazy';
       image.addEventListener('error', () => { thumb.textContent = 'Нет фото'; }, { once: true });
-      image.src = firstFace.thumbnail_url; thumb.append(image);
+      image.src = employee.thumbnail_url; thumb.append(image);
     } else { thumb.textContent = 'Нет фото'; }
     const info = document.createElement('div'); info.className = 'employee-info';
     const name = document.createElement('a'); name.className = 'employee-name';
     name.href = `/employees/${employee.id}`; name.textContent = employee.name;
     const meta = document.createElement('p'); meta.className = 'meta muted';
-    meta.textContent = [employee.active ? 'Активен' : 'Неактивен', employee.external_id ? `ID: ${employee.external_id}` : ''].filter(Boolean).join(' · ');
+    meta.textContent = employee.external_id ? `ID: ${employee.external_id}` : '';
+    meta.hidden = !employee.external_id;
     const chips = document.createElement('div'); chips.className = 'workplace-chips';
     if (!employee.workplaces.length) { const none = document.createElement('span'); none.className = 'muted small'; none.textContent = 'Без рабочего места'; chips.append(none); }
     employee.workplaces.forEach((place) => {
@@ -58,31 +58,23 @@
     });
     info.append(name, meta, chips);
     const readiness = document.createElement('div'); readiness.className = 'employee-readiness';
-    const count = document.createElement('span'); count.className = 'photo-count';
-    count.textContent = `Сохранено: ${employee.faces_count}/15 · пригодно: ${employee.usable_faces_count}`;
     const state = document.createElement('span');
-    const needsCorrection = employee.needs_name_completion || employee.needs_photo_remediation;
-    state.className = `status ${needsCorrection || !employee.face_runtime_available ? 'connecting' : employee.active ? 'online' : 'offline'}`;
-    state.textContent = !employee.face_runtime_available ? 'Распознавание недоступно' : needsCorrection ? 'Нужно дополнить' : employee.active ? 'Готов к распознаванию' : 'Распознавание отключено';
-    readiness.append(count, state);
-    if (needsCorrection) {
-      const help = document.createElement('span'); help.className = 'small muted';
-      help.textContent = [employee.needs_name_completion ? 'Уточните имя и фамилию' : '', employee.needs_photo_remediation ? 'Замените непригодные образцы: исходные фото не хранятся' : ''].filter(Boolean).join(' · ');
-      readiness.append(help);
-    }
+    state.className = `status ${employee.active ? 'online' : 'offline'}`;
+    state.textContent = employee.active ? 'Активен' : 'Неактивен';
+    readiness.append(state);
     const actions = document.createElement('div'); actions.className = 'employee-row-actions';
-    const open = document.createElement('a'); open.className = 'btn'; open.href = name.href; open.textContent = 'Открыть'; open.setAttribute('aria-label', `Открыть: ${employee.name}`);
     const remove = document.createElement('button'); remove.className = 'btn ghost'; remove.type = 'button'; remove.textContent = 'Удалить'; remove.setAttribute('aria-label', `Удалить: ${employee.name}`);
     remove.addEventListener('click', () => {
       deleting = employee; $('delete-description').textContent = `«${employee.name}» и фотографии будут удалены.`;
       UI.message($('delete-error'), ''); deletion.open(remove);
     });
-    actions.append(open, remove); item.append(thumb, info, readiness, actions); return item;
+    actions.append(remove); item.append(thumb, info, readiness, actions); return item;
   }
   async function loadEmployees() {
     const active = ++sequence;
     $('employee-list').setAttribute('aria-busy', 'true');
-    const [employeeResult, placeResult] = await Promise.allSettled([UI.api('/api/employees'), UI.api('/api/workplaces')]);
+    $('list-loading').hidden = loaded;
+    const [employeeResult, placeResult] = await Promise.allSettled([UI.api('/api/employees?compact=true'), UI.api('/api/workplaces')]);
     if (active !== sequence) return;
     const errors = [];
     if (employeeResult.status === 'fulfilled') { employees = employeeResult.value; loaded = true; }
@@ -92,6 +84,7 @@
     renderPlaces();
     if (employeeResult.status === 'fulfilled') render();
     else if (!loaded) $('summary').textContent = 'Список пока не загружен.';
+    $('list-loading').hidden = true;
     $('employee-list').setAttribute('aria-busy', 'false');
     $('list-error').hidden = !errors.length;
     $('list-error-message').textContent = errors.join(' ') + (loaded && errors.length ? ' Последний загруженный список и фильтры сохранены.' : '');

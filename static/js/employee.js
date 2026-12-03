@@ -3,6 +3,7 @@ const employeeId = window.EMPLOYEE_ID;
 const $ = (id) => document.getElementById(id);
 const UI = window.OperatorUI;
 const api = UI.api;
+const { shiftDay, duration, clock, shortDate } = window.WorkTime;
 const form = $('emp-form');
 let current = null;
 let busy = false;
@@ -13,11 +14,11 @@ const photos = new EmployeeForm.PhotoDraft({
   drop: $('photo-drop'), status: $('photo-status'),
 });
 const picker = new EmployeeForm.WorkplacePicker({
-  select: form.elements.workplace_ids, trigger: $('btn-workplace'),
+  fields: $('workplace-fields'), trigger: $('btn-workplace'),
   dialog: $('workplace-dialog'), form: $('workplace-form'), error: $('workplace-error'),
   onChange: ({ created } = {}) => {
     if (created) {
-      placesReady = true; form.elements.workplace_ids.disabled = false;
+      placesReady = true; picker.fields.disabled = false;
       UI.message($('places-status'), 'Новое рабочее место выбрано. Сохраните данные, чтобы назначить его сотруднику.');
     }
   },
@@ -36,17 +37,25 @@ function setBusy(value) {
   if (!value) {
     $('metadata-fields').disabled = !current;
     $('photo-fields').disabled = !current;
-    form.elements.workplace_ids.disabled = !placesReady;
+    picker.fields.disabled = !placesReady;
   }
 }
 function updateSummary() {
   document.title = current.name; $('emp-title').textContent = current.name;
+  const activity = $('employee-activity');
+  activity.className = `status ${current.active ? 'online' : 'offline'}`;
+  activity.textContent = current.active ? 'Активен' : 'Неактивен';
+  const thumb = $('employee-photo');
+  if (current.thumbnail_url) {
+    const image = document.createElement('img'); image.alt = '';
+    image.addEventListener('error', () => { if (image.isConnected) thumb.textContent = 'Нет фото'; }, { once: true });
+    image.src = current.thumbnail_url; thumb.replaceChildren(image);
+  } else thumb.textContent = 'Нет фото';
+  $('employee-identity').hidden = false;
   $('employee-remediation').textContent = [
-    current.active ? 'Активен.' : 'Неактивен — распознавание отключено.',
-    current.needs_name_completion ? 'Старое имя сохранено. Уточните имя и фамилию вместе.' : '',
-    `Сохранено образцов: ${current.faces_count}/15; пригодно для текущей модели: ${current.usable_faces_count}.`,
-    !current.face_runtime_available ? 'Распознавание недоступно. Проверьте диагностику.' : '',
-    current.needs_photo_remediation ? 'Замените непригодные образцы новыми фото; исходные фотографии не хранятся. Итоговый набор — 1–15 фото. Данные и активность можно менять уже сейчас.' : '',
+    current.needs_name_completion ? 'Уточните имя и фамилию.' : '',
+    !current.face_runtime_available ? 'Распознавание недоступно.' : '',
+    current.needs_photo_remediation ? `Пригодных фото: ${current.usable_faces_count} из ${current.faces_count}.` : '',
   ].filter(Boolean).join(' ');
 }
 async function loadPlaces() {
@@ -63,6 +72,7 @@ async function loadEmployee(preserveDraft = false) {
   if (busy) return false;
   const sequence = ++loadSequence;
   setBusy(true);
+  if (!current) $('profile-loading').hidden = false;
   try {
     const employee = await api(`/api/employees/${employeeId}?faces=true`);
     if (sequence !== loadSequence) return false;
@@ -90,7 +100,7 @@ async function loadEmployee(preserveDraft = false) {
     $('profile-load-message').textContent = 'Не удалось загрузить карточку: ' + error.message + (current ? ' Черновик оставлен без изменений.' : '');
     status('Не удалось загрузить карточку.', error);
     return false;
-  } finally { setBusy(false); }
+  } finally { $('profile-loading').hidden = true; setBusy(false); }
 }
 form.addEventListener('submit', async (event) => {
   event.preventDefault(); if (busy || !current) return;
@@ -146,46 +156,47 @@ $('places-retry').addEventListener('click', async () => {
   finally { setBusy(false); }
 });
 
-// Work history is the last 30 days of the work-time report, in the workplace offset
-// the server reports; the browser's own time zone is never used.
-let historySequence = 0;
-function workDuration(ms) {
-  const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
-  return `${String(Math.floor(seconds / 3600)).padStart(2, '0')}:${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
-}
-function isoDay(date, shiftDays = 0) {
-  const day = new Date(`${date}T00:00:00Z`);
-  day.setUTCDate(day.getUTCDate() + shiftDays);
-  return day.toISOString().slice(0, 10);
-}
+// Calendar dates come from the server; the local offset belongs to the workplace.
 async function loadHistory() {
-  const sequence = ++historySequence;
+  const region = $('work-region'), errorPanel = $('work-error');
+  $('work').setAttribute('aria-busy', 'true');
+  $('work-loading').hidden = false;
+  UI.message(errorPanel, '');
   try {
-    const today = (await api('/api/attendance/status')).as_of.slice(0, 10);
-    const params = new URLSearchParams({ employee_id: employeeId, from_date: isoDay(today, -30), to_date: today });
-    const report = await api(`/api/attendance/report?${params}`);
-    if (sequence !== historySequence) return;
-    const target = $('work-table').querySelector('tbody');
-    target.replaceChildren();
-    $('work-empty').hidden = report.rows.length > 0;
-    $('work-error').hidden = true;
-    for (const item of report.rows) {
-      const values = [item.date, workDuration(item.worked_ms), item.first_seen_at.slice(11, 16), item.last_seen_at.slice(11, 16),
-        item.method === 'FINAL' ? 'Итог дня' : 'День идёт'];
-      const tr = document.createElement('tr');
-      for (const value of values) { const td = document.createElement('td'); td.textContent = value; tr.append(td); }
-      target.append(tr);
+    const asOf = (await api('/api/attendance/calendar')).as_of;
+    const today = asOf.slice(0, 10), from = shiftDay(today, -29);
+    const params = new URLSearchParams({ employee_id: employeeId, from_date: from, to_date: today });
+    const report = await api(`/api/attendance/report?${params}&group=day`);
+    const rows = new Map(report.rows.map((item) => [item.date, item]));
+    const target = $('work-table').tBodies[0];
+    const days = document.createDocumentFragment();
+    for (let date = today; date >= from; date = shiftDay(date, -1)) {
+      const item = rows.get(date);
+      const observation = item ? `${clock(item.first_seen_at)}–${clock(item.last_seen_at)}${date === today ? ' · день идёт' : ''}` : '—';
+      const tr = days.appendChild(document.createElement('tr'));
+      const heading = tr.appendChild(document.createElement('th'));
+      heading.scope = 'row'; heading.textContent = shortDate(date);
+      tr.appendChild(document.createElement('td')).textContent = duration(item?.worked_ms ?? 0);
+      tr.appendChild(document.createElement('td')).textContent = observation;
     }
+    target.replaceChildren(days);
+    $('work-total').textContent = duration(report.totals[0]?.worked_ms ?? 0);
+    $('work-period').textContent = `${shortDate(from)} — ${shortDate(today)} · UTC${asOf.slice(-6)}`;
+    $('employee-report').href = `/presence?${params}#report`;
+    $('work-empty').hidden = rows.size > 0;
+    region.hidden = rows.size === 0;
   } catch (error) {
-    if (sequence !== historySequence) return;
-    const message = $('work-error');
-    message.textContent = `Не удалось загрузить рабочее время. Повторите: ${error.message}`;
-    message.hidden = false;
+    UI.message(errorPanel, error.connection ? 'Часы недоступны.' : `Не удалось загрузить часы: ${error.message}`, 'error');
     const retry = document.createElement('button');
     retry.type = 'button'; retry.className = 'btn'; retry.textContent = 'Повторить';
-    retry.onclick = () => loadHistory(); message.append(retry);
+    retry.onclick = () => loadHistory();
+    errorPanel.append(' ', retry);
+  } finally {
+    $('work-loading').hidden = true;
+    $('work').setAttribute('aria-busy', 'false');
   }
 }
+// Keep the employee scope even if the work-time read fails.
 $('employee-report').href = `/presence?employee_id=${employeeId}#report`;
 loadEmployee();
 // Employee forms are never replaced by polling; only explicit conflict reloads rebase drafts.

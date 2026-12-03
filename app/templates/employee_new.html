@@ -2,10 +2,10 @@
 {% set active_page = 'employees' %}
 {% block title %}Новый сотрудник{% endblock %}
 {% block page_title %}Новый сотрудник{% endblock %}
+{% block page_actions %}<a class="btn" href="/employees">Все сотрудники</a>{% endblock %}
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/employees.css">{% endblock %}
 {% block content %}
   <div class="container employee-workspace">
-    <a class="back-link" href="/employees">К списку сотрудников</a>
     <form id="employee-form" class="employee-create-layout" data-employee-create autocomplete="off">
       <section class="panel" aria-labelledby="data-title">
         <h2 id="data-title">Данные</h2>
@@ -19,32 +19,34 @@
           <input name="external_id" maxlength="64" aria-describedby="external-help">
         </label>
         <p id="external-help" class="field-help muted">Номер или код сотрудника в вашей системе.</p>
-        <label class="field">Рабочие места <span class="muted">(необязательно)</span>
-          <select name="workplace_ids" multiple size="4" aria-describedby="places-help"></select>
-        </label>
-        <p id="places-help" class="field-help muted">Можно выбрать несколько: Ctrl / ⌘ + щелчок на компьютере. Это метки для удобства, а не график работы.</p>
+        <fieldset id="workplace-fields" class="plain-fieldset workplace-picker">
+          <legend>Рабочие места <span class="muted">(необязательно)</span></legend>
+          <div class="workplace-options"></div>
+        </fieldset>
         <button id="btn-workplace" type="button" class="btn ghost">Создать рабочее место</button>
         <p id="places-status" class="form-status" role="status" aria-live="polite"></p>
         <button id="places-retry" type="button" class="btn" hidden>Загрузить рабочие места</button>
       </section>
       <section class="panel" aria-labelledby="photos-title">
-        <h2 id="photos-title">Фотографии</h2>
-        <p class="muted">От 1 до 15 фотографий с одним хорошо видимым лицом. Рекомендуем 3–5 разных ракурсов.</p>
-        <div id="photo-drop" class="photo-drop">
-          <label class="field">Выбрать фотографии
-            <input id="create-files" type="file" accept="image/jpeg,image/png" multiple aria-describedby="photo-help">
-          </label>
-          <p class="muted">Или перетащите файлы сюда. Выбор не начинает загрузку.</p>
+        <div class="panel-head">
+          <h2 id="photos-title">Фотографии</h2>
+          <span class="hint">
+            <button type="button" class="btn icon" aria-label="Требования к фото" aria-describedby="photo-help">?</button>
+            <span id="photo-help" class="hint-text" role="tooltip">JPEG/PNG, до 15 МиБ и 20 мегапикселей на файл. Оригиналы не сохраняются.</span>
+          </span>
         </div>
-        <p id="photo-help" class="field-help muted">JPEG/PNG, до 15 МиБ и 20 миллионов пикселей на файл. Сохраняются только выровненные миниатюры лица и эмбеддинги, не оригиналы.</p>
+        <p class="muted small">От 1 до 15 фото с одним хорошо видимым лицом.</p>
+        <div id="photo-drop" class="photo-drop">
+          <label class="btn photo-file">Выбрать фотографии
+            <input id="create-files" class="sr-only" type="file" accept="image/jpeg,image/png" multiple aria-describedby="photo-help">
+          </label>
+          <p class="muted">Можно перетащить файлы.</p>
+        </div>
         <p id="draft-count" class="photo-count" aria-live="polite"></p>
         <div id="draft-photos" class="faces-grid"></div>
-      </section>
-      <div class="create-submit">
         <p id="create-status" class="form-status" role="status" aria-live="polite"></p>
-        <p class="muted small">Если хотя бы одно фото не пройдёт проверку, ничего не сохранится. Исправьте набор и отправьте его снова. Черновик доступен, пока открыта эта страница.</p>
-        <div class="form-actions"><a class="btn ghost" href="/employees">К списку</a><button type="submit" class="btn primary">Создать сотрудника</button></div>
-      </div>
+        <div class="form-actions"><button type="submit" class="btn primary">Создать сотрудника</button></div>
+      </section>
     </form>
   </div>
   <dialog id="workplace-dialog" class="modal" aria-labelledby="workplace-title">

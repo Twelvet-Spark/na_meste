@@ -77,7 +77,7 @@
     }
     reset() { this.release(); this.kept = new Set(this.accepted.map((face) => face.id)); this.render(); this.onChange(); }
     render() {
-      this.count.textContent = `Сохранено: ${this.accepted.length}/15 · выбрано новых: ${this.staged.length} · итоговый набор: ${this.total}/15`;
+      this.count.textContent = `В наборе ${this.total} из 15 · новых: ${this.staged.length}`;
       const entries = [
         ...this.accepted.filter((face) => this.kept.has(face.id)).map((face) => ({ face, url: face.thumbnail_url, label: `Сохранённое фото ${face.id}` })),
         ...this.staged,
@@ -113,11 +113,12 @@
     }
   }
   class WorkplacePicker {
-    constructor({ select, trigger, dialog, form, error, onChange = () => {} }) {
-      Object.assign(this, { select, trigger, form, error, onChange });
+    constructor({ fields, trigger, dialog, form, error, onChange = () => {} }) {
+      Object.assign(this, { fields, trigger, form, error, onChange });
+      this.options = fields.querySelector('.workplace-options');
       this.places = []; this.created = new Map(); this.existing = new Set(); this.sequence = 0; this.busy = false;
       this.dialog = UI.dialog(dialog, trigger, { isBusy: () => this.busy });
-      select.addEventListener('change', () => this.onChange());
+      fields.addEventListener('change', () => this.onChange());
       trigger.addEventListener('click', () => { UI.message(error, ''); this.dialog.open(); });
       form.addEventListener('submit', async (event) => {
         event.preventDefault(); if (this.busy) return;
@@ -133,7 +134,7 @@
         finally { this.busy = false; UI.setBusy(form, false); }
       });
     }
-    get selected() { return Array.from(this.select.selectedOptions, (option) => Number(option.value)); }
+    get selected() { return Array.from(this.options.querySelectorAll('input:checked'), (input) => Number(input.value)); }
     async load(selected = null, existing = []) {
       const sequence = ++this.sequence;
       const places = await UI.api('/api/workplaces');
@@ -146,10 +147,20 @@
     }
     render(selected) {
       const keep = new Set(selected);
-      this.select.replaceChildren(...this.places.filter((place) => place.active || this.existing.has(place.id)).map((place) => {
-        const option = new Option(place.name + (place.active ? '' : ' (архив)'), place.id);
-        option.selected = keep.has(place.id); return option;
+      const visible = this.places.filter((place) => place.active || this.existing.has(place.id));
+      this.options.replaceChildren(...visible.map((place) => {
+        const label = document.createElement('label'); label.className = 'checkbox-field';
+        const input = document.createElement('input');
+        input.type = 'checkbox'; input.name = 'workplace_ids'; input.value = place.id; input.checked = keep.has(place.id);
+        const name = document.createElement('span'); name.textContent = place.name + (place.active ? '' : ' (архив)');
+        label.append(input, name);
+        return label;
       }));
+      if (!visible.length) {
+        const empty = document.createElement('p'); empty.className = 'muted small';
+        empty.textContent = 'Нет доступных рабочих мест.';
+        this.options.append(empty);
+      }
     }
   }
   window.EmployeeForm = { PhotoDraft, WorkplacePicker };
@@ -162,7 +173,7 @@
   const changed = () => { requestId = null; };
   const photos = new PhotoDraft({ input: $('create-files'), grid: $('draft-photos'), count: $('draft-count'),
     drop: $('photo-drop'), status, onChange: changed });
-  const picker = new WorkplacePicker({ select: form.elements.workplace_ids, trigger: $('btn-workplace'),
+  const picker = new WorkplacePicker({ fields: $('workplace-fields'), trigger: $('btn-workplace'),
     dialog: $('workplace-dialog'), form: $('workplace-form'), error: $('workplace-error'), onChange: changed });
   form.addEventListener('input', () => { if (!busy) changed(); });
   form.addEventListener('submit', async (event) => {
@@ -176,17 +187,18 @@
     }));
     photos.files.forEach((file) => body.append('files', file));
     busy = true; UI.setBusy(form, true); photos.setBusy(true);
-    UI.message(status, 'Проверяем все фотографии. Сотрудник появится только после успешной проверки всего набора…');
+    UI.message(status, 'Проверяем фотографии…');
     try {
       const employee = await UI.api('/api/employees', { method: 'POST', body });
       location.assign(`/employees/${employee.id}`);
     } catch (error) {
       photos.setErrors(error.detail);
-      UI.message(status, error.message + ' Черновик и файлы оставлены на этой странице для исправления.', 'error');
+      UI.message(status, error.message, 'error');
     } finally { busy = false; UI.setBusy(form, false); photos.setBusy(false); }
   });
   async function loadPlaces() {
     $('places-retry').disabled = true;
+    UI.message($('places-status'), 'Загружаем рабочие места…');
     try { await picker.load(); UI.message($('places-status'), ''); $('places-retry').hidden = true; }
     catch (error) {
       UI.message($('places-status'), 'Рабочие места не загружены. Их можно не указывать: ' + error.message, 'error');

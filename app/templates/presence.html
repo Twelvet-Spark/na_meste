@@ -6,44 +6,67 @@
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/presence.css">{% endblock %}
 {% block content %}
 <div class="container attendance-workspace">
-  <section class="panel" aria-labelledby="attendance-title">
-    <span class="muted" id="workplace-zone"></span>
-    <p id="work-explainer" class="muted">Загрузка настроек учёта времени…</p>
-    <p id="time-status" class="muted" aria-live="polite"></p>
-    <div id="status-error" class="test-result err" role="alert" hidden></div>
-    <div id="attendance-warnings"></div>
-  </section>
-
   <nav class="tabs" role="tablist" aria-label="Рабочее время">
-    <button type="button" id="tab-now" role="tab" aria-selected="true" aria-controls="panel-now" data-tab="now">Сейчас на месте</button>
+    <button type="button" id="tab-now" role="tab" aria-selected="true" aria-controls="panel-now" data-tab="now">На месте</button>
     <button type="button" id="tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" tabindex="-1">Отчёт</button>
   </nav>
 
-  <section class="panel attendance-tabpanel" id="panel-now" role="tabpanel" aria-labelledby="tab-now">
-    <div class="panel-head"><h2>Сейчас на месте</h2><span id="active-summary" class="muted"></span></div>
-    <div id="active-error" class="test-result err" role="alert" hidden></div>
-    <div class="table-wrap" tabindex="0" role="region" aria-label="Список сотрудников на месте"><table class="table"><thead><tr><th>Сотрудник</th><th>На месте с</th><th>Последний раз</th><th>Где</th><th>Сегодня</th></tr></thead><tbody id="active-rows"></tbody></table></div>
-    <p id="active-empty" class="empty" hidden>Сейчас никого не видно</p>
+  <section class="attendance-tabpanel" id="panel-now" role="tabpanel" aria-labelledby="tab-now">
+    <div class="panel-head presence-heading">
+      <h2 id="active-count">Кто на месте</h2>
+      <span id="active-as-of" class="muted small"></span>
+    </div>
+    <p id="active-status" class="form-status" role="status"></p>
+    <div id="active-loading" class="attendance-loading" role="status"><span class="skeleton" aria-hidden="true"></span><span class="sr-only">Загрузка присутствия…</span></div>
+    <div id="active-cards" aria-busy="true"></div>
+    <div id="active-empty" class="empty" hidden><strong class="empty-title">Сейчас никто не отмечен</strong></div>
   </section>
 
-  <section class="panel attendance-tabpanel" id="panel-report" role="tabpanel" aria-labelledby="tab-report" hidden>
-    <div class="panel-head"><h2>Отчёт по рабочему времени</h2><span class="muted zone-label"></span></div>
-    <form id="report-filter" class="attendance-filters">
-      <label class="field">С даты<input type="date" name="from_date" required></label>
-      <label class="field">По дату включительно<input type="date" name="to_date" required></label>
-      <label class="field">Сотрудник<select name="employee_id"></select></label>
-      <label class="field">Рабочее место<select name="workplace_id"><option value="">Все</option></select></label>
-      <label class="field">Статус сотрудников<select name="employee_status"><option value="ALL">Все</option><option value="ACTIVE">Активные</option><option value="INACTIVE">Отключённые</option></select></label>
-      <button class="btn primary" type="submit">Сформировать</button>
-      <a id="report-xlsx" class="btn" hidden>Скачать Excel</a>
-      <a id="report-csv" class="btn" hidden>Скачать CSV</a>
-    </form>
-    <p class="muted small">Рабочее место отбирает сотрудников; в отчёт входят все их посчитанные часы. Excel: сотрудник в строке, даты в столбцах и итог. Текущий день — предварительный.</p>
-    <div id="report-error" class="test-result err" role="alert" hidden></div>
-    <p id="report-summary" class="muted" role="status">Выберите период для отчёта.</p>
-    <div id="report-results"></div>
+  <section class="attendance-tabpanel" id="panel-report" role="tabpanel" aria-labelledby="tab-report" hidden>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Отчёт по рабочему времени</h2>
+        <span id="report-zone" class="muted small"></span>
+      </div>
+      <form id="report-filter">
+        <fieldset class="plain-fieldset report-periods">
+          <legend class="sr-only">Период</legend>
+          <div class="segmented">
+            <label><input type="radio" name="period" value="week">Неделя</label>
+            <label><input type="radio" name="period" value="month" checked>Месяц</label>
+            <label><input type="radio" name="period" value="quarter">Квартал</label>
+            <label><input type="radio" name="period" value="year">Год</label>
+            <label><input type="radio" name="period" value="custom">Свой период</label>
+          </div>
+        </fieldset>
+        <div class="filters">
+          <label class="field report-date">С даты<input type="date" name="from_date" required></label>
+          <label class="field report-date">По дату<input type="date" name="to_date" required></label>
+          <label class="field">Сотрудник<select name="employee_id" aria-label="Сотрудник"><option value="">Все сотрудники</option></select></label>
+          <label class="field">Рабочее место<select name="workplace_id" aria-label="Рабочее место"><option value="">Все рабочие места</option></select></label>
+          <label class="field">Статус<select name="employee_status"><option value="ALL">Все статусы</option><option value="ACTIVE">Активные</option><option value="INACTIVE">Неактивные</option></select></label>
+        </div>
+        <div class="report-actions">
+          <button class="btn primary" type="submit">Сформировать</button>
+          <a id="report-xlsx" class="btn" hidden>Скачать Excel</a>
+          <a id="report-csv" class="btn" hidden>Скачать CSV</a>
+          <span class="hint report-help">
+            <button class="btn icon" type="button" aria-label="Как считается время" aria-describedby="report-help-text">?</button>
+            <span id="report-help-text" class="hint-text" role="tooltip">Рабочее место отбирает сотрудников, но не ограничивает их часы. Текущий день — предварительный.</span>
+          </span>
+        </div>
+      </form>
+      <p id="report-error" class="form-status" role="status"></p>
+    </div>
+    <div class="report-output" id="report-output" aria-busy="false">
+      <p id="report-summary" class="muted small" role="status"></p>
+      <div id="report-loading" class="attendance-loading" hidden><span class="skeleton" aria-hidden="true"></span></div>
+      <div id="report-results"></div>
+    </div>
   </section>
-  <p class="attendance-help muted">Доступ — только localhost, доверенная локальная сеть или VPN. Не публикуйте эти страницы и API в интернете: учётных записей и аутентификации нет.</p>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/presence.js"></script>{% endblock %}
+{% block scripts %}
+<script src="/static/js/work_time.js"></script>
+<script src="/static/js/presence.js"></script>
+{% endblock %}
