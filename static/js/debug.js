@@ -32,15 +32,6 @@
     STREAM_UNAVAILABLE: 'Поток недоступен. Откройте камеру и проверьте подключение.',
     SOURCE_CHANGED: 'Источник изменён. Старый запрос отменён; повторите действие с актуальными настройками.',
     CAMERA_DISABLED: 'Камера выключена. Историческое локальное видео остаётся доступным.',
-    DEVICE_AUTH_FAILED: 'Регистратор отклонил авторизацию. Проверьте пароль и права пользователя CGI/архива.',
-    DEVICE_UNREACHABLE: 'Регистратор недоступен. Проверьте адрес, порт и сеть.',
-    DEVICE_TIMEOUT: 'Регистратор не ответил вовремя. Проверьте сеть и повторите поиск.',
-    DEVICE_TLS_FAILED: 'Не удалось проверить TLS-сертификат. Исправьте сертификат устройства; проверка не отключается.',
-    DEVICE_PROTOCOL_ERROR: 'Регистратор вернул неподдерживаемый ответ. Уточните модель, прошивку и профиль API.',
-    ARCHIVE_UNSUPPORTED: 'Архивный профиль не поддерживается устройством. Проверьте прошивку и права доступа; live и локальные записи независимы.',
-    ARCHIVE_NOT_CONFIGURED: 'Доступ к архиву не настроен. Откройте настройки выбранной камеры.',
-    SEARCH_LIMIT: 'Ответ архива превысил безопасный лимит. Уменьшите период поиска.',
-    ARCHIVE_SEARCH_OK: 'Поиск архива выполнен успешно.', ARCHIVE_DISCOVERY_OK: 'Проверка каналов регистратора выполнена успешно.',
     OPERATOR_SETTINGS_SAVED: 'Настройки следующего запуска сохранены.',
     UNEXPECTED_ERROR: 'Произошла ошибка. Подробности исключены из отчёта для защиты секретов; проверьте состояние модуля.',
     RUNTIME_WARNING: 'Предупреждение текущего запуска. Проверьте состояние соответствующего модуля.',
@@ -126,11 +117,6 @@
     for (const process of view.processes.recorders || []) row(processes, `Процесс записи PID ${text(process.pid)}`, process.running ? 'Работает' : 'Завершён');
     for (const process of view.processes.playbacks || []) row(processes, `Просмотр камеры №${process.camera_id} — ${stateNames[process.state] || process.state}`,
       `PID ${text(process.pid)}. ${process.running ? 'Процесс работает.' : 'Процесс не работает.'} ${process.error_code ? why(process.error_code) : ''}`);
-    const archive = view.archive;
-    facts($('debug-archive'), [['Проверено', time(archive.updated_at)], ['Камера', archive.camera_id ?? 'Новая камера / не выбрана'],
-      ['Названия каналов CGI', archive.channel_titles === null ? 'Ещё не проверялись' : archive.channel_titles ? 'Получены' : 'Недоступны'],
-      ['Поиск записей', archive.search === null ? 'Ещё не выполнялся' : archive.search ? 'Выполнен успешно' : 'Не выполнен'],
-      ['Последний результат', archive.error_code ? why(archive.error_code) : archive.updated_at ? 'Успешно' : 'Проверок ещё не было']]);
   }
   function renderEvents(result) {
     let skipped = false;

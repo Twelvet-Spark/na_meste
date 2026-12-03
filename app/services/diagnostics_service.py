@@ -23,9 +23,6 @@ SAFE_CODES = frozenset({
     "CAMERA_NOT_FOUND", "CAMERA_OFFLINE", "CAMERA_UNCONFIGURED", "AI_UNAVAILABLE", "AI_EXCLUDED",
     "FRAME_GAP", "PERFORMANCE_DEGRADED",
     "PERFORMANCE_WARMUP", "PERSISTENCE_ERROR", "APPLICATION_SHUTDOWN", "APPLICATION_RESTART",
-    "DEVICE_AUTH_FAILED", "DEVICE_UNREACHABLE", "DEVICE_TIMEOUT", "DEVICE_TLS_FAILED",
-    "DEVICE_PROTOCOL_ERROR", "ARCHIVE_UNSUPPORTED", "ARCHIVE_NOT_CONFIGURED", "SEARCH_LIMIT",
-    "ARCHIVE_SEARCH_OK", "ARCHIVE_DISCOVERY_OK", "ARCHIVE_PLAYBACK_READY",
     "PLAYBACK_UNAVAILABLE", "PLAYBACK_STORAGE_UNAVAILABLE", "PLAYBACK_BUSY", "PLAYBACK_CLOSED",
     "PLAYBACK_FAILED", "PLAYBACK_TIMEOUT", "PLAYBACK_PARTIAL", "PLAYBACK_EXPIRED", "PLAYBACK_CANCELLED",
     "NO_RECORDING_AT_TIME", "RECORDING_UNAVAILABLE", "RECORDING_STOPPED", "RECORDING_ALREADY_ACTIVE",
@@ -210,23 +207,6 @@ class DiagnosticsService:
     def __init__(self, state, engine, active):
         self.state, self.engine, self.active = state, engine, active
         self.ring = DiagnosticRing()
-        self._archive_lock = threading.Lock()
-        self._archive = {"updated_at": None, "camera_id": None, "channel_titles": None,
-                         "search": None, "error_code": None}
-
-    def archive_result(self, *, camera_id=None, channel_titles=None, search=None, error_code=None):
-        with self._archive_lock:
-            if camera_id is None or camera_id != self._archive["camera_id"]:
-                self._archive.update(channel_titles=None, search=None)
-            self._archive.update(updated_at=now_iso(), camera_id=number(camera_id, integer=True),
-                                 error_code=safe_code(error_code) if error_code else None)
-            if type(channel_titles) is bool:
-                self._archive["channel_titles"] = channel_titles
-            if type(search) is bool:
-                self._archive["search"] = search
-        self.ring.add("media", safe_code(error_code) if error_code else (
-            "ARCHIVE_SEARCH_OK" if search else "ARCHIVE_DISCOVERY_OK"), camera_id=camera_id,
-            level="WARNING" if error_code else "INFO")
 
     @staticmethod
     def _isolated(fn, fallback):
@@ -429,8 +409,6 @@ class DiagnosticsService:
             camera_error = None
         except Exception:
             cameras, camera_error = [], "DIAGNOSTICS_UNAVAILABLE"
-        with self._archive_lock:
-            archive = dict(self._archive)
         return {"updated_at": now_iso(),
                 "tools": self._isolated(tools, {"ffmpeg_available": False, "ffprobe_available": False}),
                 "ai": {"enabled": self.active.ai_enabled,
@@ -442,7 +420,7 @@ class DiagnosticsService:
                 "time_tracking": time_tracking, "cameras": cameras, "camera_error": camera_error,
                 "journal": self._isolated(self._journal, {"state": "UNAVAILABLE", "error_code": "DIAGNOSTICS_UNAVAILABLE"}),
                 "recordings": self._isolated(self._recordings, {"sessions": [], "storage": None}),
-                "processes": self._isolated(self._processes, {"recorders": [], "playbacks": []}), "archive": archive}
+                "processes": self._isolated(self._processes, {"recorders": [], "playbacks": []})}
 
     def export(self):
         return {"status": self.status(), "events": self.ring.export(),

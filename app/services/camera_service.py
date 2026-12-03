@@ -21,7 +21,7 @@ from app.database.models import (
     DoorCrossing, GlobalEvent, GlobalObservation, GlobalPerson, OperatorRequest, PresenceSegment,
     HumanVisit, HumanJournalGap, Workplace,
 )
-from app.rtsp.source import CONNECTION_FIELDS, ArchiveSource, CameraDeletion, CameraSource
+from app.rtsp.source import CONNECTION_FIELDS, CameraDeletion, CameraSource
 from app.rtsp.dahua import build_rtsp_url, normalize_host
 from app.rtsp.reader import parse_frame_rate
 from app.media.process_guard import MediaProcessGuard
@@ -34,19 +34,6 @@ _publication_sequences = count(1)
 
 
 # ------------------------------------------------------------------- схемы
-
-class ArchiveCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    http_scheme: Literal["http", "https"]
-    http_port: StrictInt = Field(ge=1, le=65535)
-    utc_offset_minutes: StrictInt = Field(ge=-720, le=840)
-
-
-class ArchiveOut(ArchiveCreate):
-    model_config = ConfigDict(from_attributes=True)
-    revision: int
-    updated_at: datetime
-
 
 class HostInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -71,11 +58,10 @@ class CameraCreate(HostInput):
     channel: StrictInt = Field(default=1, ge=1, le=64)
     stream_type: Literal["main", "sub"] = "main"
     enabled: StrictBool = True
-    archive: ArchiveCreate | None = None
 
 
 class CameraUpdate(HostInput):
-    """Blank password keeps the stored secret; archive configuration has its own CAS."""
+    """Blank or absent password keeps the stored secret."""
     name: str | None = Field(default=None, min_length=1, max_length=100)
     nvr_host: str | None = Field(default=None, min_length=1, max_length=255)
     rtsp_port: StrictInt | None = Field(default=None, ge=1, le=65535)
@@ -84,21 +70,12 @@ class CameraUpdate(HostInput):
     channel: StrictInt | None = Field(default=None, ge=1, le=64)
     stream_type: Literal["main", "sub"] | None = None
     enabled: StrictBool | None = None
-    archive: ArchiveCreate | None = None
-    # Explicit null observes absence; integers observe an existing row, including revision 0.
-    expected_archive_revision: StrictInt | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_update(self):
-        for name in self.model_fields_set - {"password", "archive", "expected_archive_revision"}:
+        for name in self.model_fields_set - {"password"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} не может быть null")
-        if "archive" in self.model_fields_set and "expected_archive_revision" not in self.model_fields_set:
-            raise ValueError("Для изменения архива требуется expected_archive_revision")
-        if "archive" in self.model_fields_set and self.archive is None:
-            raise ValueError("Укажите протокол, порт и смещение архива")
-        if "expected_archive_revision" in self.model_fields_set and "archive" not in self.model_fields_set:
-            raise ValueError("expected_archive_revision относится только к изменению архива")
         return self
 
 
@@ -115,7 +92,6 @@ class CameraBatch(HostInput):
     rtsp_port: StrictInt = Field(default=554, ge=1, le=65535)
     username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=255, repr=False)
-    archive: ArchiveCreate | None = None
     channels: list[BatchChannel] = Field(min_length=1, max_length=64)
 
     @field_validator("channels")
@@ -140,7 +116,6 @@ class CameraOut(BaseModel):
     has_password: bool
     created_at: datetime
     updated_at: datetime
-    archive: ArchiveOut | None = None
 
 
 class ConnectionTestRequest(HostInput):
@@ -158,9 +133,11 @@ class ConnectionTestRequest(HostInput):
     stream_type: str = Field(pattern="^(main|sub)$")
 
 
-class DiscoveryRequest(ConnectionTestRequest):
-    channel: StrictInt = Field(default=1, ge=1, le=64)
-    stream_type: Literal["main", "sub"] = "main"
+class DiscoveryRequest(HostInput):
+    nvr_host: str = Field(min_length=1, max_length=255)
+    username: str = Field(min_length=1, max_length=100)
+    password: str | None = Field(default=None, max_length=255, repr=False)
+    camera_id: int | None = None
     http_scheme: Literal["http", "https"] = "http"
     http_port: StrictInt = Field(default=80, ge=1, le=65535)
 
@@ -273,9 +250,6 @@ def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
 
 def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None = None) -> dict:
     data = CameraOut.model_validate(camera).model_dump(mode="json")
-    if not isinstance(camera, CameraSource):
-        archive = db.get(CameraArchive, camera.id)
-        data["archive"] = ArchiveOut.model_validate(archive).model_dump(mode="json") if archive else None
     if profiles is None:
         profiles = profiles_by_camera(db, [camera.id])
     data.update(profiles.get(camera.id, {"profile": None, "attendance": None}))
@@ -345,42 +319,27 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
 
 
 def camera_snapshot(db: Session, camera_id: int) -> CameraSource | None:
-    row = db.query(Camera, AttendanceCamera.source_revision, CameraArchive).join(
-        AttendanceCamera, AttendanceCamera.camera_id == Camera.id).outerjoin(
-            CameraArchive, CameraArchive.camera_id == Camera.id).filter(Camera.id == camera_id).populate_existing().one_or_none()
+    row = db.query(Camera, AttendanceCamera.source_revision).join(
+        AttendanceCamera, AttendanceCamera.camera_id == Camera.id
+    ).filter(Camera.id == camera_id).populate_existing().one_or_none()
     if row is None:
         return None
-    camera, source_revision, archive = row
-    return CameraSource.from_camera(camera, source_revision=source_revision, archive=archive)
-
-
-def get_archive_source(db: Session, camera_id: int) -> ArchiveSource | None:
-    """One SELECT captures credentials and both revisions, never late ORM loads."""
-    row = db.query(
-        Camera.id, AttendanceCamera.source_revision, CameraArchive.revision, Camera.nvr_host,
-        Camera.rtsp_port, CameraArchive.http_scheme, CameraArchive.http_port, Camera.username,
-        Camera.password, Camera.channel, CameraArchive.utc_offset_minutes,
-    ).select_from(Camera).join(
-        AttendanceCamera, AttendanceCamera.camera_id == Camera.id).join(
-            CameraArchive, CameraArchive.camera_id == Camera.id).filter(Camera.id == camera_id).one_or_none()
-    return ArchiveSource(*row) if row is not None else None
+    camera, source_revision = row
+    return CameraSource.from_camera(camera, source_revision=source_revision)
 
 
 def _create_camera(writer: Session, data: CameraCreate) -> CameraSource:
     """Shared transactional core; the caller alone commits/publishes."""
-    camera = Camera(**data.model_dump(exclude={"archive"}))
+    camera = Camera(**data.model_dump())
     writer.add(camera)
     writer.flush()
     config = AttendanceCamera(camera_id=camera.id)
-    archive = CameraArchive(camera_id=camera.id, **data.archive.model_dump()) if data.archive else None
     writer.add(config)
     writer.add(CameraProfile(camera_id=camera.id, zone="INTERIOR", ai_enabled=True, time_tracking=False,
                              revision=0))
-    if archive is not None:
-        writer.add(archive)
     writer.flush()
     return CameraSource.from_camera(camera, source_revision=config.source_revision,
-                                    publication_sequence=next(_publication_sequences), archive=archive,
+                                    publication_sequence=next(_publication_sequences),
                                     is_creation=True)
 
 
@@ -445,8 +404,7 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
             config = writer.get(AttendanceCamera, camera_id)
             if config is None:
                 raise HTTPException(503, "Attendance configuration unavailable")
-            archive = writer.get(CameraArchive, camera_id)
-            for field, value in data.model_dump(exclude_unset=True, exclude={"archive", "expected_archive_revision"}).items():
+            for field, value in data.model_dump(exclude_unset=True).items():
                 if field == "password" and not value:
                     continue
                 if getattr(current, field) != value:
@@ -454,23 +412,10 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
                     changed.add(field)
             if changed & CONNECTION_FIELDS:
                 config.source_revision += 1
-            if "archive" in data.model_fields_set:
-                actual_revision = archive.revision if archive is not None else None
-                if data.expected_archive_revision != actual_revision:
-                    raise HTTPException(409, "Настройки архива изменились. Обновите версию, сохранив свой черновик.")
-                if archive is None:
-                    archive = CameraArchive(camera_id=camera_id, **data.archive.model_dump())
-                    writer.add(archive)
-                    changed.add("archive")
-                elif any(getattr(archive, key) != value for key, value in data.archive.model_dump().items()):
-                    for key, value in data.archive.model_dump().items():
-                        setattr(archive, key, value)
-                    archive.revision += 1
-                    changed.add("archive")
             writer.flush()
             snapshot = CameraSource.from_camera(
                 current, source_revision=config.source_revision,
-                publication_sequence=next(_publication_sequences), archive=archive)
+                publication_sequence=next(_publication_sequences))
         db.expire_all()
         return snapshot, changed
     except SQLAlchemyError as exc:
@@ -522,6 +467,7 @@ def delete_camera(db: Session, camera: Camera | CameraSource, *, has_pending=Non
             if profile is not None:
                 writer.delete(profile)
                 writer.flush()
+            # Legacy rows still restrict camera deletion until the T4 migration.
             archive = writer.get(CameraArchive, camera_id)
             if archive is not None:
                 writer.delete(archive)

@@ -18,7 +18,7 @@
     DEVICE_TIMEOUT: 'Устройство не ответило за отведённое время. Проверьте HTTP-порт и сеть или введите каналы вручную.',
     DEVICE_UNREACHABLE: 'HTTP-подключение недоступно. Проверьте адрес, порт и сертификат HTTPS.',
     DEVICE_TLS_FAILED: 'Сертификат HTTPS не прошёл проверку. Проверьте доверие к сертификату и имя устройства. Небезопасный обход проверки не выполняется.',
-    ARCHIVE_UNSUPPORTED: 'Обнаружение CGI не поддерживается. Добавьте номера каналов вручную.',
+    DISCOVERY_UNSUPPORTED: 'Устройство не поддерживает обнаружение каналов. Добавьте номера вручную.',
     DEVICE_PROTOCOL_ERROR: 'Устройство вернуло неподдерживаемый ответ CGI. Проверьте HTTP-порт или добавьте каналы вручную.',
     SOURCE_CHANGED: 'Подключение изменилось в другом окне. Откройте камеру заново перед проверкой.',
   };
@@ -31,9 +31,6 @@
     busy = value; ui.setBusy(form, value);
     if (!value) showStep(step, false);
   }
-  function archiveFields() {
-    $('setup-offset-fields').disabled = !field('archive_enabled').checked;
-  }
   function showStep(value, focus = true) {
     step = value;
     panels.forEach((panel, index) => { panel.hidden = index !== value; panel.disabled = index !== value; });
@@ -45,12 +42,7 @@
     $('setup-save').hidden = value !== 2;
     $('setup-save').textContent = editing ? 'Сохранить камеру' : 'Сохранить камеры';
     $('setup-recorder-tools').hidden = !isRecorder();
-    archiveFields();
     if (focus) panels[value].querySelector('input:not(:disabled), button, select')?.focus();
-  }
-  function checkStep() {
-    if (field('archive_enabled').checked && step === 2) $('setup-archive-details').open = true;
-    return form.reportValidity();
   }
   function rowField(label, control) {
     const wrapper = document.createElement('label'); wrapper.className = 'field';
@@ -89,28 +81,20 @@
       node.append(legend, choice, fields, enabledLabel); list.append(node);
     });
   }
-  function sharedConnection() {
-    return { nvr_host: field('nvr_host').value.trim(), rtsp_port: Number(field('rtsp_port').value),
+  function deviceCredentials() {
+    return { nvr_host: field('nvr_host').value.trim(),
       username: field('username').value, password: field('password').value };
+  }
+  function sharedConnection() {
+    return { ...deviceCredentials(), rtsp_port: Number(field('rtsp_port').value) };
   }
   function testPayload() {
     return { ...sharedConnection(), channel: Number(field('probe_channel').value), stream_type: field('probe_stream').value,
       ...(editing ? { camera_id: editing.id } : {}) };
   }
-  function archivePayload() {
-    return field('archive_enabled').checked ? { http_scheme: field('http_scheme').value,
-      http_port: Number(field('http_port').value), utc_offset_minutes: Number(field('utc_offset_minutes').value) } : null;
-  }
-  function savedArchive(camera) {
-    return camera?.archive ? { http_scheme: camera.archive.http_scheme, http_port: camera.archive.http_port,
-      utc_offset_minutes: camera.archive.utc_offset_minutes } : null;
-  }
   function reset() {
     form.reset(); rows = []; channelDirty = false; editing = null; requestId = null; requestPayload = null;
     field('password').required = true; field('password').placeholder = '';
-    field('archive_enabled').disabled = false;
-    $('setup-archive-details').open = false;
-    $('setup-conflict').hidden = true; $('setup-current-archive').textContent = '';
     ui.message(message, ''); ui.message(discovery, ''); ui.message(live, 'Подключение ещё не проверено.');
     $('setup-password-help').textContent = 'Пароль хранится только на сервере и не возвращается в ответах.';
   }
@@ -130,13 +114,6 @@
       field('password').required = false; field('password').placeholder = 'Пусто — оставить сохранённый пароль';
       $('setup-password-help').textContent = 'Пустой пароль не меняет сохранённый.';
       field('probe_channel').value = camera.channel; field('probe_stream').value = camera.stream_type;
-      field('archive_enabled').checked = Boolean(camera.archive);
-      // Configured rows retain their revision; the only hard removal is guarded camera deletion.
-      field('archive_enabled').disabled = Boolean(camera.archive);
-      if (camera.archive) {
-        ['http_scheme', 'http_port', 'utc_offset_minutes'].forEach((name) => { field(name).value = camera.archive[name]; });
-        field('offset_confirmed').checked = true;
-      }
       rows = [{ channel: camera.channel, name: camera.name, stream_type: camera.stream_type, enabled: camera.enabled, selected: true }];
       renderRows(); $('setup-title').textContent = `Изменить камеру: ${camera.name}`;
       showStep(1, false); controller.open(trigger);
@@ -145,7 +122,7 @@
     }
   }
   function next() {
-    if (busy || !checkStep()) return;
+    if (busy || !form.reportValidity()) return;
     ui.message(message, '');
     if (step === 1 && !rows.length) {
       const channel = Number(field('probe_channel').value);
@@ -157,12 +134,12 @@
   $('setup-next').addEventListener('click', next);
   $('setup-back').addEventListener('click', () => { if (!busy) showStep(Math.max(editing ? 1 : 0, step - 1)); });
   $('setup-test').addEventListener('click', async () => {
-    if (busy || !checkStep()) return;
+    if (busy || !form.reportValidity()) return;
     const payload = testPayload(); setBusy(true); ui.message(live, 'Проверка живого видео…');
     try {
       const result = await json('/api/cameras/test', payload);
       ui.message(live, result.success
-        ? `Живое видео доступно: ${result.resolution} · ${result.codec} · ${Math.round(result.fps || 0)} кадров/с. Архив не проверен.`
+        ? `Живое видео доступно: ${result.resolution} · ${result.codec} · ${Math.round(result.fps || 0)} кадров/с.`
         : `Живое видео недоступно. ${result.error || 'Проверьте параметры подключения.'} Можно сохранить и проверить позже.`, result.success ? '' : 'error');
     } catch (error) { ui.message(live, `Проверка не выполнена. ${error.message}`, 'error'); }
     finally { setBusy(false); }
@@ -176,63 +153,39 @@
   });
   $('setup-discover').addEventListener('click', async () => {
     if (busy) return;
-    $('setup-archive-details').open = true;
-    if (!field('http_port').reportValidity()) return;
+    const portField = field('http_port'), value = portField.value.trim(), port = Number(value);
+    if (!/^\d{1,5}$/.test(value) || port < 1 || port > 65535) {
+      ui.message(discovery, 'Укажите HTTP-порт от 1 до 65535.', 'error');
+      portField.focus(); return;
+    }
     if (channelDirty && !window.confirm('Заменить текущий список каналов результатом обнаружения? Введённые названия будут заменены.')) return;
-    const payload = { ...testPayload(), http_scheme: field('http_scheme').value, http_port: Number(field('http_port').value) };
+    const payload = { ...deviceCredentials(), http_scheme: field('http_scheme').value, http_port: port };
     setBusy(true); ui.message(discovery, 'Обнаружение каналов через CGI…');
     try {
       const result = await json('/api/cameras/discover', payload);
       if (result.error_code) { ui.message(discovery, errors[result.error_code] || 'Обнаружение недоступно. Добавьте каналы вручную.', 'error'); return; }
       rows = result.channels.map((row) => ({ ...row, stream_type: 'main', enabled: true, selected: true }));
       renderRows(); channelDirty = false;
-      ui.message(discovery, `Найдено каналов: ${rows.length}. Выберите нужные. Доступ к записям архива ещё не проверен.`);
+      ui.message(discovery, `Найдено каналов: ${rows.length}. Выберите нужные.`);
     } catch (error) { ui.message(discovery, `Обнаружение не выполнено. ${error.message} Введите каналы вручную.`, 'error'); }
     finally { setBusy(false); }
   });
-  field('archive_enabled').addEventListener('change', () => { archiveFields(); field('offset_confirmed').checked = false; });
-  field('utc_offset_minutes').addEventListener('input', () => { field('offset_confirmed').checked = false; });
   field('http_scheme').addEventListener('change', () => {
     if (['80', '443'].includes(field('http_port').value)) field('http_port').value = field('http_scheme').value === 'https' ? '443' : '80';
-  });
-  const workplaceOffset = Number(dialog.dataset.workplaceOffset);
-  function offsetText(value) {
-    return `UTC${value < 0 ? '−' : '+'}${String(Math.floor(Math.abs(value) / 60)).padStart(2, '0')}:${String(Math.abs(value) % 60).padStart(2, '0')}`;
-  }
-  $('setup-use-offset').textContent = `Подставить смещение рабочего места (${offsetText(workplaceOffset)})`;
-  $('setup-use-offset').addEventListener('click', () => {
-    field('utc_offset_minutes').value = workplaceOffset; field('offset_confirmed').checked = false; field('offset_confirmed').focus();
-  });
-  $('setup-rebase').addEventListener('click', async () => {
-    if (busy || !editing) return;
-    setBusy(true);
-    try {
-      const current = await ui.api(`/api/cameras/${editing.id}`);
-      editing = current;
-      $('setup-current-archive').textContent = current.archive
-        ? `Текущая версия ${current.archive.revision}: ${current.archive.http_scheme.toUpperCase()}, порт ${current.archive.http_port}, ${offsetText(current.archive.utc_offset_minutes)}. Проверьте свой черновик перед сохранением.`
-        : 'Сейчас архив не настроен. Проверьте свой черновик перед сохранением.';
-      ui.message(message, 'Версия обновлена; поля черновика не менялись. Проверьте и сохраните повторно.');
-    } catch (error) { ui.message(message, error.message, 'error'); }
-    finally { setBusy(false); }
   });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (step !== 2) { next(); return; }
-    if (busy || !checkStep()) return;
+    if (busy || !form.reportValidity()) return;
     const selected = rows.filter((row) => row.selected);
     if (!selected.length) { ui.message(message, 'Выберите хотя бы один канал.', 'error'); return; }
     if (new Set(selected.map((row) => row.channel)).size !== selected.length) { ui.message(message, 'Номера каналов не должны повторяться.', 'error'); return; }
     const channels = selected.map(({ channel, name, stream_type, enabled }) => ({ channel, name: name.trim(), stream_type, enabled }));
-    const configuration = archivePayload();
     let payload;
     if (editing) {
       payload = { ...sharedConnection(), ...channels[0] };
-      if (JSON.stringify(configuration) !== JSON.stringify(savedArchive(editing))) {
-        payload.archive = configuration; payload.expected_archive_revision = editing.archive?.revision ?? null;
-      }
     } else {
-      payload = { ...sharedConnection(), archive: configuration, channels };
+      payload = { ...sharedConnection(), channels };
       const signature = JSON.stringify(payload);
       if (signature !== requestPayload) { requestPayload = signature; requestId = ui.newRequestId(); }
       payload.request_id = requestId;
@@ -244,7 +197,6 @@
       window.dispatchEvent(new CustomEvent('cameras-changed', { detail: result }));
     } catch (error) {
       ui.message(message, `Сохранение не подтверждено. ${error.message} Черновик сохранён в этом окне.`, 'error');
-      if (error.status === 409 && editing) $('setup-conflict').hidden = false;
     } finally { setBusy(false); }
   });
   dialog.addEventListener('close', () => { opening += 1; field('password').value = ''; });

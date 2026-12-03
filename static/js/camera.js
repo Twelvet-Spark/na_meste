@@ -6,7 +6,7 @@ const controls = $('camera-controls');
 let refreshSequence = 0, camera = null, workplaces = [], profileDirty = false, profileRevision = null, controlsBusy = false;
 
 function normalizeCameraHash() {
-  const legacy = {'#camera-live': 'overview', '#camera-recording': 'recording', '#camera-archive': 'recording'};
+  const legacy = {'#camera-live': 'overview', '#camera-recording': 'recording'};
   const name = legacy[location.hash];
   if (name) history.replaceState(history.state, '', `#${name}`);
 }
@@ -55,9 +55,6 @@ function showCamera(cam) {
   document.title = cam.name;
   $('camera-title').textContent = cam.name;
   $('camera-connection').textContent = `${cam.nvr_host} · канал ${cam.channel} · ${cam.stream_type === 'sub' ? 'дополнительный' : 'основной'} поток`;
-  $('camera-archive-state').textContent = cam.archive
-    ? `Подключение настроено: ${cam.archive.http_scheme.toUpperCase()}, порт ${cam.archive.http_port}, смещение UTC ${cam.archive.utc_offset_minutes >= 0 ? '+' : ''}${cam.archive.utc_offset_minutes} мин. Версия ${cam.archive.revision}. Доступ к записям не проверен.`
-    : 'Архив не настроен. Живое видео работает независимо от архива.';
   const status = cam.status || 'OFFLINE', badge = $('status-badge');
   badge.textContent = status; badge.className = 'status ' + status.toLowerCase();
   $('st-status').textContent = status;
@@ -158,10 +155,8 @@ async function refreshBoxes() {
   }
 }
 $('stream').onerror = () => { if (cameraTabs.current() === 'overview') $('video-overlay').hidden = false; };
-for (const id of ['camera-edit', 'camera-edit-archive']) {
-  const button = $(id);
-  button.addEventListener('click', () => window.CameraSetup.openEdit(cameraId, button));
-}
+const editButton = $('camera-edit');
+editButton.addEventListener('click', () => window.CameraSetup.openEdit(cameraId, editButton));
 window.addEventListener('cameras-changed', () => { refresh(); loadWorkplaces(); });
 refresh(); loadWorkplaces(); refreshBoxes();
 setInterval(refresh, 2000); setInterval(refreshBoxes, 500);

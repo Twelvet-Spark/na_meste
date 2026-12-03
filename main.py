@@ -109,7 +109,7 @@ async def lifespan(app: FastAPI):
                 engine, app.state.recordings.storage, app.state.manager.ffmpeg, app.state.manager.ffprobe)
         except Exception:
             app.state.playback_error = "PLAYBACK_STORAGE_UNAVAILABLE"
-            logger.warning("Archive playback unavailable: PLAYBACK_STORAGE_UNAVAILABLE")
+            logger.warning("Local playback unavailable: PLAYBACK_STORAGE_UNAVAILABLE")
 
     # --- Telegram-уведомления ---
     app.state.telegram = None
@@ -199,7 +199,7 @@ async def lifespan(app: FastAPI):
             try:
                 app.state.playbacks.shutdown()
             except Exception:
-                logger.warning("Archive playback shutdown incomplete: MEDIA_STOP_PENDING")
+                logger.warning("Local playback shutdown incomplete: MEDIA_STOP_PENDING")
         if app.state.recordings is not None:
             try:
                 app.state.recordings.shutdown()
@@ -239,17 +239,14 @@ app.include_router(setup_transfer_router)
 
 @app.get("/", include_in_schema=False)
 async def index(request: Request):
-    return templates.TemplateResponse(request, "index.html", {
-        "workplace_utc_offset_minutes": settings.attendance_utc_offset_minutes,
-    })
+    return templates.TemplateResponse(request, "index.html", {})
 
 
 @app.get("/cameras/{camera_id}", include_in_schema=False)
 async def camera_page(request: Request, camera_id: int):
     return templates.TemplateResponse(
         request, "camera.html", {"camera_id": camera_id,
-                                  "recordings_at": utcnow().isoformat(timespec="milliseconds") + "+00:00",
-                                  "workplace_utc_offset_minutes": settings.attendance_utc_offset_minutes}
+                                  "recordings_at": utcnow().isoformat(timespec="milliseconds") + "+00:00"}
     )
 
 

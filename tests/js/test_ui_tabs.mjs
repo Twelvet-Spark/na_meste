@@ -84,12 +84,12 @@ f.tablist.buttons = f.tablist.buttons.filter((button) => button !== fourth);
 tabs.refresh();
 assert.equal(tabs.current(), 'first', 'Removing the selected dynamic tab selects the first remaining tab');
 
-const shared = fixture(['local', 'dahua'], '#unrelated', true);
+const shared = fixture(['first', 'second'], '#unrelated', true);
 const sourceTabs = shared.initialize({ hash: false });
-sourceTabs.select('dahua', { focus: true });
-assert.equal(sourceTabs.current(), 'dahua');
-assert.equal(shared.panels.get('shared-panel').hidden, false, 'Shared recording results remain visible');
-assert.equal(shared.panels.get('shared-panel').attributes['aria-labelledby'], 'tab-dahua');
+sourceTabs.select('second', { focus: true });
+assert.equal(sourceTabs.current(), 'second');
+assert.equal(shared.panels.get('shared-panel').hidden, false, 'Shared content remains visible');
+assert.equal(shared.panels.get('shared-panel').attributes['aria-labelledby'], 'tab-second');
 assert.equal(shared.document.activeElement, shared.tablist.buttons[1]);
 assert.equal(shared.location.hash, '#unrelated');
 assert.equal(shared.history.writes, 0);

@@ -15,7 +15,7 @@
       <h1 id="camera-title">Камера</h1>
       <nav id="camera-tabs" class="tabs" role="tablist" aria-label="Разделы камеры">
         <button id="camera-tab-overview" type="button" role="tab" data-tab="overview" aria-controls="overview" aria-selected="true">Обзор</button>
-        <button id="camera-tab-recording" type="button" role="tab" data-tab="recording" aria-controls="recording" aria-selected="false" tabindex="-1">Запись и архив</button>
+        <button id="camera-tab-recording" type="button" role="tab" data-tab="recording" aria-controls="recording" aria-selected="false" tabindex="-1">Запись</button>
       </nav>
       <p id="camera-connection" class="muted"></p>
     </header>
@@ -143,17 +143,9 @@
       <div class="calibration-actions">
         <button id="recording-stop" class="btn danger" type="button" disabled>Остановить запись</button>
         <button id="recording-retry" class="btn" type="button" hidden>Обновить состояние</button>
-        <a class="btn" href="/recordings?camera_id={{ camera_id }}&amp;source=local&amp;at={{ recordings_at | urlencode }}">Смотреть локальные записи</a>
+        <a class="btn" href="/recordings?camera_id={{ camera_id }}&amp;at={{ recordings_at | urlencode }}">Смотреть локальные записи</a>
       </div>
       <p id="recording-message" class="form-status" role="status" aria-live="polite"></p>
-    </section>
-
-    <section id="camera-archive" class="panel calibration-panel" aria-labelledby="camera-archive-heading">
-      <div class="panel-head"><h2 id="camera-archive-heading">Архив регистратора</h2></div>
-      <p id="camera-archive-state" class="muted" role="status">Загрузка параметров архива…</p>
-      <p class="muted">Живое видео и архив используют разные разрешения устройства. Настроенные HTTP-параметры не подтверждают наличие записей; часы регистратора автоматически не меняются.</p>
-      <button id="camera-edit-archive" class="btn" type="button">Настроить подключение и архив</button>
-      <a class="btn" href="/recordings?camera_id={{ camera_id }}&amp;source=dahua&amp;at={{ recordings_at | urlencode }}">Смотреть архив регистратора</a>
     </section>
     </div>
   </main>

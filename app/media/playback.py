@@ -1,8 +1,8 @@
-"""Process-local, one-worker archive playback. No attendance writes or device paths in views.
+"""Process-local, one-worker playback of local recordings.
 
 Lock order: manager -> storage -> short SQL snapshot. Never join a worker while
-holding the manager lock. Inputs bind persisted local identity, remote jobs bind
-both captured revisions. A response owns a separate lease until ASGI send exits.
+holding the manager lock. Inputs bind persisted segment identity; a response
+owns a separate lease until ASGI send exits.
 """
 import json
 import math
@@ -12,8 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlencode
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import HTTPException
 from starlette.responses import FileResponse
@@ -24,17 +23,11 @@ from app.database.models import Camera, RecordingGap, RecordingSegment, Recordin
 from app.media.process_guard import MediaProcessGuard
 from app.media.recorder import probe_video, stop_process
 from app.media.storage import ordinary
-from app.rtsp.dahua import url_host
-from app.services.camera_service import get_archive_source
-from app.services.dahua_service import DahuaArchiveClient, DahuaError, archive_path
 from app.time_utils import attendance_iso, utcnow
 
 CACHE_MAX_BYTES = 2_000_000_000
 ACTIVE = {"PREPARING", "READY"}
 TS_NAME = re.compile(r"([0-9]+)\.ts\Z")
-ERROR_STATUS = {"ARCHIVE_NOT_CONFIGURED": 409, "DEVICE_AUTH_FAILED": 502,
-                "DEVICE_UNREACHABLE": 502, "DEVICE_TIMEOUT": 504, "ARCHIVE_UNSUPPORTED": 422,
-                "DEVICE_PROTOCOL_ERROR": 502, "DEVICE_TLS_FAILED": 502, "SEARCH_LIMIT": 422}
 
 
 def timestamp(value):
@@ -45,7 +38,7 @@ def timestamp(value):
             raise ValueError
         value = milliseconds(value)
         attendance_iso(value)
-        # Both device offsets and the largest allowed query/playback bound must fit.
+        # The local selection window must fit around the requested timestamp.
         value - timedelta(days=1)
         value + timedelta(days=2)
         return value
@@ -93,15 +86,11 @@ class Output:
 class Playback:
     id: str
     camera_id: int
-    source: str
     start: datetime
     end: datetime
     next_at: datetime | None
     touched: float
     directory: str
-    captured: object = field(default=None, repr=False)
-    interval: object = field(default=None, repr=False)
-    inputs: list = field(default_factory=list, repr=False)
     input_leases: list = field(default_factory=list, repr=False)
     outputs: dict = field(default_factory=dict, repr=False)
     listed: list = field(default_factory=list)
@@ -143,8 +132,7 @@ class PlaybackManager:
         self.ffmpeg, self.ffprobe = ffmpeg_path, ffprobe_path
         self.now, self.monotonic = now, monotonic
         self.lock = threading.RLock()
-        self.jobs, self.requests, self.searches = {}, {}, {}
-        self.search_clients = {}
+        self.jobs, self.requests = {}, {}
         self.admission = None
         self.closed = False
         self.stop_event = threading.Event()
@@ -177,44 +165,10 @@ class PlaybackManager:
     def _owned_name(name):
         return name in {"owner.json", "input.ffconcat", "index.m3u8", "index.m3u8.tmp"} or re.fullmatch(r"[0-9]+\.ts(?:\.tmp)?", name)
 
-    def _camera(self, camera_id, remote=False):
+    def _require_camera(self, camera_id):
         with Session(self.engine) as db:
             if db.get(Camera, camera_id) is None:
                 raise HTTPException(404, "CAMERA_NOT_FOUND")
-            source = get_archive_source(db, camera_id) if remote else None
-        if remote and source is None:
-            raise HTTPException(409, "ARCHIVE_NOT_CONFIGURED")
-        return source
-
-    @staticmethod
-    def _revision(source):
-        return (source.source_revision, source.archive_revision) if source else None
-
-    def _remote_intervals(self, source, start, end):
-        key = (source.camera_id, *self._revision(source), start, end)
-        with self.lock:
-            cached = self.searches.get(key)
-            if cached and self.monotonic() - cached[0] < 60:
-                return cached[1]
-        client = DahuaArchiveClient(source)
-        with self.lock:
-            if self.closed:
-                raise HTTPException(503, "PLAYBACK_CLOSED")
-            self.search_clients[client] = source
-        try:
-            entries = client.list_recordings(start.replace(tzinfo=timezone.utc), end.replace(tzinfo=timezone.utc))
-        except DahuaError as exc:
-            raise HTTPException(409 if exc.code == "SOURCE_CHANGED" else ERROR_STATUS.get(exc.code, 502), exc.code) from None
-        finally:
-            with self.lock:
-                self.search_clients.pop(client, None)
-        current = self._camera(source.camera_id, remote=True)
-        if self._revision(current) != self._revision(source):
-            raise HTTPException(409, "SOURCE_CHANGED")
-        result = [(str(uuid4()), interval) for interval in entries]
-        with self.lock:
-            self.searches[key] = self.monotonic(), result
-        return result
 
     def _local(self, camera_id, start, end):
         with Session(self.engine) as db:
@@ -229,27 +183,18 @@ class PlaybackManager:
                 RecordingGap.started_at).all() if row.ended_at is None or row.ended_at > start]
         return rows, gaps
 
-    def timeline(self, camera_id, source, start, end):
+    def timeline(self, camera_id, start, end):
         start, end = bounds(start, end)
-        if source not in ("local", "dahua"):
-            raise HTTPException(422, "INVALID_RECORDING_SOURCE")
-        captured = self._camera(camera_id, remote=source == "dahua")
-        result = {"camera_id": camera_id, "source": source, "from": iso(start), "to": iso(end),
-                  "time_basis": "approximate_server_recording_time" if source == "local" else "configured_device_offset",
-                  "intervals": [], "gaps": [], "warnings": []}
-        if source == "local":
-            rows, gaps = self._local(camera_id, start, end)
-            result["intervals"] = [{"id": row.id, "from": iso_start(max(start, row.start)),
-                                    "to": iso(min(end, row.end)), "state": state} for row, state in rows]
-            result["gaps"] = [{"from": iso_start(max(start, lower)), "to": iso(min(end, upper or end)),
-                               "reason": reason} for lower, upper, reason in gaps]
-        else:
-            result["warnings"] = ["DEVICE_OFFSET_MUST_MATCH_FOOTAGE"]
-            result["intervals"] = [{"id": identifier, "from": iso(max(start, item.start_utc.replace(tzinfo=None))),
-                                    "to": iso(min(end, item.end_utc.replace(tzinfo=None))), "state": "READY"}
-                                   for identifier, item in self._remote_intervals(captured, start, end)
-                                   if item.start_utc.replace(tzinfo=None) < end and item.end_utc.replace(tzinfo=None) > start]
-        return result
+        self._require_camera(camera_id)
+        rows, gaps = self._local(camera_id, start, end)
+        return {
+            "camera_id": camera_id, "from": iso(start), "to": iso(end),
+            "time_basis": "approximate_server_recording_time",
+            "intervals": [{"id": row.id, "from": iso_start(max(start, row.start)),
+                           "to": iso(min(end, row.end)), "state": state} for row, state in rows],
+            "gaps": [{"from": iso_start(max(start, lower)), "to": iso(min(end, upper or end)),
+                      "reason": reason} for lower, upper, reason in gaps],
+        }
 
     def _local_selection(self, camera_id, at):
         rows, gaps = self._local(camera_id, at - timedelta(days=1), at + timedelta(days=1))
@@ -303,12 +248,10 @@ class PlaybackManager:
         except (OSError, subprocess.SubprocessError):
             raise HTTPException(503, "FFMPEG_UNAVAILABLE") from None
 
-    def create(self, camera_id, source, at, request_id):
+    def create(self, camera_id, at, request_id):
         at = timestamp(at)
-        if source not in ("local", "dahua"):
-            raise HTTPException(422, "INVALID_RECORDING_SOURCE")
         identifier = str(UUID(str(request_id)))
-        payload = (camera_id, source, at)
+        payload = (camera_id, at)
         waiter = None
         with self.lock:
             if self.closed:
@@ -337,24 +280,8 @@ class PlaybackManager:
             return self.get(identifier)
         job = None
         try:
-            captured = self._camera(camera_id, remote=source == "dahua")
-            interval, inputs = None, []
-            if source == "local":
-                end, next_at, inputs = self._local_selection(camera_id, at)
-            else:
-                entries = self._remote_intervals(captured, at, at + timedelta(days=1))
-                interval = next((item for _id, item in entries if item.start_utc.replace(tzinfo=None) <= at < item.end_utc.replace(tzinfo=None)), None)
-                if interval is None:
-                    next_at = min((item.start_utc.replace(tzinfo=None) for _id, item in entries
-                                   if item.start_utc.replace(tzinfo=None) > at), default=None)
-                    raise HTTPException(409, {"code": "NO_RECORDING_AT_TIME", "next_at": iso(next_at)})
-                end = min(interval.end_utc.replace(tzinfo=None), at + timedelta(hours=1))
-                # Continue from this clip's endpoint, not from another file's
-                # start inside footage the caller is about to watch.
-                next_at = (end if any(item.start_utc.replace(tzinfo=None) <= end < item.end_utc.replace(tzinfo=None)
-                                      for _id, item in entries)
-                           else min((item.start_utc.replace(tzinfo=None) for _id, item in entries
-                                     if item.start_utc.replace(tzinfo=None) > end), default=None))
+            self._require_camera(camera_id)
+            end, next_at, inputs = self._local_selection(camera_id, at)
             self._encoder()
             if not self.storage.enforce():
                 raise HTTPException(503, "STORAGE_FULL")
@@ -364,20 +291,17 @@ class PlaybackManager:
             if any(path.iterdir()):
                 raise HTTPException(409, "PLAYBACK_ID_UNAVAILABLE")
             (path / "owner.json").write_text(json.dumps({"version": 1, "id": identifier}), encoding="utf-8")
-            job = Playback(identifier, camera_id, source, at, end, next_at, self.monotonic(), directory,
-                           captured=captured, interval=interval, inputs=inputs)
+            job = Playback(identifier, camera_id, at, end, next_at, self.monotonic(), directory)
             for item in inputs:
                 lease, leased_path = self._lease_input(item, camera_id)
                 job.input_leases.append((item, lease, leased_path))
             with self.lock:
                 if self.closed:
                     raise HTTPException(503, "PLAYBACK_CLOSED")
-                if captured and self._revision(self._camera(camera_id, True)) != self._revision(captured):
-                    raise HTTPException(409, "SOURCE_CHANGED")
                 self.jobs[identifier] = job
                 self.requests[identifier] = payload
                 initial = self._view(job)
-                job.thread = threading.Thread(target=self._work, args=(job,), daemon=True, name="archive-playback")
+                job.thread = threading.Thread(target=self._work, args=(job,), daemon=True, name="local-playback")
                 job.thread.start()
                 return initial
         except Exception as exc:
@@ -439,77 +363,26 @@ class PlaybackManager:
         with self.lock:
             return self._view(job)
 
-    def source_changed(self, snapshot):
-        # Compare the current committed source, not a potentially stale notification.
-        with self.lock:
-            candidates = [job for job in self.jobs.values() if job.camera_id == snapshot.id and job.source == "dahua" and job.state in ACTIVE]
-            try:
-                current = self._camera(snapshot.id, remote=True)
-            except HTTPException:
-                current = None
-            for job in candidates:
-                if self._revision(current) != self._revision(job.captured):
-                    job.error = "SOURCE_CHANGED"
-                    job.cancel_event.set()
-            clients = [client for client, source in self.search_clients.items()
-                       if source.camera_id == snapshot.id and self._revision(current) != self._revision(source)]
-        for client in clients:
-            client.cancel()
-
-    def deleted(self, camera_id):
-        with self.lock:
-            for job in self.jobs.values():
-                if job.camera_id == camera_id and job.source == "dahua" and job.state in ACTIVE:
-                    job.error = "SOURCE_CHANGED"
-                    job.cancel_event.set()
-            clients = [client for client, source in self.search_clients.items() if source.camera_id == camera_id]
-        for client in clients:
-            client.cancel()
-
-    def _url(self, job, fallback):
-        source = job.captured
-        authority = f"{quote(source.username, safe='')}:{quote(source.password, safe='')}@{url_host(source.host)}:{source.rtsp_port}"
-        if fallback:
-            path = archive_path(job.interval.path)
-            return f"rtsp://{authority}/" + "/".join(quote(part, safe="") for part in path.split("/"))
-        zone = timezone(timedelta(minutes=source.utc_offset_minutes))
-        def device(value):
-            return value.replace(tzinfo=timezone.utc).astimezone(zone).strftime("%Y_%m_%d_%H_%M_%S")
-        # Device protocol accepts whole seconds; output trim handles subsecond positions.
-        return f"rtsp://{authority}/cam/playback?" + urlencode({"channel": source.channel,
-            "starttime": device(job.start), "endtime": device(job.end + timedelta(microseconds=999999))})
-
-    def _arguments(self, job, fallback):
+    def _arguments(self, job):
         directory = self.storage.path(job.directory, directory=True)
         args = [self.ffmpeg, "-hide_banner", "-loglevel", "error"]
-        filters = "setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        if job.source == "local":
-            concat = directory / "input.ffconcat"
-            lines = ["ffconcat version 1.0"]
-            for index, (item, _lease, path) in enumerate(job.input_leases):
-                escaped = str(path).replace("\\", "/").replace("'", "'\\''")
-                lines.append(f"file '{escaped}'")
-                seek = (job.start - item.start).total_seconds() if index == 0 else 0.
-                if index == 0:
-                    lines.append(f"inpoint {seek:.6f}")
-                # Explicit duration includes the inpoint unless we subtract it;
-                # later files must begin immediately after the retained first span.
-                lines.append(f"duration {item.duration - seek:.6f}")
-            concat.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            # Preserve negative preroll timestamps until concat metadata selects
-            # decoded frames, instead of a global demuxer seek skipping a GOP.
-            args += ["-copyts", "-readrate", "1", "-segment_time_metadata", "1",
-                     "-f", "concat", "-safe", "0", "-i", str(concat), "-fps_mode", "passthrough"]
-            filters = "select=concatdec_select," + filters
-        else:
-            seek = ((job.start - job.interval.start_utc.replace(tzinfo=None)).total_seconds() if fallback
-                    else job.start.microsecond / 1_000_000)
-            args += ["-rtsp_transport", "tcp", "-timeout", "10000000", "-readrate", "1"]
-            if fallback:
-                args += ["-ss", f"{seek:.6f}"]
-            args += ["-i", self._url(job, fallback)]
-            if not fallback:
-                args += ["-ss", f"{seek:.6f}"]
+        concat = directory / "input.ffconcat"
+        lines = ["ffconcat version 1.0"]
+        for index, (item, _lease, path) in enumerate(job.input_leases):
+            escaped = str(path).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{escaped}'")
+            seek = (job.start - item.start).total_seconds() if index == 0 else 0.
+            if index == 0:
+                lines.append(f"inpoint {seek:.6f}")
+            # Explicit duration includes the inpoint unless we subtract it;
+            # later files must begin immediately after the retained first span.
+            lines.append(f"duration {item.duration - seek:.6f}")
+        concat.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Preserve negative preroll timestamps until concat metadata selects
+        # decoded frames, instead of a global demuxer seek skipping a GOP.
+        args += ["-copyts", "-readrate", "1", "-segment_time_metadata", "1",
+                 "-f", "concat", "-safe", "0", "-i", str(concat), "-fps_mode", "passthrough"]
+        filters = "select=concatdec_select,setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2"
         args += ["-map", "0:v:0", "-an", "-sn", "-dn", "-t", f"{(job.end - job.start).total_seconds():.6f}",
                  "-vf", filters, "-c:v", "libx264",
                  "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23", "-threads", "2",
@@ -521,15 +394,6 @@ class PlaybackManager:
     @staticmethod
     def _error_code(chunk):
         text = chunk.decode("utf-8", "replace").lower()
-        statuses = re.findall(r"(?:method (?:describe|setup|play) failed:|server returned)\s*(\d{3})\b", text)
-        if any(status in ("401", "403") for status in statuses):
-            return "DEVICE_AUTH_FAILED"
-        if re.search(r"\b(?:connection|operation|read|write) timed out\b|\bconnection timeout\b", text):
-            return "DEVICE_TIMEOUT"
-        if "connection refused" in text or "network is unreachable" in text or "no route to host" in text:
-            return "DEVICE_UNREACHABLE"
-        if re.search(r"(?:method (?:describe|setup|play) failed:|server returned)\s*(?:404|405|501)\b", text):
-            return "ARCHIVE_UNSUPPORTED"
         if "unknown encoder" in text and "libx264" in text:
             return "LIBX264_UNAVAILABLE"
         return None
@@ -541,18 +405,16 @@ class PlaybackManager:
                 if errors:
                     carry = (carry + chunk)[-16384:]
                     code = self._error_code(carry)
-                    if code and (job.process_error is None or code != "ARCHIVE_UNSUPPORTED"):
+                    if code:
                         job.process_error = code
         except (OSError, ValueError):
             pass
 
-    def _launch(self, job, fallback=False):
+    def _launch(self, job):
         if job.cancel_event.is_set():
             raise HTTPException(409, job.error or "PLAYBACK_CANCELLED")
         MediaProcessGuard.require()
-        if job.captured and self._revision(self._camera(job.camera_id, True)) != self._revision(job.captured):
-            raise HTTPException(409, "SOURCE_CHANGED")
-        args = self._arguments(job, fallback)
+        args = self._arguments(job)
         with self.storage.lock:
             self.storage.open_keys.update(f"{job.directory}/{name}" for name in ("index.m3u8", "index.m3u8.tmp", "input.ffconcat", "owner.json"))
         job.process_error = None
@@ -656,7 +518,6 @@ class PlaybackManager:
     def _work(self, job):
         job.launched = self.monotonic()
         job.last_progress = job.launched
-        fallback = False
         end_state, end_error = "FAILED", None
         try:
             self._launch(job)
@@ -678,12 +539,6 @@ class PlaybackManager:
                     self._publish(job)
                     if self._cache_pressure():
                         raise HTTPException(503, "STORAGE_FULL")
-                    if (job.source == "dahua" and not fallback and not job.outputs
-                            and job.process_error == "ARCHIVE_UNSUPPORTED"):
-                        self._stop_child(job)
-                        fallback = True
-                        self._launch(job, fallback=True)
-                        continue
                     if not job.outputs:
                         raise HTTPException(502, job.process_error or "PLAYBACK_NO_VIDEO")
                     end_state = "ENDED" if job.validated else "FAILED"
@@ -777,8 +632,7 @@ class PlaybackManager:
                     self.storage.cache[key] = self.now()
         job.outputs.clear()
         job.listed.clear()
-        job.inputs.clear()
-        job.captured = job.interval = job.process = job.thread = None
+        job.process = job.thread = None
 
     def _sweep(self):
         while not self.stop_event.wait(.5):
@@ -798,7 +652,6 @@ class PlaybackManager:
                                 overdue.append(job.process)
                     elif job.ended is not None and elapsed - job.ended >= 120:
                         self._expire(job)
-                self.searches = {key: value for key, value in self.searches.items() if self.monotonic() - value[0] < 60}
             # This watchdog is independent of ffprobe/decode waits. The worker
             # still drains, reaps and releases resources before publishing failure.
             for process in overdue:
@@ -812,10 +665,7 @@ class PlaybackManager:
     def shutdown(self):
         with self.lock:
             self.closed = True
-            clients = list(self.search_clients)
             admission = self.admission
-        for client in clients:
-            client.cancel()
         if admission is not None:
             admission[2].wait()
         with self.lock:

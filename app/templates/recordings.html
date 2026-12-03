@@ -4,13 +4,9 @@
 {% block content %}
 <main class="container recordings-workspace">
   <header class="page-heading">
-    <div><h1>Записи</h1><p class="muted">Видео выбранной камеры. Архив регистратора и локальные записи независимы; поиск по сотрудникам и лицам здесь не выполняется.</p></div>
+    <div><h1>Записи</h1><p class="muted">Локальные записи выбранной камеры.</p></div>
   </header>
   <section class="panel" aria-label="Поиск записей">
-    <div class="tabs" role="tablist" aria-label="Источник видео">
-      <button type="button" id="source-local" role="tab" aria-selected="true" aria-controls="recordings-results" data-tab="local">Локальные записи</button>
-      <button type="button" id="source-dahua" role="tab" aria-selected="false" aria-controls="recordings-results" tabindex="-1" data-tab="dahua">Архив Dahua</button>
-    </div>
     <form id="recordings-search" class="recordings-filters">
       <label class="field" for="recordings-camera">Камера<select id="recordings-camera" required><option value="">Загрузка камер…</option></select></label>
       <label class="field" for="recordings-from">Начало периода<input id="recordings-from" type="datetime-local" step="1" required></label>
@@ -18,15 +14,15 @@
       <button type="submit" class="btn primary" id="recordings-find">Найти записи</button>
     </form>
     <p class="muted small" id="recordings-zone"></p>
-    <p class="muted small" id="recordings-basis">Локальное видео: приблизительное серверное время записи, не время экспозиции камеры и не доказательство отметок рабочего времени.</p>
+    <p class="muted small">На шкале показано приблизительное время записи на сервере, не время съёмки. Видео не используется для расчёта рабочего времени.</p>
     <p id="recordings-search-status" class="form-status" role="status" aria-live="polite"></p>
     <button id="recordings-cameras-retry" type="button" class="btn" hidden>Повторить загрузку камер</button>
     <a id="recordings-camera-link" class="back-link" href="/">Подключение и ручная запись камеры</a>
   </section>
-  <section id="recordings-results" role="tabpanel" aria-labelledby="source-local" class="recordings-layout">
+  <section id="recordings-results" aria-label="Результаты поиска" class="recordings-layout">
     <div class="panel recordings-player">
       <h2>Просмотр видео</h2>
-      <video id="recordings-video" controls playsinline preload="metadata" aria-label="Архивное видео выбранной камеры"></video>
+      <video id="recordings-video" controls playsinline preload="metadata" aria-label="Видео выбранной камеры"></video>
       <p class="recordings-clock">Время записи: <time id="recordings-position">—</time></p>
       <p id="recordings-player-status" class="form-status" role="status" aria-live="polite">Выберите период и доступный фрагмент.</p>
       <form id="recordings-seek" class="recordings-seek">

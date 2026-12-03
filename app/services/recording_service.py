@@ -388,8 +388,7 @@ class RecordingManager:
                     self._request_stop(job, "INTERRUPTED", "CAMERA_DISABLED")
                 elif snapshot.source_revision > job.source.source_revision:
                     self._request_stop(job, "INTERRUPTED", "SOURCE_CHANGED")
-                # An archive-only edit is irrelevant to local media. A newer
-                # enable does not erase a pending older disable after admission.
+                # A newer enable does not erase a pending older disable after admission.
 
     def _maintain(self):
         while not self._maintenance_stop.wait(1):

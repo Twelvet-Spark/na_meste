@@ -1,11 +1,10 @@
-// Process-local archive playback. Never store camera credentials or player drafts.
+// Playback of local recordings. Never store camera credentials or player drafts.
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
   const ui = window.OperatorUI;
   const video = $('recordings-video');
   const query = new URLSearchParams(location.search);
-  let source = query.get('source') === 'dahua' ? 'dahua' : 'local';
   let generation = 0, searchGeneration = 0, transition = Promise.resolve();
   let session = null, hls = null, attached = null, nativeOrigin = null;
   let position = null, pausedAt = null, nextAt = null, wanted = null;
@@ -14,27 +13,18 @@
   const states = { PREPARING: 'Подготовка первых фрагментов…', READY: 'Видео готово. Воспроизведение 1×.',
     ENDED: 'Доступный фрагмент подготовлен полностью.', CANCELLED: 'Просмотр завершён.', FAILED: 'Не удалось подготовить видео.', EXPIRED: 'Кэш просмотра истёк.' };
   const errors = {
-    ARCHIVE_NOT_CONFIGURED: 'Архив не настроен. Откройте подключение камеры и укажите HTTP-параметры и смещение часов.',
-    DEVICE_AUTH_FAILED: 'Регистратор отклонил доступ. Проверьте логин, пароль и разрешение на просмотр архива.',
-    DEVICE_UNREACHABLE: 'Регистратор недоступен. Проверьте адрес и подключение к сети.',
-    DEVICE_TIMEOUT: 'Регистратор не ответил вовремя. Проверьте сеть и повторите запрос.',
-    DEVICE_TLS_FAILED: 'Не удалось проверить TLS-сертификат регистратора. Исправьте сертификат или настройки подключения.',
-    ARCHIVE_UNSUPPORTED: 'Прошивка не поддерживает доступные профили архива. Проверьте модель, прошивку и разрешения Dahua.',
-    DEVICE_PROTOCOL_ERROR: 'Регистратор вернул некорректный ответ. Проверьте совместимость прошивки и настройки архива.',
-    SEARCH_LIMIT: 'Архив слишком большой для одного поиска. Выберите более короткий период.',
     PLAYBACK_BUSY: 'Другой просмотр уже использует преобразование видео. Завершите его и повторите запрос.',
     NO_RECORDING_AT_TIME: 'В выбранное время нет доступной записи. Автоматического перехода через разрыв не будет.',
     STORAGE_FULL: 'Недостаточно места для просмотра. Освободите место или завершите другие операции с видео.',
-    SOURCE_CHANGED: 'Подключение регистратора изменилось. Выполните поиск заново.',
     LIBX264_UNAVAILABLE: 'В установленном FFmpeg отсутствует libx264. Установите сборку с этим кодировщиком и перезапустите приложение.',
     FFMPEG_UNAVAILABLE: 'FFmpeg или ffprobe недоступен. Проверьте установку на сервере.',
     MEDIA_PROCESS_CONTAINMENT_UNAVAILABLE: 'Windows не разрешила безопасный запуск медиа. Проверьте запуск приложения и перезапустите сервер.',
     PLAYBACK_PARTIAL: 'Запись закончилась раньше заявленного времени. Доступная часть сохранена, оставшаяся часть не подтверждена.',
-    PLAYBACK_NO_PROGRESS: 'Подготовка видео остановилась. Проверьте источник и повторите запрос с сохранённого времени.',
+    PLAYBACK_NO_PROGRESS: 'Подготовка видео остановилась. Повторите запрос с сохранённого времени.',
     PLAYBACK_DEADLINE: 'Просмотр достиг предельного времени подготовки. Запустите новый запрос.',
-    PLAYBACK_INVALID_SEGMENT: 'Полученный фрагмент не декодируется. Выберите другую запись или проверьте источник.',
+    PLAYBACK_INVALID_SEGMENT: 'Фрагмент не декодируется. Выберите другую запись.',
     PLAYBACK_OUTPUT_GAP: 'Обнаружен разрыв выходного видео. Начните новый просмотр с выбранного времени.',
-    PLAYBACK_NO_VIDEO: 'Источник не передал пригодное видео. Проверьте наличие записи и разрешения.',
+    PLAYBACK_NO_VIDEO: 'Не удалось подготовить видео из этой записи. Выберите другой фрагмент.',
     PLAYBACK_EXPIRED: 'Кэш истёк. Продолжите новым запросом с сохранённого времени.',
     PLAYBACK_CACHE_EXPIRED: 'Фрагменты кэша уже удалены. Продолжите с сохранённого времени.',
     PLAYBACK_UNAVAILABLE: 'Сервис просмотра недоступен. Проверьте FFmpeg и хранилище на сервере.',
@@ -104,7 +94,7 @@
   function requestAt(value) {
     if (!Number.isFinite(value) || !$('recordings-camera').value) return;
     const token = ++generation;
-    const camera = Number($('recordings-camera').value), selectedSource = source;
+    const camera = Number($('recordings-camera').value);
     wanted = value; pausedAt = null; displayPosition(value);
     $('recordings-at').value = localInput(value);
     $('recordings-resume').hidden = true; offerNext(null);
@@ -116,7 +106,7 @@
       if (token !== generation || leaving) return;
       const result = await ui.api('/api/recordings/playbacks', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ camera_id: camera, source: selectedSource, at: new Date(value).toISOString(), request_id: ui.newRequestId() }),
+        body: JSON.stringify({ camera_id: camera, at: new Date(value).toISOString(), request_id: ui.newRequestId() }),
       });
       if (token !== generation || leaving) { await cancelServer(result.id, leaving); return; }
       session = result;
@@ -250,7 +240,7 @@
       list.append(row);
     }
     $('recordings-empty').hidden = entries.length > 0;
-    $('recordings-empty').textContent = 'За выбранный период записей нет. Измените период или источник.';
+    $('recordings-empty').textContent = 'За выбранный период записей нет. Измените период или выберите другую камеру.';
   }
   async function search() {
     const token = ++searchGeneration;
@@ -261,7 +251,7 @@
       if (!$('recordings-camera').value) throw new Error('Выберите камеру.');
     } catch (error) { ui.message($('recordings-search-status'), error.message, 'error'); return; }
     ui.message($('recordings-search-status'), 'Поиск записей…');
-    const params = new URLSearchParams({ camera_id: $('recordings-camera').value, source, from: start.toISOString(), to: end.toISOString() });
+    const params = new URLSearchParams({ camera_id: $('recordings-camera').value, from: start.toISOString(), to: end.toISOString() });
     $('recordings-find').disabled = true;
     try {
       const data = await ui.api(`/api/recordings/timeline?${params}`, { cache: 'no-store' });
@@ -276,11 +266,6 @@
       }
     } finally { if (token === searchGeneration) $('recordings-find').disabled = false; }
   }
-  function sourceView() {
-    $('recordings-basis').textContent = source === 'local'
-      ? 'Локальное видео: приблизительное серверное время записи, не время экспозиции камеры и не доказательство отметок рабочего времени.'
-      : 'Архив Dahua: время пересчитано по настроенному смещению часов устройства. Убедитесь, что смещение подходит для выбранной даты; переход на летнее время не определяется автоматически.';
-  }
   async function switchSelection() {
     ++searchGeneration; intervalData = null;
     $('recordings-track').replaceChildren(); $('recordings-intervals').replaceChildren();
@@ -288,7 +273,7 @@
     $('recordings-time').disabled = true;
     const camera = $('recordings-camera').value;
     $('recordings-camera-link').href = camera ? `/cameras/${encodeURIComponent(camera)}` : '/';
-    sourceView(); await closePlayer(); await search();
+    await closePlayer(); await search();
   }
   $('recordings-search').addEventListener('submit', (event) => { event.preventDefault(); search(); });
   $('recordings-camera').addEventListener('change', switchSelection);
@@ -372,7 +357,6 @@
   $('recordings-cameras-retry').onclick = async () => { if (await loadCameras()) await search(); };
   async function initialize() {
     const initialPlayerGeneration = generation;
-    const initialSource = source;
     const at = query.get('at') ? new Date(query.get('at')) : new Date();
     const initial = Number.isFinite(at.getTime()) ? at : new Date();
     const start = new Date(initial); start.setHours(0, 0, 0, 0);
@@ -380,17 +364,11 @@
     $('recordings-from').value = localInput(start); $('recordings-to').value = localInput(end);
     $('recordings-at').value = localInput(initial);
     $('recordings-zone').textContent = `Ввод и отображение: часовой пояс браузера (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Период — не больше 24 часов. Сервер получает время с явным UTC-смещением.`;
-    let sourceTabs;
-    sourceTabs = ui.tabs(document.querySelector('[role="tablist"]'), { hash: false, onChange(name) {
-      if (sourceTabs && source !== name) { source = name; switchSelection(); }
-    } });
-    sourceTabs.select(source);
-    sourceView();
     if (await loadCameras()) {
       const initialCamera = $('recordings-camera').value;
       const initialSearchGeneration = await search();
       if (initialSearchGeneration === searchGeneration &&
-          initialPlayerGeneration === generation && initialSource === source &&
+          initialPlayerGeneration === generation &&
           initialCamera === $('recordings-camera').value &&
           query.has('at') && Number.isFinite(at.getTime())) requestAt(at.getTime());
     }

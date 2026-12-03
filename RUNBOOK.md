@@ -54,10 +54,9 @@ The **server**, not the browser, must reach the device. Enable RTSP and obtain i
 At `/` (**Камеры**), choose **Добавить устройство**:
 
 1. Enter a bare hostname/IP, separate RTSP port (normally 554), username and password. Do not enter a URL, credentials or port in the host field. IPv6 is accepted with or without brackets. Blank password while editing retains the saved secret.
-2. For a recorder, discover channel titles through CGI or enter channels **1–64** manually. Lack of CGI permission does not prevent manual RTSP setup. Choose a name and `main` (subtype 0) or `sub` (subtype 1) per selected channel.
+2. For a recorder, set the HTTP/HTTPS scheme and port (normally 80/443) to discover channel titles through CGI, or enter channels **1–64** manually. The discovery parameters are not saved. Lack of CGI permission does not prevent manual RTSP setup. Choose a name and `main` (subtype 0) or `sub` (subtype 1) per selected channel.
 3. Probe the connection, then save and inspect the live preview. The connection test probes metadata; it does not save/start a reader or prove sustained decoding. Saving an enabled camera starts its reader; disabled cameras can be saved for later. Opening preview does not itself start a stopped reader.
 4. Selected recorder channels save in one atomic batch: invalid/duplicate sources reject the batch, without a partial set. Saving a camera does **not** start recording or enable time tracking.
-5. Configure HTTP/HTTPS and port separately for recorder CGI/archive. Archive playback also needs an explicitly confirmed fixed device UTC offset (**−720…840 minutes**); workplace/browser time is not proof of the recorder's clock. There is no automatic DST or clock adjustment.
 
 The supported RTSP path is:
 
@@ -65,9 +64,9 @@ The supported RTSP path is:
 rtsp://USER:ENCODED_PASSWORD@HOST:PORT/cam/realmonitor?channel=1&subtype=1
 ```
 
-CGI title discovery, live RTSP, archive search and archive playback are separate capabilities. HTTPS certificates are verified; redirects/system proxies are not used for CGI. Real compatibility depends on device/firmware and permissions, not merely a successful protocol fixture or title lookup.
+CGI title discovery and live RTSP are independent. HTTPS certificates are verified; redirects/system proxies are not used for CGI. Real compatibility depends on device/firmware and permissions, not merely a successful protocol fixture.
 
-Changing host, RTSP port, credentials, channel or stream stops active recording. Archive-only HTTP/offset changes do not rewrite attendance/history. Cameras with history cannot be deleted: disable them.
+Changing host, RTSP port, credentials, channel or stream stops active recording. Cameras with history cannot be deleted: disable them.
 
 ## 3. Employees and workplaces
 
@@ -103,13 +102,13 @@ A visit shows its details, saved person image, aligned face and events. The empl
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 
-## 5. Manual recording and archive playback
+## 5. Manual recording and local playback
 
 On a camera page, explicitly start **Локальная запись** for **1–1440 minutes**, after confirming retention. Default/max request duration is 24 hours, not retention. Stop finalizes the last usable partial segment. Recording uses a separate FFmpeg process, copies H.264/HEVC video without audio, and does not run recognition or generate attendance events.
 
 `RECORDING_ROOT` defaults to `data/recordings` (relative paths resolve from the app root). Defaults: 14-day retention, **150 GB** total media budget, **2 GB** free-space reserve. Active files and playback cache count toward the budget; safe old unoccupied files can expire earlier under pressure. If space cannot be freed safely, recording/playback stops rather than exceeding policy. Timestamps approximate server receipt, not camera exposure.
 
-At `/recordings`, choose camera, `local` or `dahua`, and a search interval up to 24 hours. Browser input/display uses browser time; API timestamps require explicit UTC offsets. Remote Dahua times use the separately confirmed device offset. Access/protocol failures are not reported as a successful empty archive.
+At `/recordings`, choose a camera and a search interval up to 24 hours. Only video saved on the application computer is searched. Browser input/display uses browser time; API timestamps require explicit UTC offsets.
 
 Select a segment/time for progressive browser HLS playback. Requires FFmpeg/ffprobe and `libx264`; H.264/HEVC are transcoded without audio. hls.js is served locally, with native HLS where supported. Only **one converter** is allowed; one playback covers at most one hour of continuous recording. ±10-second/time jumps beyond the buffer create a new request; actual gaps require choosing the next recording. Playback speed is 1×.
 
@@ -125,7 +124,7 @@ Settings precedence is **process environment > operator JSON > root `.env` > def
 
 The default file is `data/operator-settings.json`; `OPERATOR_SETTINGS_PATH` can place it elsewhere. Version conflicts return 409 and retain the draft for explicit reconciliation. Invalid/unknown operator JSON settings fail startup safely; unknown `.env` keys are ignored. Telegram token fields are write-only: blank keeps the secret, explicit confirmed clearing removes it. Protect the file with OS permissions.
 
-`/debug` refreshes every 5 seconds while visible, marks disconnected data stale, and isolates section failures. Diagnostics include tool availability, loaded model providers, camera frame health/reconnects, analysis FPS/frame age/p95/queues, journal and persistence errors, recording/storage usage, media processes/playbacks and the latest CGI/archive result. A green connection probe does not prove recognition quality or complete work-time history.
+`/debug` refreshes every 5 seconds while visible, marks disconnected data stale, and isolates section failures. Diagnostics include tool availability, loaded model providers, camera frame health/reconnects, analysis FPS/frame age/p95/queues, journal and persistence errors, recording/storage usage and media processes/playbacks. A green connection probe does not prove recognition quality or complete work-time history.
 
 Read-only endpoints:
 
@@ -159,7 +158,7 @@ Use current bodies/revisions/UUID request IDs from `/docs` and [reference exampl
 | Test passes, preview stalls | Camera status frame age, errors/reconnect count; test does not prove sustained decoding. Try a suitable substream and inspect source/network health. |
 | Video but unavailable AI/photos | Actual model/provider errors, complete compatible models, `AI_ENABLED`/per-camera AI, accepted active employee photos and live face quality. |
 | No automatic work time | `/api/attendance/status`: camera enabled/AI/time-tracking switches, live worker, model/gallery availability and recorder errors; then inspect real detections. |
-| Recording/playback unavailable | `/debug`: containment, storage ownership, quota/free space, FFmpeg/ffprobe/libx264, archive permissions/confirmed device offset. |
+| Recording/playback unavailable | `/debug`: containment, storage ownership, quota/free space and FFmpeg/ffprobe/libx264. |
 | Config edit appears ignored | Compare active/pending values and precedence; restart. Do not reconnect every camera manually. |
 
 ## 8. Backup and history protection
@@ -182,7 +181,7 @@ Use the same application/dependency version (`cryptography>=46` is retained) and
 4. If the response is lost, retry confirmation using the unchanged form/file/password; do not clear it and invent a different request.
 5. Restart normally. Enabled camera readers restore, recording does not. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
 
-Included: camera credentials/live/archive setup, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance. Visits, history and video remain excluded.
+Included: camera connections and credentials, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance. Visits, history and video remain excluded.
 
 Excluded: video, recording metadata/cache, attendance/observation history and evidence, operator learning history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v6; imports v1–v5 remain supported.
 

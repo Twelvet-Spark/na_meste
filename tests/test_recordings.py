@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -541,12 +541,11 @@ def test_reconnect_has_new_anchor_and_gap_without_extending_deadline():
 
 
 @test
-def test_archive_only_edits_preserve_recording_but_live_change_stops():
+def test_camera_rename_preserves_recording_but_live_change_stops():
     with rig() as r:
         saved = start(r)
-        archive = update(r, archive={"http_scheme": "https", "http_port": 443, "utc_offset_minutes": 300},
-                         expected_archive_revision=None)
-        r.manager.source_changed(archive)
+        renamed = update(r, name="Renamed fixture camera")
+        r.manager.source_changed(renamed)
         assert current(r, saved["id"])["status"] in ACTIVE
         changed = update(r, password="new-secret")
         r.manager.source_changed(changed)
@@ -924,9 +923,7 @@ def test_quota_evicts_oldest_unleased_before_newer_and_stops_when_all_are_leased
 def test_actual_camera_edit_api_publishes_local_recording_stop_after_commit():
     with rig() as r:
         saved = start(r)
-        camera = r.client.json("PUT", f"/api/cameras/{r.source.id}", {
-            "archive": {"http_scheme": "https", "http_port": 443, "utc_offset_minutes": 180},
-            "expected_archive_revision": None})
+        camera = r.client.json("PUT", f"/api/cameras/{r.source.id}", {"name": "Renamed fixture camera"})
         assert camera["recording"]["id"] == saved["id"]
         assert current(r, saved["id"])["status"] in ACTIVE
         r.client.json("PUT", f"/api/cameras/{r.source.id}", {"enabled": False})
@@ -1224,7 +1221,7 @@ def test_windows_local_seek_between_keyframes_preserves_first_scene_and_duration
             client = Client(app)
             requested = start.replace(tzinfo=timezone.utc) + timedelta(milliseconds=1)
             created = client.json("POST", "/api/recordings/playbacks", {
-                "camera_id": source.id, "source": "local", "at": requested.isoformat(),
+                "camera_id": source.id, "at": requested.isoformat(),
                 "request_id": str(uuid4()),
             }, status=202)
             status_url = f"/api/recordings/playbacks/{created['id']}"
@@ -1301,10 +1298,9 @@ class PlaybackProcess:
         assert "temp_file" in args[args.index("-hls_flags") + 1]
         self.pattern = Path(args[args.index("-hls_segment_filename") + 1])
         self.manifest = Path(args[-1])
-        error = factory.start_errors.pop(0) if factory.start_errors else b""
-        self.stdout, self.stderr = io.BytesIO(), io.BytesIO(error)
+        self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
         self.stdin = InputPipe(self)
-        self.returncode = 1 if error else None
+        self.returncode = None
         self.pid = 800000 + len(factory.processes)
         self.durations, self.paths = [], []
 
@@ -1361,7 +1357,6 @@ class PlaybackProcesses:
         self.decode_ok = True
         self.encoder_available = True
         self.decoded = []
-        self.start_errors = []
 
     def popen(self, args, **kwargs):
         process = PlaybackProcess(args, self, **kwargs)
@@ -1381,12 +1376,10 @@ class PlaybackProcesses:
 
 
 @contextmanager
-def playback_rig(*, seed=True, duration=120, policy=None):
+def playback_rig(*, duration=120, policy=None):
     module = feature("app.media.playback")
-    assert hasattr(module, "PlaybackManager"), "Task 5 PlaybackManager is missing"
     with rig(policy=policy) as r, ExitStack() as stack:
-        if seed:
-            r.recording, r.segment, r.input_path = ready_segment(r, duration=duration)
+        r.recording, r.segment, r.input_path = ready_segment(r, duration=duration)
         factory = PlaybackProcesses(r)
         stack.enter_context(patch("subprocess.Popen", side_effect=factory.popen))
         stack.enter_context(patch("subprocess.run", side_effect=factory.run))
@@ -1400,8 +1393,8 @@ def playback_rig(*, seed=True, duration=120, policy=None):
             manager.shutdown()
 
 
-def playback_payload(r, *, at=None, source="local", request_id=None):
-    return {"camera_id": r.source.id, "source": source,
+def playback_payload(r, *, at=None, request_id=None):
+    return {"camera_id": r.source.id,
             "at": at or "2026-11-12T10:00:10+00:00", "request_id": request_id or str(uuid4())}
 
 
@@ -1417,9 +1410,9 @@ def await_playback(r, identifier, states):
     return eventually(lambda: result if (result := playing(r, identifier))["state"] in states else None)
 
 
-def timeline(r, source="local", start="2026-11-12T10:00:00+00:00",
+def timeline(r, *, start="2026-11-12T10:00:00+00:00",
              end="2026-11-12T11:00:00+00:00", status=200):
-    query = urlencode({"camera_id": r.source.id, "source": source, "from": start, "to": end})
+    query = urlencode({"camera_id": r.source.id, "from": start, "to": end})
     return r.client.json("GET", "/api/recordings/timeline?" + query, status=status)
 
 
@@ -1468,7 +1461,6 @@ def test_playback_routes_validate_times_security_and_no_browser_supplied_paths()
         r.client.json("POST", "/api/recordings/playbacks", payload,
                       headers={"origin": "http://evil.invalid"}, status=403)
         r.client.json("POST", "/api/recordings/playbacks", {**payload, "path": "/mnt/anything"}, status=422)
-        r.client.json("POST", "/api/recordings/playbacks", {**payload, "source": "live"}, status=422)
         r.client.json("GET", f"/api/recordings/playbacks/{uuid4()}", status=404)
         assert not r.encoder.processes
 
@@ -1613,14 +1605,12 @@ def test_fractional_local_start_and_next_at_round_trip_to_playable_time():
 
 
 @test
-def test_local_playback_identity_survives_credentials_channel_offset_and_releases_inputs():
+def test_local_playback_identity_survives_credentials_and_channel_changes_and_releases_inputs():
     with playback_rig(policy={"recording_min_free_bytes": 0}) as r:
         first = play(r)
         process = eventually(lambda: r.encoder.processes and r.encoder.processes[0])
         r.client.json("PUT", f"/api/cameras/{r.source.id}", {
-            "password": "edited-secret", "channel": 2,
-            "archive": {"http_scheme": "http", "http_port": 80, "utc_offset_minutes": 240},
-            "expected_archive_revision": None})
+            "password": "edited-secret", "channel": 2})
         assert playing(r, first["id"])["state"] == "PREPARING" and process.poll() is None
         # Retention cannot remove the input while this local worker needs it.
         with patch.object(r.manager.storage, "now", return_value=BASE + timedelta(days=15)):
@@ -1686,125 +1676,6 @@ def test_response_leases_release_on_416_disconnect_and_survive_eviction_during_s
             eventually(lambda: r.client.request("GET", f'/api/recordings/playbacks/{first["id"]}')[0] == 410)
             r.manager.storage.enforce()
             assert not path.exists(), f"{outcome} leaked a response cache lease"
-
-
-@contextmanager
-def remote_playback_rig(*, failures=None):
-    from test_dahua_archive import device, FinderPeer, finder_page
-    finder = FinderPeer([finder_page(), b"found=0\r\n"], failures=failures)
-    with device(finder=finder) as peer, playback_rig(seed=False) as r:
-        # The HTTP fixture's digest credentials are shared only at the external boundary.
-        from test_dahua_archive import PASSWORD
-        r.client.json("PUT", f"/api/cameras/{r.source.id}", {
-            "nvr_host": "127.0.0.1", "password": PASSWORD,
-            "archive": {"http_scheme": "http", "http_port": peer.port, "utc_offset_minutes": 180},
-            "expected_archive_revision": None})
-        r.finder, r.peer = finder, peer
-        yield r
-
-
-@test
-def test_remote_timeline_caches_both_revisions_and_never_reports_device_errors_as_empty():
-    with playback_rig(seed=False) as r:
-        result = timeline(r, "dahua", status=409)
-        assert "ARCHIVE_NOT_CONFIGURED" in str(result)
-    for failures, code, status in (
-        ({"findFile": (401, b"bad authentication")}, "DEVICE_AUTH_FAILED", 502),
-        ({"findFile": (404, b"unsupported")}, "ARCHIVE_UNSUPPORTED", 422),
-        ({"findNextFile": (200, b"malformed")}, "DEVICE_PROTOCOL_ERROR", 502),
-    ):
-        with remote_playback_rig(failures=failures) as r:
-            result = timeline(r, "dahua", status=status)
-            assert code in str(result) and "intervals" not in result
-            assert_media_private(result)
-    with remote_playback_rig() as r:
-        first = timeline(r, "dahua")
-        assert len(first["intervals"]) == 1
-        identifier = first["intervals"][0]["id"]
-        assert "/mnt/" not in identifier and identifier
-        assert utc(first["intervals"][0]["from"]) == BASE
-        assert timeline(r, "dahua") == first and r.finder.page == 2
-        r.clock.advance(61)
-        r.finder.page = 0
-        timeline(r, "dahua")
-        assert r.finder.actions.count("factory.create") == 2
-        r.finder.page = 0
-        r.client.json("PUT", f"/api/cameras/{r.source.id}", {
-            "archive": {"http_scheme": "http", "http_port": r.peer.port, "utc_offset_minutes": 240},
-            "expected_archive_revision": 0})
-        timeline(r, "dahua")
-        assert r.finder.actions.count("factory.create") == 3
-        r.finder.page = 0
-        r.client.json("PUT", f"/api/cameras/{r.source.id}", {"rtsp_port": 8554})
-        timeline(r, "dahua")
-        assert r.finder.actions.count("factory.create") == 4
-        assert_media_private(first)
-
-
-@test
-def test_remote_timeline_overlong_finder_index_returns_safe_502_and_cleans():
-    from test_dahua_archive import PASSWORD, finder_page
-    with remote_playback_rig() as r:
-        r.finder.pages = [finder_page() + b"items[" + b"9" * 5000 + b"].Length=12345\r\n"]
-        try:
-            result = timeline(r, "dahua", status=502)
-            assert result == {"detail": "DEVICE_PROTOCOL_ERROR"}, result
-            assert_media_private(result)
-            assert PASSWORD not in json.dumps(result)
-        finally:
-            assert r.finder.actions == [
-                "factory.create", "findFile", "findNextFile", "close", "destroy"]
-
-
-@test
-def test_remote_uses_time_range_first_and_only_explicit_unsupported_allows_filepath():
-    with remote_playback_rig() as r:
-        r.encoder.start_errors = [b"[rtsp] method DESCRIBE failed: 404 Not Found\n"]
-        first = play(r, source="dahua")
-        eventually(lambda: len(r.encoder.processes) == 2)
-        urls = [process.args[process.args.index("-i") + 1] for process in r.encoder.processes]
-        initial, fallback = map(urlsplit, urls)
-        assert initial.path == "/cam/playback"
-        assert "channel=1" in initial.query
-        assert "starttime=2026_11_12_13_00_10" in initial.query
-        assert "endtime=2026_11_12_13_01_00" in initial.query
-        assert fallback.path == "//mnt/dvr/2026/11/12/first%20%5BR%5D.dav"
-        process = r.encoder.processes[-1]
-        process.publish(2)
-        ready = await_playback(r, first["id"], {"READY"})
-        assert utc(ready["from"]) == BASE + timedelta(seconds=10)
-        assert_media_private(ready)
-    for stderr, code in (
-        (b"[rtsp] method DESCRIBE failed: 401 Unauthorized\n", "DEVICE_AUTH_FAILED"),
-        (b"Connection timed out\n", "DEVICE_TIMEOUT"),
-        (b"Connection refused\n", "DEVICE_UNREACHABLE"),
-    ):
-        with remote_playback_rig() as r:
-            r.encoder.start_errors = [stderr]
-            first = play(r, source="dahua")
-            failed = await_playback(r, first["id"], {"FAILED"})
-            assert failed["error_code"] == code
-            assert len(r.encoder.processes) == 1, "Auth/network failures must never select another profile"
-    with remote_playback_rig() as r:
-        r.encoder.start_errors = [b"method DESCRIBE failed: 404 Not Found\n"] * 2
-        first = play(r, source="dahua")
-        failed = await_playback(r, first["id"], {"FAILED"})
-        assert failed["error_code"] == "ARCHIVE_UNSUPPORTED" and len(r.encoder.processes) == 2
-
-
-@test
-def test_remote_camera_publication_cancels_both_revision_bound_jobs():
-    for changes in (
-        {"rtsp_port": 8554},
-        {"archive": {"http_scheme": "http", "http_port": 80, "utc_offset_minutes": 240},
-         "expected_archive_revision": 0},
-    ):
-        with remote_playback_rig() as r:
-            first = play(r, source="dahua")
-            process = eventually(lambda: r.encoder.processes and r.encoder.processes[0])
-            r.client.json("PUT", f"/api/cameras/{r.source.id}", changes)
-            ended = await_playback(r, first["id"], {"CANCELLED", "FAILED"})
-            assert ended["error_code"] == "SOURCE_CHANGED" and process.poll() is not None
 
 
 def append_local_segment(r, *, start_seconds, duration=60, same_connection=True):
@@ -2002,34 +1873,6 @@ def test_explicit_reconnect_gap_bounds_playback_even_when_buffered_segment_time_
         next_playback = play(r, at="2026-11-12T10:01:15Z")
         assert utc(next_playback["from"]) == BASE + timedelta(seconds=75)
         assert utc(next_playback["to"]) == BASE + timedelta(seconds=120)
-
-
-@test
-def test_remote_overlapping_intervals_continue_at_selected_endpoint_without_rewind():
-    from test_dahua_archive import finder_page
-    for second_start in ("2026-11-12 13:00:30", "2026-11-12 13:00:00"):
-        with remote_playback_rig() as r:
-            r.finder.pages = [
-                finder_page(),
-                finder_page(path="/mnt/dvr/longer.mp4", start=second_start,
-                            end="2026-11-12 13:02:00", kind="mp4"),
-                b"found=0\r\n",
-            ]
-            first = play(r, source="dahua")
-            assert utc(first["to"]) == BASE + timedelta(seconds=60)
-            assert first["next_at"] == first["to"], "Continuation must be after this clip, not an overlapping file's earlier start"
-            process = eventually(lambda: r.encoder.processes and r.encoder.processes[0])
-            r.client.json("DELETE", f'/api/recordings/playbacks/{first["id"]}')
-            assert process.poll() is not None
-            # A new query has a new range key; the recorder returns its real
-            # overlapping files again, rather than pre-filtering for the app.
-            r.finder.page = 0
-            following = play(r, source="dahua", at=first["next_at"])
-            assert following["id"] != first["id"]
-            assert following["from"] == first["to"]
-            assert utc(following["to"]) == BASE + timedelta(seconds=120)
-            assert following["next_at"] is None
-            assert_media_private(following)
 
 
 @test

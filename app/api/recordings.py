@@ -1,6 +1,5 @@
-"""Manual recording, bounded archive timelines and process-local browser playback."""
+"""Manual recording, bounded local timelines and process-local browser playback."""
 from datetime import datetime, timezone
-from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -62,7 +61,6 @@ def stop_session(session_id: UUID, manager=Depends(get_manager)):
 class PlaybackStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
     camera_id: StrictInt = Field(gt=0)
-    source: Literal["local", "dahua"]
     at: datetime
     request_id: UUID
 
@@ -80,24 +78,15 @@ def get_playback_manager(request: Request):
 
 
 @router.get("/timeline")
-def timeline(request: Request, camera_id: int = Query(gt=0), source: Literal["local", "dahua"] = Query(),
+def timeline(camera_id: int = Query(gt=0),
              start: str = Query(alias="from"), end: str = Query(alias="to"),
              manager=Depends(get_playback_manager)):
-    diagnostics = getattr(request.app.state, "diagnostics", None)
-    try:
-        result = manager.timeline(camera_id, source, start, end)
-    except HTTPException as exc:
-        if source == "dahua" and diagnostics is not None:
-            diagnostics.archive_result(camera_id=camera_id, search=False, error_code=exc.detail)
-        raise
-    if source == "dahua" and diagnostics is not None:
-        diagnostics.archive_result(camera_id=camera_id, search=True)
-    return result
+    return manager.timeline(camera_id, start, end)
 
 
 @router.post("/playbacks", status_code=202, dependencies=[Depends(require_operator_request)])
 def create_playback(payload: PlaybackStart, manager=Depends(get_playback_manager)):
-    return manager.create(payload.camera_id, payload.source, payload.at, payload.request_id)
+    return manager.create(payload.camera_id, payload.at, payload.request_id)
 
 
 @router.get("/playbacks/{playback_id}")

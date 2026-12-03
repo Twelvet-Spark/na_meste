@@ -817,27 +817,6 @@ def test_diagnostics_projects_scalar_allowlists_not_runtime_objects_or_raw_error
         assert "command_args" not in camera and "rtsp_url" not in camera
 
 
-@test
-def test_real_discovery_outcome_is_visible_in_diagnostics_without_credentials():
-    from app.api import cameras
-    from app.services.dahua_service import DahuaClient, DahuaError
-    with diagnostics() as f:
-        f.app.include_router(cameras.router)
-        payload = {"nvr_host": "127.0.0.1", "username": USERNAME, "password": PASSWORD,
-                   "rtsp_port": 554, "http_scheme": "http", "http_port": 80}
-        # Replace only the external HTTP boundary: real parser, API and diagnostics.
-        with patch.object(DahuaClient, "_channel_config", return_value="table.ChannelTitle[0].Name=Door"):
-            result = f.client.json("POST", "/api/cameras/discover", payload)
-        assert result["channels"] == [{"channel": 1, "name": "Door"}]
-        view = f.client.json("GET", "/api/debug/status")
-        assert view["archive"]["channel_titles"] is True and view["archive"]["error_code"] is None
-        with patch.object(DahuaClient, "_channel_config", side_effect=DahuaError("DEVICE_AUTH_FAILED")):
-            f.client.json("POST", "/api/cameras/discover", payload)
-        view = f.client.json("GET", "/api/debug/status")
-        assert view["archive"]["error_code"] == "DEVICE_AUTH_FAILED"
-        no_secrets(view)
-
-
 def formatted_server_record(formatter, record):
     """Exercise the installed formatter via real handler/filter error handling."""
     import io

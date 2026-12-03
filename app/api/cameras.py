@@ -118,9 +118,7 @@ def _publish_recording_source(request: Request, source) -> None:
     recordings = getattr(request.app.state, "recordings", None)
     if recordings is not None:
         recordings.source_changed(source)
-    playbacks = getattr(request.app.state, "playbacks", None)
-    if playbacks is not None:
-        playbacks.source_changed(source)
+
 
 def _invalidate_analysis(request: Request, camera_id: int) -> None:
     state = _detection_state(request)
@@ -176,16 +174,9 @@ def api_discover(
         if source is None:
             raise HTTPException(404, "Camera not found")
     db.rollback()
-    if not payload.password and not source:
-        result = {"channels": [], "capabilities": {"channel_titles": False}, "error_code": "DEVICE_AUTH_FAILED"}
-    else:
-        result = _setup(request).discover(payload, source=source)
-    diagnostics = getattr(request.app.state, "diagnostics", None)
-    if diagnostics is not None:
-        diagnostics.archive_result(camera_id=payload.camera_id,
-                                   channel_titles=result["capabilities"]["channel_titles"],
-                                   error_code=result["error_code"])
-    return result
+    if not payload.password and source is None:
+        return {"channels": [], "capabilities": {"channel_titles": False}, "error_code": "DEVICE_AUTH_FAILED"}
+    return _setup(request).discover(payload, source=source)
 
 
 @router.post("/batch", status_code=201, dependencies=[Depends(require_operator_request)])
@@ -363,9 +354,6 @@ def api_delete_camera(
     if request is not None:
         _invalidate_analysis(request, camera_id)
         _setup(request).deleted(camera_id)
-        playbacks = getattr(request.app.state, "playbacks", None)
-        if playbacks is not None:
-            playbacks.deleted(camera_id)
     manager.stop(deletion)
     return None
 
