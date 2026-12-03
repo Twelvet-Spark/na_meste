@@ -509,6 +509,7 @@ def test_batch_retry_replays_result_without_duplicate_rows_readers_or_persisted_
         before = dump(engine)
         status, _headers, repeated = client.request("POST", "/api/cameras/batch", value)
         assert status in (200, 201) and repeated == result
+        assert_private(client.json("POST", "/api/cameras/batch", dict(value, archive=None), status=409))
         assert dump(engine) == before and len(manager.started) == 2
         conflict = dict(value, password="changed-secret")
         client.json("POST", "/api/cameras/batch", conflict, status=409)
@@ -526,6 +527,12 @@ def test_legacy_live_only_batch_retry_projects_saved_result_without_republishing
     with api() as (client, engine, manager, _root):
         value = batch()
         original = client.json("POST", "/api/cameras/batch", value, status=201)
+
+        def post_legacy(payload, archive):
+            wire = json.dumps(dict(payload, archive=archive), ensure_ascii=False).encode("utf-8")
+            return client.request("POST", "/api/cameras/batch", body=wire,
+                                  headers={"Content-Type": "application/json"})
+
         legacy = {key: item for key, item in value.items() if key != "request_id"}
         stored = {"cameras": [dict(row, archive=None, password=PASSWORD) for row in original["cameras"]]}
         stored["cameras"][0]["profile"] = dict(stored["cameras"][0]["profile"], password=PASSWORD)
@@ -546,12 +553,31 @@ def test_legacy_live_only_batch_retry_projects_saved_result_without_republishing
         status, _headers, replay = client.request("POST", "/api/cameras/batch", value)
         assert status in (200, 201) and replay == original
         assert_private(replay)
+        status, _headers, replay = post_legacy(value, None)
+        assert status in (200, 201) and replay == original, (status, replay)
+        assert_private(replay)
+        for changed in (dict(value, password="different"),
+                        dict(value, channels=list(reversed(value["channels"])))):
+            status, _headers, denied = post_legacy(changed, None)
+            assert status == 409
+            assert_private(denied)
+            assert "different" not in json.dumps(denied)
+        fresh = dict(value, request_id=str(uuid4()), nvr_host="new-recorder.invalid")
+        status, _headers, denied = post_legacy(fresh, None)
+        assert status == 422
+        assert_private(denied)
         client.json("POST", "/api/cameras/batch", dict(value, password="different"), status=409)
         client.json("POST", "/api/cameras/batch", dict(value, channels=list(reversed(value["channels"]))), status=409)
         assert dump(engine) == before and len(manager.started) == 2 and len(manager.synced) == 1
-        store_legacy({"http_scheme": "http", "http_port": 80, "utc_offset_minutes": 180})
+        configured = {"http_scheme": "http", "http_port": 80, "utc_offset_minutes": 180}
+        store_legacy(configured)
+        before = dump(engine)
+        status, _headers, denied = post_legacy(value, configured)
+        assert status == 422
+        assert_private(denied)
+        assert post_legacy(value, None)[0] == 409
         client.json("POST", "/api/cameras/batch", value, status=409)
-        assert len(manager.started) == 2
+        assert dump(engine) == before and len(manager.started) == 2
 
 
 @test

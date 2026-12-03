@@ -12,7 +12,7 @@ from typing import Literal
 from fastapi import HTTPException
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import SQLAlchemyError
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, field_validator, model_validator
 from sqlalchemy.orm import Session
 
 from app.database.database import immediate_session
@@ -93,6 +93,19 @@ class CameraBatch(HostInput):
     username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=255, repr=False)
     channels: list[BatchChannel] = Field(min_length=1, max_length=64)
+
+    _legacy_archive_null: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_legacy_replay(cls, value, handler):
+        if isinstance(value, dict) and "archive" in value and value["archive"] is None:
+            fields = dict(value)
+            del fields["archive"]
+            batch = handler(fields)
+            batch._legacy_archive_null = True
+            return batch
+        return handler(value)
 
     @field_validator("channels")
     @classmethod
@@ -389,7 +402,7 @@ def _legacy_batch_result(result: dict) -> dict:
 
 def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[CameraSource], bool]:
     canonical = data.model_dump(mode="json", exclude={"request_id"})
-    digest = _camera_batch_digest(canonical)
+    digest = None if data._legacy_archive_null else _camera_batch_digest(canonical)
     engine = db.get_bind().engine
     db.rollback()
     try:
@@ -397,12 +410,14 @@ def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[Came
             prior = writer.get(OperatorRequest, str(data.request_id))
             if prior is not None:
                 if prior.operation == "camera.batch":
-                    if prior.payload_sha256 == digest:
+                    if digest is not None and prior.payload_sha256 == digest:
                         return prior.result, [], True
                     # A pre-T3 live-only batch serialized the removed optional field as null.
                     if prior.payload_sha256 == _camera_batch_digest(dict(canonical, archive=None)):
                         return _legacy_batch_result(prior.result), [], True
                 raise HTTPException(409, "Этот request_id уже использован с другими данными")
+            if digest is None:
+                raise HTTPException(422, "Устаревший формат допустим только для повтора сохранённого запроса")
             # Existing legacy hosts may not yet be normalized in storage.
             candidates = writer.query(Camera).filter_by(rtsp_port=data.rtsp_port, username=data.username).all()
             existing = set()
