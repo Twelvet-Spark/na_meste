@@ -6,50 +6,117 @@
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/cameras.css">{% endblock %}
 
 {% block page_actions %}
-  <button id="btn-add" class="btn primary">Добавить устройство</button>
+  <button id="btn-add" class="btn primary" type="button">Добавить устройство</button>
 {% endblock %}
 
 {% block content %}
-  <div class="container camera-workspace">
-    <section class="panel" aria-label="Подключённые камеры">
-      <div class="directory-summary">
-        <p id="summary" class="muted" role="status" aria-live="polite">Загрузка камер…</p>
-        <label class="checkbox-field"><input id="camera-include-hidden" type="checkbox">Показать скрытые</label>
-        <button id="camera-retry" class="btn" type="button" hidden>Повторить загрузку</button>
-      </div>
-      <div id="camera-loading" class="card-grid" aria-hidden="true">
-        <span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span>
-      </div>
-      <nav id="camera-tabs" class="tabs" role="tablist" aria-label="Рабочие места камер"></nav>
-      <div id="camera-directory-panel" role="tabpanel">
-        <div id="camera-grid" class="card-grid"></div>
-        <p id="camera-tab-empty" class="empty" hidden>На этой вкладке пока нет камер. Выберите камеры во вкладке «Все» и назначьте им рабочее место.</p>
-      </div>
-      <div id="camera-card-store" hidden></div>
-      <div id="empty" class="empty" hidden><button id="camera-empty-add" class="btn primary" type="button">Добавить устройство</button></div>
+  <div class="container camera-catalog">
+    <div class="tabs" id="camera-modes" role="tablist" aria-label="Режимы камер">
+      <button id="camera-mode-ai" type="button" role="tab" data-tab="ai" aria-controls="camera-ai-panel" aria-selected="true">AI-обработка</button>
+      <button id="camera-mode-live" type="button" role="tab" data-tab="live" aria-controls="camera-live-panel" aria-selected="false" tabindex="-1">Просмотр</button>
+      <button id="camera-mode-manage" type="button" role="tab" data-tab="manage" aria-controls="camera-manage-panel" aria-selected="false" tabindex="-1">Управление</button>
+    </div>
+
+    <section class="panel camera-catalog-toolbar" aria-label="Фильтры камер">
+      <form class="filters" id="camera-filters" role="search" aria-label="Поиск и фильтры камер">
+        <label class="field search">Поиск камер<input id="camera-search" type="search" maxlength="255" placeholder="Название, IP или канал"></label>
+        <label class="field" id="camera-group-field">Группа<select id="camera-group"><option value="">Все группы</option><option value="none">Без группы</option></select></label>
+        <div class="field" id="camera-live-groups-field" hidden>
+          <span id="camera-live-group-label">Группы просмотра</span>
+          <details id="camera-live-group-filter" class="camera-live-group-filter">
+            <summary id="camera-live-group-summary" aria-labelledby="camera-live-group-label camera-live-group-summary">Все группы</summary>
+            <div class="camera-live-group-options">
+              <div id="camera-live-group-list"></div>
+              <button type="button" class="btn ghost" id="camera-live-groups-reset">Все группы</button>
+            </div>
+          </details>
+        </div>
+        <label class="field" id="camera-visibility-field">Видимость
+          <select id="camera-visibility"><option value="all">Все камеры</option><option value="visible">Только видимые</option><option value="hidden">Только скрытые</option></select>
+        </label>
+        <label class="field" id="camera-layout-field" hidden>Раскладка
+          <select id="camera-layout"><option value="1">1</option><option value="4" selected>4</option><option value="9">9</option><option value="16">16</option></select>
+        </label>
+      </form>
+      <p id="camera-count" class="muted small" role="status">Загрузка камер…</p>
+      <p id="camera-error" class="form-status" role="status"></p>
+      <button id="camera-retry" class="btn" type="button" hidden>Повторить загрузку</button>
     </section>
+
+    <div id="camera-loading" class="card-grid" aria-busy="true" aria-hidden="true">
+      <span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span>
+    </div>
+    <div id="camera-empty" class="empty" hidden>
+      <strong id="camera-empty-title" class="empty-title">Нет камер по фильтру</strong>
+      <button class="btn" id="camera-filters-reset" type="button">Сбросить фильтры</button>
+    </div>
+
+    <section id="camera-ai-panel" role="tabpanel" aria-labelledby="camera-mode-ai">
+      <div id="camera-ai-groups" class="camera-groups"></div>
+    </section>
+    <section id="camera-live-panel" role="tabpanel" aria-labelledby="camera-mode-live" hidden>
+      <div id="camera-live-grid" class="camera-live-grid" data-layout="4"></div>
+    </section>
+    <section id="camera-manage-panel" role="tabpanel" aria-labelledby="camera-mode-manage" hidden>
+      <details id="camera-group-tools" class="panel camera-group-tools">
+        <summary>Настроить группы</summary>
+        <div class="camera-group-settings">
+          <button class="btn" id="camera-group-create" type="button">Создать группу</button>
+          <p id="camera-group-list-status" class="form-status" role="status"></p>
+          <ul id="camera-group-list"></ul>
+        </div>
+      </details>
+      <div class="camera-selection-toolbar" id="camera-selection-toolbar" hidden>
+        <button class="btn" id="camera-select-all" type="button">Выбрать все по фильтру</button>
+        <span id="camera-selection-feedback" class="form-status" role="status"></span>
+      </div>
+      <div id="camera-manage-groups" class="camera-groups"></div>
+    </section>
+
+    <nav id="camera-pagination" class="pagination" aria-label="Страницы камер" hidden>
+      <button id="camera-prev" class="btn" type="button">Предыдущая</button>
+      <button id="camera-next" class="btn" type="button">Следующая</button>
+      <span id="camera-page-count" class="muted small" role="status"></span>
+    </nav>
     <section id="camera-bulk" class="bulk-actions camera-bulk" aria-label="Действия с выбранными камерами" hidden>
       <div class="camera-bulk-heading">
-        <strong id="camera-selected-count" data-bulk-count role="status">Выбрано: 0</strong>
+        <strong data-bulk-count role="status"></strong>
+        <span id="camera-selection-outside" class="muted small"></span>
         <button id="camera-selection-clear" class="btn ghost" type="button">Снять выбор</button>
       </div>
-      <div class="camera-bulk-assignment">
-        <label class="field">Рабочее место<select id="camera-bulk-workplace"><option value="">Без рабочего места</option></select></label>
-        <button id="camera-bulk-assign" class="btn" type="button">Назначить</button>
-      </div>
-      <div id="camera-bulk-actions" class="camera-bulk-actions">
-        <button class="btn" type="button" data-camera-action="AI_ON">AI вкл</button>
-        <button class="btn" type="button" data-camera-action="AI_OFF">AI выкл</button>
-        <button class="btn" type="button" data-camera-action="TIME_ON">Учёт времени вкл</button>
-        <button class="btn" type="button" data-camera-action="TIME_OFF">Учёт времени выкл</button>
-        <button class="btn" type="button" data-camera-action="ENABLE">Включить</button>
-        <button class="btn" type="button" data-camera-action="DISABLE">Отключить</button>
-      </div>
-      <p id="camera-bulk-result" role="status" aria-live="polite"></p>
+      <form id="camera-bulk-form" class="filters">
+        <label class="field">Действие
+          <select id="camera-bulk-action" required>
+            <option value="">Выберите действие</option>
+            <option value="AI_ON">Включить AI</option><option value="AI_OFF">Выключить AI</option>
+            <option value="TIME_ON">Включить учёт времени</option><option value="TIME_OFF">Выключить учёт времени</option>
+            <option value="ENABLE">Включить камеры</option><option value="DISABLE">Отключить камеры</option>
+            <option value="SET_GROUP">Назначить группу</option>
+            <option value="HIDE">Скрыть камеры</option><option value="SHOW">Показать камеры</option>
+            <option value="ASSIGN_WORKPLACE">Назначить рабочее место</option>
+          </select>
+        </label>
+        <label class="field" id="camera-bulk-group-field" hidden>Новая группа<select id="camera-bulk-group"><option value="">Выберите группу</option></select></label>
+        <label class="field" id="camera-bulk-workplace-field" hidden>Рабочее место<select id="camera-bulk-workplace"><option value="">Выберите рабочее место</option></select></label>
+        <button class="btn primary" id="camera-bulk-apply" type="submit" disabled>Применить</button>
+      </form>
+      <p id="camera-bulk-result" class="form-status" role="status"></p>
       <ul id="camera-bulk-failures" class="camera-bulk-failures" hidden></ul>
+      <button id="camera-result-dismiss" class="btn ghost" type="button" hidden>Закрыть результат</button>
     </section>
   </div>
 
+  <dialog id="camera-group-dialog" class="modal" aria-labelledby="camera-group-dialog-title">
+    <h2 id="camera-group-dialog-title">Создать группу</h2>
+    <form id="camera-group-form">
+      <label class="field">Название группы<input id="camera-group-name" maxlength="80" required></label>
+      <p id="camera-group-message" class="form-status" role="status"></p>
+      <div class="form-actions">
+        <button class="btn ghost" type="button" data-dialog-cancel>Отмена</button>
+        <button class="btn primary" type="submit">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
   {% include "camera_setup.html" %}
 {% endblock %}
 

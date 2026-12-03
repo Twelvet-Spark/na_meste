@@ -12,12 +12,35 @@ function normalizeCameraHash() {
 }
 normalizeCameraHash();
 window.addEventListener('hashchange', normalizeCameraHash);
-const streamUrl = $('stream').getAttribute('src');
-const cameraTabs = window.OperatorUI.tabs($('camera-tabs'), {onChange(name) {
-  $('stream').setAttribute('src', name === 'overview' ? streamUrl : '');
-  if (name !== 'overview') boxesEl.replaceChildren();
-  if (name === 'overview') requestAnimationFrame(alignBoxes);
-}});
+const stream = $('stream'), overlay = $('video-overlay');
+const streamUrl = stream.dataset.streamUrl;
+const editButton = $('camera-edit');
+let detectionRequest, boxesExpiry;
+const cameraTabs = window.OperatorUI.tabs($('camera-tabs'), {onChange: syncLive});
+
+function clearBoxes() {
+  detectionRequest?.abort();
+  clearTimeout(boxesExpiry);
+  boxesEl.replaceChildren();
+}
+function stopLive() {
+  if (stream.hasAttribute('src')) stream.removeAttribute('src');
+  stream.hidden = true;
+  clearBoxes();
+}
+function syncLive(name = cameraTabs.current()) {
+  if (name !== 'overview' || document.hidden || !camera?.enabled || camera.status !== 'ONLINE') {
+    stopLive();
+    if (camera) overlay.textContent = camera.enabled ? 'Живое видео недоступно' : 'Камера отключена';
+    overlay.hidden = false;
+    return;
+  }
+  if (!stream.hasAttribute('src')) {
+    stream.src = streamUrl;
+    stream.hidden = false;
+    overlay.hidden = true;
+  }
+}
 
 function renderControls() {
   if (!camera?.profile || controlsBusy) return;
@@ -49,28 +72,29 @@ function renderControls() {
   $('camera-profile-save').disabled = false;
 }
 function showCamera(cam) {
+  if (camera && camera.attendance.source_revision !== cam.attendance.source_revision) stopLive();
+  else if (camera?.profile.ai_enabled && !cam.profile.ai_enabled) clearBoxes();
   camera = cam;
   document.title = cam.name;
   $('camera-title').textContent = cam.name;
   $('camera-connection').textContent = `${cam.nvr_host} · канал ${cam.channel} · ${cam.stream_type === 'sub' ? 'дополнительный' : 'основной'} поток`;
+  editButton.disabled = false;
   const status = cam.status || 'OFFLINE', badge = $('status-badge');
   const labels = { ONLINE: 'Онлайн', OFFLINE: 'Офлайн', CONNECTING: 'Подключение', RECONNECTING: 'Переподключение', ERROR: 'Ошибка' };
   const statusLabel = cam.enabled ? labels[status] || 'Неизвестно' : 'Камера отключена';
   badge.textContent = statusLabel;
   badge.className = `status ${cam.enabled && Object.hasOwn(labels, status) ? status.toLowerCase() : 'offline'}`;
-  $('st-status').textContent = statusLabel;
-  $('st-people').textContent = String(cam.people_count ?? 0);
-  $('st-known').textContent = String(cam.known_count ?? 0);
-  $('st-unknown').textContent = String(cam.unknown_count ?? 0);
-  $('st-fps').textContent = cam.current_fps != null ? cam.current_fps.toFixed(1) : '—';
+  const format = value => value == null ? '—' : Number(value).toLocaleString('ru-RU', {maximumFractionDigits: 2});
+  $('st-people').textContent = format(cam.ai?.people_count);
+  $('st-ai-fps').textContent = `${format(cam.ai?.processed_fps_10s)} / ${format(cam.ai?.target_fps)}`;
+  $('st-fps').textContent = format(cam.current_fps);
   $('st-res').textContent = cam.resolution || '—';
   $('st-codec').textContent = cam.codec ? cam.codec.toUpperCase() : '—';
   $('st-reconnects').textContent = cam.reconnect_count ?? '—';
   $('st-lastframe').textContent = cam.seconds_since_last_frame != null ? `${cam.seconds_since_last_frame} сек назад` : '—';
-  $('st-error').textContent = cam.error || '—';
-  const overlay = $('video-overlay');
-  overlay.textContent = !cam.enabled ? 'Камера отключена' : 'Живое видео недоступно';
-  overlay.hidden = cam.enabled && status === 'ONLINE';
+  $('camera-stream-error').hidden = !cam.error;
+  $('st-error').textContent = cam.error || '';
+  syncLive();
   renderControls();
   window.dispatchEvent(new CustomEvent('camera-state', {detail: cam}));
 }
@@ -78,15 +102,23 @@ async function refresh() {
   const ticket = ++refreshSequence;
   try {
     const cam = await window.OperatorUI.api(`/api/cameras/${cameraId}`);
-    if (ticket === refreshSequence) showCamera(cam);
-  } catch (_) {
     if (ticket !== refreshSequence) return;
-    $('st-error').textContent = 'Не удалось обновить данные камеры. Проверьте сеть; последние данные сохранены.';
+    window.OperatorUI.message($('camera-detail-error'), '');
+    showCamera(cam);
+  } catch (error) {
+    if (ticket !== refreshSequence) return;
+    const text = camera ? 'Не удалось обновить данные камеры. Показаны последние данные.'
+      : error.status === 404 ? 'Камера не найдена.' : 'Не удалось загрузить камеру.';
+    window.OperatorUI.message($('camera-detail-error'), text, 'error');
+    if (!camera) {
+      $('camera-connection').textContent = '';
+      overlay.textContent = 'Живое видео недоступно';
+    }
   }
 }
 async function loadWorkplaces() {
   try { workplaces = await window.OperatorUI.api('/api/workplaces'); renderControls(); }
-  catch (e) { window.OperatorUI.message($('camera-controls-message'), `Рабочие места не загружены. ${e.message}`, 'err'); }
+  catch (e) { window.OperatorUI.message($('camera-controls-message'), `Рабочие места не загружены. ${e.message}`, 'error'); }
 }
 async function controlAction(path, method, payload, success) {
   if (controlsBusy) return;
@@ -102,7 +134,7 @@ async function controlAction(path, method, payload, success) {
     window.OperatorUI.message($('camera-controls-message'), success, 'ok');
     return result;
   } catch (e) {
-    window.OperatorUI.message($('camera-controls-message'), e.message, 'err');
+    window.OperatorUI.message($('camera-controls-message'), e.message, 'error');
     return null;
   } finally {
     controlsBusy = false; window.OperatorUI.setBusy(controls, false); renderControls();
@@ -119,7 +151,7 @@ controls.querySelectorAll('[name="camera-stream"]').forEach(input => input.addEv
   if (!input.checked || input.value === camera?.stream_type) return;
   if (await controlAction(`/api/cameras/${cameraId}`, 'PUT', {stream_type: input.value}, 'Поток изменён.')) {
     window.dispatchEvent(new CustomEvent('cameras-changed'));
-    if (cameraTabs.current() === 'overview') $('stream').setAttribute('src', streamUrl);
+    syncLive();
   }
 }));
 $('camera-profile-form').addEventListener('input', () => { profileDirty = true; });
@@ -139,35 +171,40 @@ $('camera-profile-form').addEventListener('submit', async event => {
   if (result) { profileDirty = false; renderControls(); }
 });
 
-let boxesLoading = false, boxesExpiry;
 async function refreshBoxes() {
-  if (document.hidden) { boxesEl.replaceChildren(); return; }
-  if (boxesLoading) return;
-  boxesLoading = true;
-  let data;
+  if (document.hidden || cameraTabs.current() !== 'overview' || !stream.hasAttribute('src') || !camera?.profile.ai_enabled) return;
+  if (detectionRequest) return;
+  const controller = new AbortController();
+  detectionRequest = controller;
   try {
-    data = await window.CameraOverlay.fetchDetections(cameraId);
-  } catch (_) { boxesEl.replaceChildren(); return; }
-  finally { boxesLoading = false; }
-  boxesEl.replaceChildren();
-  clearTimeout(boxesExpiry);
-  if (!document.hidden && cameraTabs.current() === 'overview' && window.CameraOverlay.isFresh(data)) {
-    window.CameraOverlay.render(boxesEl, data.tracks, { image: $('stream'), links: true });
-    boxesExpiry = setTimeout(() => boxesEl.replaceChildren(), window.CameraOverlay.remainingMs(data));
-  }
+    const data = await window.CameraOverlay.fetchDetections(cameraId, controller.signal);
+    if (controller.signal.aborted) return;
+    boxesEl.replaceChildren();
+    clearTimeout(boxesExpiry);
+    if (window.CameraOverlay.isFresh(data) && data.source_revision === camera.attendance.source_revision) {
+      window.CameraOverlay.render(boxesEl, data.tracks, { image: stream, links: true });
+      boxesExpiry = setTimeout(() => boxesEl.replaceChildren(), window.CameraOverlay.remainingMs(data));
+    }
+  } catch (_) { if (!controller.signal.aborted) clearBoxes(); }
+  finally { detectionRequest = null; }
 }
-$('stream').onerror = () => { if (cameraTabs.current() === 'overview') $('video-overlay').hidden = false; };
-const editButton = $('camera-edit');
+stream.addEventListener('error', () => {
+  if (!stream.hasAttribute('src')) return;
+  stopLive();
+  overlay.textContent = 'Живое видео недоступно';
+  overlay.hidden = false;
+});
 editButton.addEventListener('click', () => window.CameraSetup.openEdit(cameraId, editButton));
 window.addEventListener('cameras-changed', () => { refresh(); loadWorkplaces(); });
-refresh(); loadWorkplaces(); refreshBoxes();
-setInterval(refresh, 2000); setInterval(refreshBoxes, 500);
+refresh(); loadWorkplaces();
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+setInterval(refreshBoxes, 500);
 function alignBoxes() {
-  const stream = $('stream');
   const rect = window.CameraOverlay.fitRect(stream.clientWidth, stream.clientHeight, stream.naturalWidth, stream.naturalHeight, getComputedStyle(stream).objectFit);
   if (rect) Object.assign(boxesEl.style, { inset: 'auto', left: `${stream.offsetLeft + rect.left}px`, top: `${stream.offsetTop + rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
 }
-new ResizeObserver(alignBoxes).observe($('stream'));
-$('stream').addEventListener('load', alignBoxes);
-document.addEventListener('visibilitychange', () => { if (document.hidden) boxesEl.replaceChildren(); else refreshBoxes(); });
-alignBoxes();
+new ResizeObserver(alignBoxes).observe(stream);
+stream.addEventListener('load', alignBoxes);
+document.addEventListener('visibilitychange', () => { syncLive(); if (!document.hidden) refresh(); });
+window.addEventListener('pagehide', stopLive);
+window.addEventListener('pageshow', () => syncLive());

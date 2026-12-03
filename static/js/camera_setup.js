@@ -88,6 +88,17 @@
   function sharedConnection() {
     return { ...deviceCredentials(), rtsp_port: Number(field('rtsp_port').value) };
   }
+  function updatePasswordRequirement() {
+    if (!editing) return;
+    const host = field('nvr_host').value.trim().toLowerCase().replace(/^\[(.+)\]$/, '$1').replace(/\.$/, '');
+    const password = field('password');
+    password.required = host !== editing.nvr_host.toLowerCase()
+      || Number(field('rtsp_port').value) !== editing.rtsp_port || field('username').value !== editing.username;
+    password.placeholder = password.required ? '' : 'Пусто — оставить сохранённый пароль';
+    $('setup-password-help').textContent = password.required
+      ? 'Для нового адреса, RTSP-порта или логина нужен пароль.'
+      : 'Сохранённый пароль подходит только для этого адреса, порта и логина.';
+  }
   function testPayload() {
     return { ...sharedConnection(), channel: Number(field('probe_channel').value), stream_type: field('probe_stream').value,
       ...(editing ? { camera_id: editing.id } : {}) };
@@ -111,8 +122,7 @@
       if (ticket !== opening) return;
       reset(); editing = camera;
       ['nvr_host', 'rtsp_port', 'username'].forEach((name) => { field(name).value = camera[name]; });
-      field('password').required = false; field('password').placeholder = 'Пусто — оставить сохранённый пароль';
-      $('setup-password-help').textContent = 'Если меняете адрес, RTSP-порт или логин, введите пароль. Иначе его можно оставить пустым.';
+      updatePasswordRequirement();
       field('probe_channel').value = camera.channel; field('probe_stream').value = camera.stream_type;
       rows = [{ channel: camera.channel, name: camera.name, stream_type: camera.stream_type, enabled: camera.enabled, selected: true }];
       renderRows(); $('setup-title').textContent = `Изменить камеру: ${camera.name}`;
@@ -130,6 +140,9 @@
       renderRows();
     }
     showStep(Math.min(2, step + 1));
+  }
+  for (const name of ['nvr_host', 'rtsp_port', 'username']) {
+    field(name).addEventListener('input', updatePasswordRequirement);
   }
   $('setup-next').addEventListener('click', next);
   $('setup-back').addEventListener('click', () => { if (!busy) showStep(Math.max(editing ? 1 : 0, step - 1)); });
@@ -206,6 +219,8 @@
       ui.message(message, `Сохранение не подтверждено. ${error.message} Черновик сохранён в этом окне.`, 'error');
     } finally { setBusy(false); }
   });
-  dialog.addEventListener('close', () => { opening += 1; field('password').value = ''; });
+  dialog.addEventListener('close', () => {
+    opening += 1; field('password').value = ''; requestPayload = null; requestId = null;
+  });
   window.CameraSetup = { openAdd, openEdit };
 })();

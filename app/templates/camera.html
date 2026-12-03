@@ -7,10 +7,11 @@
 {% block page_styles %}
   <link rel="stylesheet" href="/static/css/pages/cameras.css">
   <link rel="stylesheet" href="/static/css/pages/camera.css">
+  <link rel="stylesheet" href="/static/css/pages/recordings.css">
 {% endblock %}
 
 {% block page_actions %}
-  <button id="camera-edit" class="btn" type="button">Изменить подключение</button>
+  <button id="camera-edit" class="btn" type="button" disabled>Изменить подключение</button>
 {% endblock %}
 
 {% block content %}
@@ -21,32 +22,29 @@
         <button id="camera-tab-overview" type="button" role="tab" data-tab="overview" aria-controls="camera-panel-overview" aria-selected="true">Обзор</button>
         <button id="camera-tab-recording" type="button" role="tab" data-tab="recording" aria-controls="camera-panel-recording" aria-selected="false" tabindex="-1">Запись</button>
       </nav>
-      <p id="camera-connection" class="muted"></p>
+      <p id="camera-connection" class="muted">Загрузка камеры…</p>
+      <p id="camera-detail-error" class="form-status" role="status"></p>
     </header>
     <div id="camera-panel-overview" class="camera-overview" role="tabpanel" aria-labelledby="camera-tab-overview">
     <section id="camera-live" class="video-panel" aria-label="Живое видео">
-      <img id="stream" src="/api/cameras/{{ camera_id }}/stream" alt="Живой поток камеры">
+      <img id="stream" data-stream-url="/api/cameras/{{ camera_id }}/stream" alt="Живой поток камеры" hidden>
       <div id="boxes" class="boxes-overlay"></div>
-      <div id="video-overlay" class="video-overlay" hidden>Поток недоступен</div>
+      <div id="video-overlay" class="video-overlay">Загрузка камеры…</div>
     </section>
 
     <aside class="panel">
       <div class="panel-head"><h2>Состояние</h2></div>
       <div id="status-badge" class="status">…</div>
       <dl class="stats">
-        <div><dt>Статус</dt><dd id="st-status">—</dd></div>
-        <div><dt>Людей в кадре</dt><dd id="st-people">—</dd></div>
-        <div><dt>Сотрудники</dt><dd id="st-known">—</dd></div>
-        <div><dt>Неизвестные</dt><dd id="st-unknown">—</dd></div>
-        <div><dt>FPS (фактический)</dt><dd id="st-fps">—</dd></div>
+        <div><dt>Людей в кадре (AI)</dt><dd id="st-people">—</dd></div>
+        <div><dt>AI, к/с (факт / цель)</dt><dd id="st-ai-fps">—</dd></div>
+        <div><dt>Поток, к/с</dt><dd id="st-fps">—</dd></div>
         <div><dt>Разрешение</dt><dd id="st-res">—</dd></div>
         <div><dt>Кодек</dt><dd id="st-codec">—</dd></div>
-        <div><dt>Реконнекты</dt><dd id="st-reconnects">—</dd></div>
+        <div><dt>Переподключения</dt><dd id="st-reconnects">—</dd></div>
         <div><dt>Последний кадр</dt><dd id="st-lastframe">—</dd></div>
-        <div><dt>Оценки рамок</dt><dd>«Человек» — детекция; сходство лица — не вероятность личности.</dd></div>
-        <div><dt>Ошибка</dt><dd id="st-error">—</dd></div>
+        <div id="camera-stream-error" hidden><dt>Ошибка потока</dt><dd id="st-error"></dd></div>
       </dl>
-      <p class="muted small">RTSP → FFmpeg → MJPEG + AI (YOLO → трекинг → лица). Статус обновляется каждые 2 сек.</p>
     </aside>
     <section id="camera-controls" class="panel camera-section-panel" aria-labelledby="camera-controls-heading">
       <div class="panel-head"><h2 id="camera-controls-heading">Управление камерой</h2></div>
@@ -117,34 +115,7 @@
     </div>
 
     <div id="camera-panel-recording" class="camera-tab-panel" role="tabpanel" aria-labelledby="camera-tab-recording" hidden>
-
-    <section id="camera-recording" class="panel camera-section-panel" aria-labelledby="recording-heading">
-      <div class="panel-head"><h2 id="recording-heading">Локальная запись</h2></div>
-      <p class="muted">Ручная запись длится до 24 часов. Автоматическая запись работает по профилю камеры. Звук не сохраняется.</p>
-      <p class="muted small">Время записи — приблизительное серверное время, не время экспозиции камеры и не доказательство отметок рабочего времени. Границы фрагментов зависят от ключевых кадров.</p>
-      <p id="recording-state" role="status" aria-live="polite">Загрузка состояния записи…</p>
-      <dl class="stats">
-        <div><dt>Начало</dt><dd id="recording-started">—</dd></div>
-        <div><dt>Прошло</dt><dd id="recording-elapsed">—</dd></div>
-        <div><dt>Остановка не позднее</dt><dd id="recording-deadline">—</dd></div>
-        <div><dt>Сохранено</dt><dd id="recording-bytes">—</dd></div>
-        <div><dt>Самая ранняя доступная запись</dt><dd id="recording-oldest">—</dd></div>
-      </dl>
-      <p id="recording-policy" class="muted">Загрузка политики хранения…</p>
-      <form id="recording-form">
-        <label class="field" for="recording-duration">Длительность, минуты (1–1440)
-          <input id="recording-duration" name="duration" type="number" min="1" max="1440" step="1" value="1440" required>
-        </label>
-        <label class="setup-check"><input id="recording-consent" type="checkbox" required>Подтверждаю политику хранения: старые записи удаляются автоматически, а при нехватке места запись остановится.</label>
-        <div class="calibration-actions"><button id="recording-start" class="btn primary" type="submit" disabled>Начать запись</button></div>
-      </form>
-      <div class="calibration-actions">
-        <button id="recording-stop" class="btn danger" type="button" disabled>Остановить запись</button>
-        <button id="recording-retry" class="btn" type="button" hidden>Обновить состояние</button>
-        <a class="btn" href="/recordings?camera_id={{ camera_id }}&amp;at={{ recordings_at | urlencode }}">Смотреть локальные записи</a>
-      </div>
-      <p id="recording-message" class="form-status" role="status" aria-live="polite"></p>
-    </section>
+      {% include "recording_controls.html" %}
     </div>
   </div>
   {% include "camera_setup.html" %}

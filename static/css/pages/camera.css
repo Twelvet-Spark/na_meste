@@ -4,9 +4,9 @@
 .camera-fields > .field { flex: 1 1 180px; min-width: 0; }
 .camera-section { border: 1px solid var(--md-outline-variant); border-radius: 12px; padding: 14px; margin: 24px 0; min-width: 0; }
 .camera-section legend { padding-inline: 6px; font-weight: 500; }
-.camera-overview { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 24px; align-items: start; min-width: 0; }
-.camera-tab-panel { grid-column: 1 / -1; display: grid; gap: 24px; min-width: 0; }
-#camera-tabs { margin-top: 20px; }
+.camera-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, 290px); gap: var(--space-4); align-items: start; }
+.camera-tab-panel { min-width: 0; }
+.camera-page-heading .tabs { margin-block-start: var(--space-2); }
 #camera-controls .camera-section { margin-block: 24px; }
 #camera-controls .checkbox-field { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
 #camera-controls input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--md-primary); }
@@ -22,27 +22,25 @@
 }
 
 
-.view { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 24px; }
+.camera-workspace.view { display: grid; gap: var(--space-4); }
 
 .video-panel {
-  background: #141218;
-  border: none;
-  border-radius: 24px;
+  background: var(--md-inverse-surface);
+  border-radius: var(--radius-panel);
   overflow: hidden;
   position: relative;
-  min-height: 320px;
-  box-shadow: var(--shadow-sm);
+  aspect-ratio: 16 / 9;
 }
-.video-panel img { display: block; width: 100%; height: auto; }
+.video-panel img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .video-overlay {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #E6E0E9;
-  font-size: 16px;
-  background: rgba(20, 18, 24, 0.82);
+  color: var(--md-inverse-on-surface);
+  font-size: var(--text-body);
+  text-align: center;
 }
 .video-overlay[hidden] { display: none; }
 
@@ -51,7 +49,7 @@
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 0;
+  padding: var(--space-2) 0;
   border-bottom: 1px solid var(--md-outline-variant);
 }
 .stats > div:last-child { border-bottom: none; }
@@ -63,8 +61,7 @@
 .camera-section-panel > p { max-width: 75ch; }
 .calibration-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 
-.camera-page-heading { grid-column: 1 / -1; }
-.camera-page-heading p { margin-bottom: 0; overflow-wrap: anywhere; }
+.camera-page-heading p { margin-block: var(--space-2) 0; overflow-wrap: anywhere; }
 .camera-workspace .stats dd { min-width: 0; overflow-wrap: anywhere; }
 .camera-workspace #camera-live, .camera-workspace #camera-recording { scroll-margin-top: 110px; }
 
@@ -84,4 +81,3 @@
   .crop-bounds { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .camera-sample .form-actions { flex-wrap: wrap; }
 }
-@media (max-width: 960px) { .view { grid-template-columns: minmax(0, 1fr); } }

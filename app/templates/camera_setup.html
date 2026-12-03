@@ -7,8 +7,7 @@
     <fieldset id="setup-device" class="plain-fieldset" data-setup-step="0">
       <legend class="section-subtitle">Что подключаем?</legend>
       <label class="setup-choice"><input type="radio" name="device_kind" value="camera" checked>Камера Dahua <span class="muted">Один канал, по умолчанию №1.</span></label>
-      <label class="setup-choice"><input type="radio" name="device_kind" value="recorder">Регистратор Dahua <span class="muted">Выберите каналы NVR: обнаружение или ручной ввод.</span></label>
-      <p class="muted">Каждый выбранный канал станет отдельной камерой. Существующие камеры и история не изменятся.</p>
+      <label class="setup-choice"><input type="radio" name="device_kind" value="recorder">Регистратор Dahua <span class="muted">Несколько каналов: обнаружение или ручной ввод.</span></label>
     </fieldset>
     <fieldset id="setup-connection" class="plain-fieldset" data-setup-step="1" hidden disabled>
       <legend class="section-subtitle">Подключение к живому видео</legend>
@@ -16,19 +15,19 @@
         <label class="field">IP или имя устройства<input name="nvr_host" required maxlength="255" placeholder="192.168.1.100" spellcheck="false" autocomplete="off"></label>
         <label class="field">RTSP-порт<input name="rtsp_port" type="number" value="554" min="1" max="65535" step="1" required></label>
         <label class="field">Логин<input name="username" required maxlength="100" autocomplete="off"></label>
-        <label class="field">Пароль<input name="password" type="password" maxlength="255" autocomplete="new-password"></label>
+        <label class="field">Пароль<input name="password" type="password" maxlength="255" autocomplete="new-password" aria-describedby="setup-password-help"></label>
         <label class="field">Канал для проверки<input name="probe_channel" type="number" value="1" min="1" max="64" step="1" required></label>
         <label class="field">Поток для проверки<select name="probe_stream"><option value="main">Основной (main)</option><option value="sub">Дополнительный (sub)</option></select></label>
       </div>
       <p id="setup-password-help" class="muted field-help">Пароль хранится только на сервере и не возвращается в ответах.</p>
       <button id="setup-test" class="btn" type="button">Проверить живое видео</button>
       <p id="setup-live-result" class="form-status" role="status" aria-live="polite">Подключение ещё не проверено.</p>
-      <p class="muted small">Камеру можно сохранить офлайн и проверить позже. Проверка RTSP не включает учёт рабочего времени.</p>
+      <p class="muted small">Камеру можно сохранить офлайн и проверить позже.</p>
     </fieldset>
     <fieldset id="setup-channels" class="plain-fieldset" data-setup-step="2" hidden disabled>
       <legend class="section-subtitle">Каналы и названия</legend>
       <div id="setup-recorder-tools">
-        <p class="muted field-help">Для обнаружения каналов нужны HTTP-параметры и пароль, введённый на шаге «Подключение». Если устройство не разрешает чтение настроек через CGI, добавьте каналы вручную.</p>
+        <p class="muted field-help">Если обнаружение через CGI недоступно, добавьте каналы вручную.</p>
         <div class="setup-manual">
           <label class="field">Протокол<select name="http_scheme"><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
           <label class="field">HTTP-порт<input name="http_port" type="text" inputmode="numeric" value="80" maxlength="5"></label>
