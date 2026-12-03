@@ -1,4 +1,4 @@
-"""PresenceRecorder: segment joining, flushing, crossings, deleted rows, notifications.
+"""PresenceRecorder: segment joining, flushing, deleted rows, notifications.
 
 Run: .venv/Scripts/python.exe tests/test_presence_recorder.py
 All databases are temporary files.
@@ -19,7 +19,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.database import attendance_schema as schema
-from app.database.models import Camera, DoorCrossing, Employee, PresenceSegment
+from app.database.models import Camera, Employee, PresenceSegment
 from app.services.presence_recorder import PresenceRecorder
 
 TESTS = []
@@ -115,31 +115,16 @@ def two_cameras_make_two_segments_for_one_employee():
 
 
 @test
-def crossing_is_idempotent_by_source_key_and_survives_replay():
-    with database() as engine:
-        recorder = PresenceRecorder(engine, now=lambda: at(50))
-        for _ in range(2):
-            recorder.record_crossing(source_key="camera:1:s:g:7:0", camera_id=1, employee_id=1,
-                                     direction="EXIT", occurred_at=at(3))
-            recorder.flush()
-        (stored,) = rows(engine, DoorCrossing)
-        assert (stored.direction, stored.occurred_at, stored.recorded_at) == ("EXIT", at(3), at(50))
-        assert recorder.snapshot()["pending_crossings"] == 0
-
-
-@test
 def deleted_employee_or_camera_is_dropped_without_a_stuck_error():
     with database() as engine:
         recorder = PresenceRecorder(engine, now=lambda: at(5))
         recorder.observe(1, 99, "FACE", at(0))
         recorder.observe(77, 1, "FACE", at(0))
-        recorder.record_crossing(source_key="k", camera_id=1, employee_id=99, direction="ENTRY", occurred_at=at(0))
         recorder.observe(1, 2, "FACE", at(1))
         recorder.flush()
         assert [(s.employee_id, s.camera_id) for s in rows(engine, PresenceSegment)] == [(2, 1)]
-        assert not rows(engine, DoorCrossing)
         snapshot = recorder.snapshot()
-        assert snapshot["last_error"] is None and snapshot["pending_crossings"] == 0
+        assert snapshot["last_error"] is None
         assert not recorder.has_employee_work(99) and not recorder.has_camera_work(77)
 
 
@@ -203,23 +188,10 @@ def pending_work_is_visible_per_employee_and_camera():
         recorder = PresenceRecorder(engine, now=lambda: at(5))
         assert not recorder.has_employee_work(1) and not recorder.has_camera_work(1)
         recorder.observe(1, 1, "FACE", at(0))
-        recorder.record_crossing(source_key="k", camera_id=2, employee_id=2, direction="ENTRY", occurred_at=at(0))
+        recorder.observe(2, 2, "FACE", at(0))
         assert recorder.has_employee_work(1) and recorder.has_camera_work(1)
         assert recorder.has_employee_work(2) and recorder.has_camera_work(2)
         assert not recorder.has_employee_work(3)
-
-
-@test
-def crossing_queue_is_bounded_and_counts_drops():
-    with database() as engine:
-        recorder = PresenceRecorder(engine, now=lambda: at(5))
-        for index in range(1005):
-            recorder.record_crossing(source_key=f"k{index}", camera_id=1, employee_id=1,
-                                     direction="ENTRY", occurred_at=at(0))
-        snapshot = recorder.snapshot()
-        assert snapshot["pending_crossings"] == 1000 and snapshot["dropped_crossings"] == 5
-        recorder.flush()
-        assert len(rows(engine, DoorCrossing)) == 1000 and not rows(engine, DoorCrossing)[0].source_key == "k0"
 
 
 @test
@@ -227,17 +199,16 @@ def database_error_keeps_data_sets_last_error_and_recovers():
     with database() as engine:
         recorder = PresenceRecorder(engine, now=lambda: at(5))
         recorder.observe(1, 1, "FACE", at(0))
-        recorder.record_crossing(source_key="k", camera_id=1, employee_id=1, direction="EXIT", occurred_at=at(1))
         with patch("app.services.presence_recorder.immediate_session",
                    side_effect=OperationalError("x", {}, Exception("locked"))):
             recorder.flush()
             recorder.flush()
         snapshot = recorder.snapshot()
-        assert snapshot["last_error"] == "PERSISTENCE_ERROR" and snapshot["pending_crossings"] == 1
+        assert snapshot["last_error"] == "PERSISTENCE_ERROR"
         assert snapshot["open_segments"] == 1 and not rows(engine, PresenceSegment)
         recorder.flush()
         assert recorder.snapshot()["last_error"] is None
-        assert len(rows(engine, PresenceSegment)) == 1 and len(rows(engine, DoorCrossing)) == 1
+        assert len(rows(engine, PresenceSegment)) == 1
 
 
 @test
@@ -286,8 +257,6 @@ def failure_after_insert_or_at_commit_rolls_back_and_retries_without_lost_rows_o
             notifier = Notifier()
             recorder = PresenceRecorder(engine, notifier, now=lambda: at(5))
             recorder.observe(1, 1, "FACE", at(0))
-            recorder.record_crossing(source_key="rollback", camera_id=1, employee_id=1,
-                                     direction="ENTRY", occurred_at=at(1))
 
             def fail_after_insert(_connection, _cursor, statement, _parameters, _context, _many):
                 if statement.startswith("INSERT INTO attendance_presence_segments"):
@@ -302,13 +271,11 @@ def failure_after_insert_or_at_commit_rolls_back_and_retries_without_lost_rows_o
                 recorder.flush()
             finally:
                 event.remove(engine, failure_point, listener)
-            assert not rows(engine, PresenceSegment) and not rows(engine, DoorCrossing)
+            assert not rows(engine, PresenceSegment)
             assert notifier.sent == [] and recorder.snapshot()["last_error"] == "PERSISTENCE_ERROR"
             recorder.flush()
             (segment,) = rows(engine, PresenceSegment)
-            (crossing,) = rows(engine, DoorCrossing)
             assert (segment.started_at, segment.last_seen_at, segment.face_seen) == (at(0), at(0), True)
-            assert crossing.source_key == "rollback" and crossing.occurred_at == at(1)
             assert len(notifier.sent) == 1 and recorder.snapshot()["last_error"] is None
 
 

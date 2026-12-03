@@ -1,12 +1,11 @@
 """Work-time views built from one caller-owned SQLite read snapshot.
 
-Presence segments and door crossings are loaded once and fed to the pure
-`compute_day`; nothing here decides what counts as work time.
+Presence segments are loaded once and fed to the pure `compute_day`;
+nothing here decides what counts as work time.
 """
 import csv
 import io
 from collections import defaultdict
-from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
@@ -18,42 +17,31 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database.models import Camera, DoorCrossing, Employee, EmployeeWorkplace, PresenceSegment, Workplace
-from app.services.work_time import Crossing, DayResult, Mark, compute_day
+from app.database.models import Camera, Employee, EmployeeWorkplace, PresenceSegment, Workplace
+from app.services.work_time import DayResult, Mark, compute_day
 from app.time_utils import attendance_iso, day_bounds, local_date
 
 MAX_REPORT_DAYS = 366
 _RANGE_ERROR = "Укажите период от 1 до 366 дней"
 
 
-@dataclass
-class EmployeeInputs:
-    segments: list[Mark] = field(default_factory=list)
-    crossings: list[Crossing] = field(default_factory=list)
-
-
 def _inputs(db: Session, lower: datetime, upper: datetime, employee_id: int | None = None, *,
-            employee_ids: list[int] | None = None) -> dict[int, EmployeeInputs]:
-    """Everything overlapping [lower, upper), grouped by employee."""
-    result: dict[int, EmployeeInputs] = defaultdict(EmployeeInputs)
-
-    def scoped(query, model):
-        if employee_ids is not None:
-            return query.filter(model.employee_id.in_(employee_ids))
-        return query.filter(model.employee_id == employee_id) if employee_id is not None else query
-
-    for row in scoped(db.query(PresenceSegment), PresenceSegment).filter(
-            PresenceSegment.started_at < upper, PresenceSegment.last_seen_at >= lower):
-        result[row.employee_id].segments.append(
-            Mark(row.started_at, row.last_seen_at, bool(row.face_seen), "SEGMENT", row.camera_id))
-    for row in scoped(db.query(DoorCrossing), DoorCrossing).filter(
-            DoorCrossing.occurred_at >= lower, DoorCrossing.occurred_at < upper):
-        result[row.employee_id].crossings.append(Crossing(row.occurred_at, row.direction, row.camera_id))
+            employee_ids: list[int] | None = None) -> dict[int, list[Mark]]:
+    """Presence segments overlapping [lower, upper), grouped by employee."""
+    result: dict[int, list[Mark]] = defaultdict(list)
+    query = db.query(PresenceSegment).filter(
+        PresenceSegment.started_at < upper, PresenceSegment.last_seen_at >= lower)
+    if employee_ids is not None:
+        query = query.filter(PresenceSegment.employee_id.in_(employee_ids))
+    elif employee_id is not None:
+        query = query.filter(PresenceSegment.employee_id == employee_id)
+    for row in query:
+        result[row.employee_id].append(Mark(row.started_at, row.last_seen_at, bool(row.face_seen), row.camera_id))
     return result
 
 
-def _day(data: EmployeeInputs, lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
-    return compute_day(segments=data.segments, crossings=data.crossings, lower=lower, upper=upper, as_of=as_of)
+def _day(segments: list[Mark], lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
+    return compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of)
 
 
 def _ms(value: timedelta) -> int:
@@ -70,9 +58,7 @@ def _names(db: Session, ids) -> dict[int, str]:
 def _source(mark: Mark | None) -> str | None:
     if mark is None:
         return None
-    if mark.source == "SEGMENT":
-        return "FACE" if mark.face_seen else "REID"
-    return mark.source  # "DOOR"
+    return "FACE" if mark.face_seen else "REID"
 
 
 def active_view(db: Session, as_of: datetime) -> dict:
@@ -83,8 +69,8 @@ def active_view(db: Session, as_of: datetime) -> dict:
     cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
     threshold = as_of - timedelta(minutes=settings.attendance_live_gap_minutes)
     items = []
-    for employee_id, data in inputs.items():
-        result = _day(data, lower, upper, as_of)
+    for employee_id, segments in inputs.items():
+        result = _day(segments, lower, upper, as_of)
         if not result.sessions or result.sessions[-1].end < threshold:
             continue
         session, mark = result.sessions[-1], result.last_mark
@@ -139,10 +125,8 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
         day_lower, day_upper = day_bounds(day)
         if day_lower > as_of:
             break
-        for current, data in inputs.items():
-            overlapping = EmployeeInputs(
-                [m for m in data.segments if m.start < day_upper and m.end >= day_lower],
-                [c for c in data.crossings if day_lower <= c.at < day_upper])
+        for current, segments in inputs.items():
+            overlapping = [m for m in segments if m.start < day_upper and m.end >= day_lower]
             result = _day(overlapping, day_lower, day_upper, as_of)
             if result.first is None:
                 continue
@@ -151,7 +135,7 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
                 "worked_ms": _ms(result.worked), "first_seen_at": attendance_iso(result.first),
                 "last_seen_at": attendance_iso(result.last), "sessions": len(result.sessions),
                 "method": result.method,
-                "face_seen": any(m.face_seen for m in overlapping.segments),
+                "face_seen": any(m.face_seen for m in overlapping),
             })
             total = totals.setdefault(current, {"employee_id": current, "employee_name": names.get(current, ""),
                                                 "worked_ms": 0, "days": 0})
@@ -266,20 +250,14 @@ def timeline(db: Session, employee_id: int, day: date, as_of: datetime) -> dict:
         raise HTTPException(404, "Сотрудник не найден")
     lower, upper = day_bounds(day)
     cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
-    data = _inputs(db, lower, upper, employee_id).get(employee_id, EmployeeInputs())
-    result = _day(data, lower, upper, as_of)
-    segments = [{"camera_id": m.camera_id, "camera_name": cameras.get(m.camera_id),
-                 "started_at": attendance_iso(m.start), "last_seen_at": attendance_iso(m.end),
-                 "face_seen": m.face_seen}
-                for m in sorted(data.segments, key=lambda m: (m.start, m.end))]
-    crossings = [{"camera_id": c.camera_id, "camera_name": cameras.get(c.camera_id), "direction": c.direction,
-                  "occurred_at": attendance_iso(c.at)}
-                 for c in sorted(data.crossings, key=lambda c: c.at)]
+    segments = _inputs(db, lower, upper, employee_id).get(employee_id, [])
+    result = _day(segments, lower, upper, as_of)
     return {"date": day.isoformat(), "method": result.method, "worked_ms": _ms(result.worked),
             "sessions": [{"started_at": attendance_iso(s.start), "ended_at": attendance_iso(s.end)}
                          for s in result.sessions],
-            "segments": segments, "crossings": crossings,
-            "door_gaps": [{"started_at": attendance_iso(g.start), "ended_at": attendance_iso(g.end)}
-                          for g in result.door_gaps]}
+            "segments": [{"camera_id": m.camera_id, "camera_name": cameras.get(m.camera_id),
+                          "started_at": attendance_iso(m.start), "last_seen_at": attendance_iso(m.end),
+                          "face_seen": m.face_seen}
+                         for m in sorted(segments, key=lambda m: (m.start, m.end))]}
 
 

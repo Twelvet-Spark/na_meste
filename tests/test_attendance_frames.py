@@ -275,7 +275,7 @@ class FrameReader:
 
 
 
-def run_worker(stages, *, attendance=False, on_stage=None):
+def run_worker(stages, *, on_stage=None):
     clock = [100.0]
     service = RecognitionService(PersonDetector(), NoFaces(), EmbeddingStore("a" * 64), min_hits=1)
     outcomes = []
@@ -288,14 +288,6 @@ def run_worker(stages, *, attendance=False, on_stage=None):
 
     state = DetectionState()
     with database() as db:
-        if attendance:
-            config = db.get(AttendanceCamera, 1)
-            config.role, config.enabled = "ENTRY", True
-            config.line_start, config.line_end, config.inside_point = [0., .5], [1., .5], [.5, .8]
-            config.door_kind, config.door_top = "DOOR", [[0., .1], [1., .1]]
-            config.reference_width, config.reference_height = 320, 240
-            db.commit()
-
         def advance(index):
             if on_stage is not None:
                 on_stage(index, db)
@@ -338,17 +330,6 @@ def test_tracker_receives_each_packets_receipt_monotonic_not_loop_time():
 
 
 @test
-def test_door_continuity_gap_resets_same_stream_generation_and_detection_state():
-    _service, _state, outcomes = run_worker([
-        (FrameReader("a", 1, 100.0), 100.0),
-        (FrameReader("a", 2, 100.8), 100.8),
-    ], attendance=True)
-    assert len(outcomes) == 2
-    assert outcomes[0].tracking_generation != outcomes[1].tracking_generation
-    assert outcomes[1].detections[0].track_id == 1
-
-
-@test
 def test_source_revision_change_resets_even_if_stream_uuid_did_not_change():
     def change(index, db):
         if index == 1:
@@ -373,51 +354,12 @@ def test_disabled_camera_immediately_drops_cached_detections():
 
 
 @test
-def test_calibration_change_resets_identity_on_same_stream():
-    def change(index, db):
-        if index == 1:
-            db.get(AttendanceCamera, 1).revision += 1
-            db.commit()
-
-    _service, _state, outcomes = run_worker([
-        (FrameReader("a", 1, 100.0), 100.0),
-        (FrameReader("a", 2, 100.1), 100.1),
-    ], attendance=True, on_stage=change)
-    assert len(outcomes) == 2
-    assert outcomes[0].tracking_generation != outcomes[1].tracking_generation
-
-
-@test
-def test_stale_attendance_packet_is_rejected_and_old_detections_are_removed():
-    _service, state, outcomes = run_worker([
-        (FrameReader("a", 1, 100.0), 100.0),
-        (FrameReader("a", 2, 100.1), 101.101),
-    ], attendance=True)
-    assert len(outcomes) == 1 and state.camera(1) is None
-
-
-@test
 def test_packet_cannot_override_committed_source_revision():
     _service, state, outcomes = run_worker([
         (FrameReader("a", 1, 100.0), 100.0),
         (FrameReader("a", 2, 100.1, revision=2), 100.1),
-    ], attendance=True)
+    ])
     assert len(outcomes) == 1 and state.camera(1) is None
-
-
-@test
-def test_disabling_attendance_calibration_immediately_clears_identity():
-    def change(index, db):
-        if index == 1:
-            db.get(AttendanceCamera, 1).enabled = False
-            db.commit()
-
-    _service, state, outcomes = run_worker([
-        (FrameReader("a", 1, 100.0), 100.0),
-        (FrameReader("a", 2, 100.1), 100.1),
-    ], attendance=True, on_stage=change)
-    assert len(outcomes) == 2 and state.camera(1) is not None
-    assert outcomes[0].tracking_generation != outcomes[1].tracking_generation
 
 
 @test

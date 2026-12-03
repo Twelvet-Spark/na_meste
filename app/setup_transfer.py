@@ -2,6 +2,7 @@
 import base64
 import binascii
 import json
+import math
 import os
 from uuid import UUID
 from datetime import datetime
@@ -10,11 +11,10 @@ from typing import Annotated, Literal
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
-from app.ai.doorway import DoorwayCalibration
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.rtsp.dahua import normalize_host
-from app.scene_geometry import validate_door, validate_geometry
+from app.scene_geometry import validate_door_quad, validate_geometry
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_BODY_BYTES = MAX_FILE_BYTES + 16 * 1024
@@ -78,33 +78,44 @@ class ArchiveRecord(Record):
     utc_offset_minutes: int = Field(ge=-720, le=840)
 
 
+def _validate_legacy_threshold(line_start, line_end, inside_point):
+    # Preserve validation of saved calibrations without importing live AI.
+    ax, ay = line_start
+    bx, by = line_end
+    length = math.hypot(bx - ax, by - ay)
+    if length < .05 - 1e-12:
+        raise ValueError("Gate endpoints must be at least .05 apart")
+    nx, ny = -(by - ay) / length, (bx - ax) / length
+    distance = (inside_point[0] - ax) * nx + (inside_point[1] - ay) * ny
+    if abs(distance) < .05 - 1e-12:
+        raise ValueError("Interior must be at least .05 from the gate")
+
+
 class LegacyCalibrationRecord(Record):
     camera_id: ID
     role: Literal["ENTRY", "EXIT"] | None
-    line_start: list[float] | None
-    line_end: list[float] | None
-    inside_point: list[float] | None
+    line_start: Point | None
+    line_end: Point | None
+    inside_point: Point | None
     reference_width: int | None = Field(gt=0)
     reference_height: int | None = Field(gt=0)
 
     @model_validator(mode="after")
     def geometry(self):
-        points = (self.line_start, self.line_end, self.inside_point)
-        values = (*points, self.reference_width, self.reference_height)
+        values = (self.line_start, self.line_end, self.inside_point, self.reference_width, self.reference_height)
         if any(v is not None for v in values):
             if any(v is None for v in values):
                 raise ValueError("incomplete geometry")
-            DoorwayCalibration(self.camera_id, self.role or "ENTRY", 0, 1,
-                               *points, self.reference_width, self.reference_height)
+            _validate_legacy_threshold(self.line_start, self.line_end, self.inside_point)
         return self
 
 
 class CalibrationRecord(Record):
     camera_id: ID
     role: Literal["ENTRY", "EXIT", "BOTH"] | None
-    line_start: list[float] | None
-    line_end: list[float] | None
-    inside_point: list[float] | None
+    line_start: Point | None
+    line_end: Point | None
+    inside_point: Point | None
     door_kind: Literal["DOOR", "PASSAGE"] | None
     door_top: Annotated[list[Point], Field(min_length=2, max_length=2)] | None
     reference_width: int | None = Field(gt=0)
@@ -112,14 +123,13 @@ class CalibrationRecord(Record):
 
     @model_validator(mode="after")
     def geometry(self):
-        points = (self.line_start, self.line_end, self.inside_point)
-        values = (*points, self.door_kind, self.door_top, self.reference_width, self.reference_height)
+        values = (self.line_start, self.line_end, self.inside_point, self.door_kind, self.door_top,
+                  self.reference_width, self.reference_height)
         if any(v is not None for v in values):
             if any(v is None for v in values):
                 raise ValueError("incomplete geometry")
-            DoorwayCalibration(self.camera_id, self.role or "ENTRY", 0, 1,
-                               *points, self.reference_width, self.reference_height)
-            validate_door(self.line_start, self.line_end, self.door_top)
+            _validate_legacy_threshold(self.line_start, self.line_end, self.inside_point)
+            validate_door_quad([self.line_start, self.line_end, self.door_top[1], self.door_top[0]], "Door")
         return self
 
 

@@ -699,7 +699,7 @@ def test_archive_edit_cas_is_separate_from_live_source_invalidation():
         client.json("PUT", f"/api/cameras/{camera_id}", {"password": "new-secret", "channel": 2})
         with Session(engine) as db:
             config = db.get(AttendanceCamera, camera_id)
-            assert (config.source_revision, config.revision, config.enabled) == (2, 1, False)
+            assert config.source_revision == 2
         assert manager.synced[-1][0].source_revision == 2
 
 

@@ -422,7 +422,6 @@ def api_camera_detections(
         manager = getattr(request.app.state, "manager", None)
         reader = manager.get(camera_id) if manager is not None else None
         packet = reader.buffer.latest() if reader is not None else None
-        configuration = db.get(AttendanceCamera, camera_id)
         runtime = db.get(AttendanceRuntime, 1)
         if (data is not None and (not source.enabled or packet is None
                 or not reader.is_alive() or reader.status() is not CameraStatus.ONLINE
@@ -430,9 +429,7 @@ def api_camera_detections(
                 or packet.source_revision != source.source_revision
                 or data.get("stream_id") != packet.stream_id)):
             data = None
-        if (data is not None and (configuration is None or runtime is None
-                or data.get("calibration_revision") != configuration.revision
-                or data.get("gallery_revision") != runtime.gallery_revision)):
+        if data is not None and (runtime is None or data.get("gallery_revision") != runtime.gallery_revision):
             data = None
         if data is not None:
             profile = db.get(CameraProfile, camera_id)

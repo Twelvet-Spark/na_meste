@@ -16,8 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 
 from app.scene_geometry import (
-    GeometryError, build_metric_transform, point_in_polygon, rectified_size,
-    validate_door_quad, validate_geometry,
+    GeometryError, point_in_polygon, validate_geometry,
 )
 
 TESTS = []
@@ -148,19 +147,11 @@ def test_ids_are_unique_across_objects_and_doors():
 
 
 @test
-def test_ordered_perspective_rectangle_maps_to_measured_metres():
+def test_valid_metric_geometry_keeps_corner_order_and_dimensions():
     value = geometry(metric=True)
     value['metric']['corners'] = [[.2, .2], [.8, .2], [1, .8], [0, .8]]
     saved = validate_geometry(value)
-    transform = build_metric_transform(saved)
-    # Hand-derived trapezoid: halfway down the metric depth projects to y=.425.
-    np.testing.assert_allclose(transform.to_metres([[.5, .425]]), [[2, 1.5]], atol=1e-5)
-    np.testing.assert_allclose(transform.to_image([[2, 1.5]]), [[.5, .425]], atol=1e-5)
-    np.testing.assert_allclose(transform.to_metres(value['metric']['corners']),
-                               [[0, 0], [4, 0], [4, 3], [0, 3]], atol=1e-5)
-    assert np.max(np.abs(transform.image_to_metres)) == 1
-    assert not transform.image_to_metres.flags.writeable
-    assert build_metric_transform(geometry()) is None
+    assert saved['metric'] == value['metric']
 
 
 @test
@@ -211,22 +202,6 @@ def test_normalized_condition_and_inverse_roundtrip_are_enforced():
     value['metric']['width_m'] = 1000
     value['metric']['depth_m'] = 1e-12
     rejects(value)
-
-
-@test
-def test_rectification_is_pixel_bounded_not_allocated_from_metres():
-    for width, depth in ((1000, 1000), (1000, .001), (.001, 1000), (4, 3)):
-        w, h = rectified_size(width, depth)
-        assert 1 <= w <= 1280 and 1 <= h <= 1280 and w * h <= 1_700_000
-    assert rectified_size(4, 3) == (1280, 960)
-    assert rectified_size(1000, 1000) == (1280, 1280)
-    value = geometry(metric=True)
-    value['metric']['width_m'] = 1000
-    transform = build_metric_transform(validate_geometry(value))
-    frame = np.zeros((120, 160, 3), np.uint8)
-    output = transform.rectify(frame, value['floor'])
-    assert max(output.shape[:2]) <= 1280 and output.shape[0] * output.shape[1] <= 1_700_000
-    assert frame.shape == (120, 160, 3)
 
 
 if __name__ == '__main__':

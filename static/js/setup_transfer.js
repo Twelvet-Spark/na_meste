@@ -34,10 +34,10 @@
     TRANSFER_LEGACY_REMEDIATION: 'Есть старые карточки с неполными именами или набором фото вне 1–15. Они сохранятся для исправления.',
     TRANSFER_MISSING_THUMBNAILS: 'У части образцов нет миниатюр. Неподтверждённые старые векторы сохранятся, но не участвуют в распознавании.',
     TRANSFER_FACES_NEED_REENROLLMENT: 'Есть непригодные для текущей модели образцы. После импорта замените их новыми фотографиями; исходные фото не хранятся.',
-    TRANSFER_SCENES_NEED_REVIEW: 'Сцены импортируются как устаревшие. Проверьте геометрию на новом снимке и сохраните её явно.',
+    TRANSFER_SCENES_NEED_REVIEW: 'Сохранённая геометрия камер переносится, но не используется.',
     TRANSFER_RESTART_FOR_GALLERY: 'Данные сохранены, но галерея не обновилась. Требуется обычный перезапуск.',
   };
-  const labels = { cameras: 'Камеры', workplaces: 'Рабочие места', employees: 'Сотрудники', faces: 'Сохранённые образцы лиц', assignments: 'Назначения рабочих мест', scenes: 'Сцены камер' };
+  const labels = { cameras: 'Камеры', workplaces: 'Рабочие места', employees: 'Сотрудники', faces: 'Сохранённые образцы лиц', assignments: 'Назначения рабочих мест', scenes: 'Сохранённая геометрия камер' };
   let preview = null, requestId = null, busy = false, attempted = false;
   const urls = new Set();
   const explain = (error) => errors[error.detail] || 'Соединение прервано или ответ не получен. Если импорт уже был отправлен, повторите его без смены файла и пароля: повтор не создаст дубликаты.';
@@ -133,7 +133,6 @@
         ...Object.entries(labels).map(([key, label]) => `${label}: ${result.counts[key]}`),
         `Перекодировано миниатюр: ${result.faces_reencoded}`,
         `Нужно заменить образцов: ${result.faces_need_reenrollment}`,
-        `Сцен для проверки: ${result.scenes_need_review}`,
       ]);
       list($('transfer-warnings'), result.warnings.map((code) => warnings[code]).filter(Boolean));
       $('transfer-preview').hidden = false;

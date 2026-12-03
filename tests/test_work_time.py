@@ -1,4 +1,4 @@
-"""Pure per-day work-time computation: bridging, door gaps, day clipping.
+"""Pure per-day work-time computation: segment union, bridging, day clipping.
 
 Run: .venv/Scripts/python.exe tests/test_work_time.py
 """
@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.services.work_time import Crossing, Mark, Span, compute_day
+from app.services.work_time import Mark, Span, compute_day
 
 TESTS = []
 LOWER = datetime(2026, 3, 10)
@@ -28,16 +28,15 @@ def at(hours, minutes=0):
 
 
 def seg(start, end, *, face=True, camera=1):
-    return Mark(start, end, face, "SEGMENT", camera)
+    return Mark(start, end, face, camera)
 
 
 def ms(delta):
     return int(delta.total_seconds() * 1000)
 
 
-def day(*, segments=(), crossings=(), as_of=None):
-    return compute_day(segments=list(segments), crossings=list(crossings),
-                       lower=LOWER, upper=UPPER, as_of=as_of or UPPER)
+def day(*, segments=(), as_of=None):
+    return compute_day(segments=list(segments), lower=LOWER, upper=UPPER, as_of=as_of or UPPER)
 
 
 MORNING_AND_AFTERNOON = [seg(at(9), at(12)), seg(at(15), at(18))]
@@ -74,31 +73,10 @@ def gap_exactly_at_the_bridge_is_bridged():
 
 
 @test
-def exit_entry_pair_removes_its_gap_in_live_and_final():
-    # 09:00-15:00 span with a 20 minute door gap inside: 6 h minus 20 min.
-    segments = [seg(at(9), at(11, 40)), seg(at(12), at(15))]
-    crossings = [Crossing(at(11, 40), "EXIT", 7), Crossing(at(12), "ENTRY", 7)]
-    for as_of in (UPPER, at(16)):
-        result = day(segments=segments, crossings=crossings, as_of=as_of)
-        assert ms(result.worked) == 21600000 - 1200000, result
-        assert result.door_gaps == (Span(at(11, 40), at(12)),)
-        assert len(result.sessions) == 2
-
-
-@test
-def door_crossing_within_snap_window_of_a_sighting_still_closes_the_gap():
-    segments = [seg(at(9), at(11, 40)), seg(at(12), at(15))]
-    crossings = [Crossing(at(11, 40) + timedelta(seconds=20), "EXIT", 7),
-                 Crossing(at(12) - timedelta(seconds=20), "ENTRY", 7)]
-    result = day(segments=segments, crossings=crossings)
-    assert len(result.door_gaps) == 1 and len(result.sessions) == 2
-
-
-@test
-def exit_followed_by_a_sighting_inside_without_entry_is_bridged():
-    segments = [seg(at(9), at(10)), seg(at(10, 10), at(11))]
-    result = day(segments=segments, crossings=[Crossing(at(10), "EXIT", 7)], as_of=at(12))
-    assert len(result.sessions) == 1 and ms(result.worked) == ms(2 * H) and not result.door_gaps
+def overlapping_segments_from_several_cameras_are_one_union():
+    segments = [seg(at(9), at(11), camera=1), seg(at(10), at(12), camera=2), seg(at(9, 30), at(10, 30), camera=3)]
+    result = day(segments=segments, as_of=at(13))
+    assert result.sessions == (Span(at(9), at(12)),) and ms(result.worked) == ms(3 * H)
 
 
 @test
@@ -106,8 +84,8 @@ def local_midnight_splits_a_segment_between_days():
     crossing_midnight = [seg(at(22), at(26))]
     today = day(segments=crossing_midnight)
     assert ms(today.worked) == ms(2 * H) and today.last == UPPER
-    next_day = compute_day(segments=crossing_midnight, crossings=[],
-                           lower=UPPER, upper=UPPER + timedelta(days=1), as_of=UPPER + timedelta(days=2))
+    next_day = compute_day(segments=crossing_midnight, lower=UPPER, upper=UPPER + timedelta(days=1),
+                           as_of=UPPER + timedelta(days=2))
     assert ms(next_day.worked) == ms(2 * H) and next_day.first == UPPER
 
 
@@ -130,14 +108,14 @@ def empty_input_is_an_empty_result():
 def single_sighting_is_presence_without_duration():
     result = day(segments=[seg(at(9), at(9))], as_of=at(9, 5))
     assert result.worked == timedelta(0) and result.sessions == (Span(at(9), at(9)),)
-    assert result.last_mark.source == "SEGMENT"
+    assert result.last_mark.camera_id == 1
 
 
 @test
-def last_mark_prefers_a_sighting_over_a_door_mark_at_the_same_instant():
-    result = day(segments=[seg(at(9), at(10), face=False)], crossings=[Crossing(at(10), "EXIT", 7)],
-                 as_of=at(10, 1))
-    assert result.last_mark.source == "SEGMENT" and result.last_mark.face_seen is False
+def last_mark_is_the_segment_that_ended_last():
+    result = day(segments=[seg(at(9), at(10), face=True, camera=1), seg(at(9, 30), at(10, 20), face=False, camera=2)],
+                 as_of=at(10, 30))
+    assert result.last_mark.camera_id == 2 and result.last_mark.face_seen is False
 
 
 if __name__ == "__main__":

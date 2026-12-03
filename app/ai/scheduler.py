@@ -15,18 +15,15 @@ class DeadlineScheduler:
         for camera_id in included:
             self.deadlines.setdefault(camera_id, now)
 
-    def select(self, camera_ids, now: float, *, attendance_ids=()) -> list[int]:
+    def select(self, camera_ids, now: float) -> list[int]:
         ids = sorted(set(camera_ids))
         if not ids:
             return []
         offset = bisect_right(ids, self._last_tie) % len(ids)
         rotation = ids[offset:] + ids[:offset]
         rank = {camera_id: index for index, camera_id in enumerate(rotation)}
-        attendance = set(attendance_ids)
         due = [camera_id for camera_id in ids if self.deadlines[camera_id] <= now + 1e-9]
-        # Higher-rate attendance deadlines win equal-time ties; rotating every
-        # camera first can push their completion into the next 100ms slot.
-        due.sort(key=lambda camera_id: (self.deadlines[camera_id], camera_id not in attendance, rank[camera_id]))
+        due.sort(key=lambda camera_id: (self.deadlines[camera_id], rank[camera_id]))
         selected = due[:self.batch_size]
         if selected:
             self._last_tie = selected[-1]

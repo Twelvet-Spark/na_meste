@@ -95,7 +95,7 @@ class ProductionReplayTests(unittest.TestCase):
                 self.assertEqual(employee_subjects, {employee.id: "operator-verified-alice"})
                 self.assertEqual(db.query(FaceModelMetadata).one().model_id, Faces.model_id)
             spec = runner.ReplaySpec(1, clip, runner.ClipProbe(200, 200, 15., 20., "fixture"),
-                                     0., "labeled-stream", False, 5.)
+                                     0., "labeled-stream", 5.)
             annotations = runner.AnnotationSamples([spec])
             manager = runner.ReplayManager([spec], "unused-native-decoder", annotations)
             cleanup.callback(manager.jpeg_cache.clear)
@@ -104,11 +104,11 @@ class ProductionReplayTests(unittest.TestCase):
             with sessions() as db:
                 store.refresh(db)
             service = RecognitionService(Detector(), Faces(), store, retry_interval=.5, min_confirmations=3)
-            metrics = {1: runner.CameraMeasurements(1, 5., False)}
+            metrics = {1: runner.CameraMeasurements(1, 5.)}
             accounting = runner.ProductionAccounting(metrics, annotations, manager)
             accounting.identity_evaluator = runner.IdentityEvaluator(
                 [spec], manifest.identity_labels, employee_subjects, service.faces,
-                ordinary_interval=.5, attendance_interval=.25)
+                ordinary_interval=.5)
             journal = HumanJournal(engine)
             cleanup.callback(journal.close)
             state = DetectionState()
@@ -165,7 +165,7 @@ class ProductionReplayTests(unittest.TestCase):
         annotations = runner.AnnotationSamples(specs)
         manager = runner.ReplayManager(specs, "unused-decode-boundary", annotations)
         runner.configure_replay_cameras(engine, specs)
-        metrics = {spec.camera_id: runner.CameraMeasurements(spec.camera_id, spec.target_fps, spec.attendance) for spec in specs}
+        metrics = {spec.camera_id: runner.CameraMeasurements(spec.camera_id, spec.target_fps) for spec in specs}
         accounting = runner.ProductionAccounting(metrics, annotations, manager)
         service = RecognitionService(Detector(), None, None)
         state = DetectionState()

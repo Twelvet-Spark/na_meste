@@ -1,8 +1,7 @@
 """Single-owner batched person tracking and native, revision-bound face evidence.
 
-Receipt timestamps describe server receipt, not camera exposure. Attendance proof
-is short lived; ordinary identity uses independent retry, quality and vote policy.
-Neither predicted positions nor replayed packets are new human observations.
+Receipt timestamps describe server receipt, not camera exposure. Neither
+predicted positions nor replayed packets are new human observations.
 """
 from __future__ import annotations
 
@@ -31,7 +30,6 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 logger = logging.getLogger("app.ai.service")
-_CONFIRMATION_MAX_AGE = 0.75
 _FACE_BATCH_LIMIT = 16
 
 
@@ -39,7 +37,6 @@ _FACE_BATCH_LIMIT = 16
 class RecognitionInput:
     camera_id: int
     packet: FramePacket
-    attendance: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +101,6 @@ class _FaceRun:
     votes: list[tuple[int, float, datetime]] = field(default_factory=list)
     last_attempt: float = float("-inf")
     confirmed_at: float | None = None
-    attendance: bool = False
     last_served: int = 0
     reason_codes: tuple[str, ...] = ()
 
@@ -289,13 +285,6 @@ class RecognitionService:
                 tracking_ms += (time.perf_counter() - tracking_started) * 1000.
                 unavailable = self._identity_unavailable()
                 for track in current.tracks:
-                    run = self._face_runs.get((camera_id, track.track_id))
-                    if run is not None and run.attendance != item.attendance:
-                        # Attendance votes must never borrow an ordinary confirmation.
-                        self._clear_run(track, run)
-                        self._face_runs.pop((camera_id, track.track_id))
-                    if item.attendance:
-                        self._expire_confirmation(camera_id, track, packet.received_mono)
                     if unavailable is not None:
                         track.clear_identity()
                         self._face_runs.pop((camera_id, track.track_id), None)
@@ -305,12 +294,8 @@ class RecognitionService:
                         continue
                     if track.hits < self.min_hits:
                         continue
-                    run = self._face_runs.setdefault(
-                        (camera_id, track.track_id), _FaceRun(attendance=item.attendance),
-                    )
-                    interval = (settings.attendance_face_interval if item.attendance else
-                                self.live_face_recheck_interval if track.employee_id is not None
-                                else self.retry_interval)
+                    run = self._face_runs.setdefault((camera_id, track.track_id), _FaceRun())
+                    interval = self.live_face_recheck_interval if track.employee_id is not None else self.retry_interval
                     if packet.received_mono - run.last_attempt >= interval:
                         face_detection_started = time.perf_counter()
                         try:
@@ -392,11 +377,6 @@ class RecognitionService:
                     }
                 for track in current.tracks:
                     run = self._face_runs.get((item.camera_id, track.track_id))
-                    if run is not None and run.attendance != item.attendance:
-                        self._clear_run(track, run)
-                        self._face_runs.pop((item.camera_id, track.track_id))
-                    if item.attendance:
-                        self._expire_confirmation(item.camera_id, track, item.packet.received_mono)
                     if self._identity_unavailable() is not None:
                         track.clear_identity()
                     result = self._to_result(
@@ -432,9 +412,7 @@ class RecognitionService:
         reasons = ("FACE_MODEL_UNAVAILABLE",)
         item, packet = current.input, current.input.packet
         for track in current.tracks:
-            run = self._face_runs.setdefault(
-                (item.camera_id, track.track_id), _FaceRun(attendance=item.attendance),
-            )
+            run = self._face_runs.setdefault((item.camera_id, track.track_id), _FaceRun())
             self._clear_run(track, run)
             run.reason_codes = reasons
             current.reasons[track.track_id] = reasons
@@ -443,7 +421,7 @@ class RecognitionService:
             if attempted:
                 run.last_attempt = track.last_recog_attempt = packet.received_mono
             # This is explicit unavailable evidence, not a face observation or a
-            # negative gallery match. Doorway must not reuse pre-failure votes.
+            # negative gallery match.
             current.evidence[track.track_id] = FaceEvidence(
                 frame_seq=packet.seq, received_at=packet.received_at,
                 received_mono=packet.received_mono, candidate_employee_id=None,
@@ -478,23 +456,18 @@ class RecognitionService:
                 self._face_runs[(camera_id, work.track_id)].last_served, work.track_id,
             ))
         selected: list[_FaceWork] = []
-        for attendance in (True, False):
-            cameras = sorted(
-                (camera_id for camera_id, group in groups.items()
-                 if group[0].input.attendance == attendance),
-                key=lambda camera_id: (self._face_camera_served.get(camera_id, 0), camera_id),
-            )
-            rank = 0
-            while cameras and len(selected) < _FACE_BATCH_LIMIT:
-                remaining = []
-                for camera_id in cameras:
-                    if len(selected) == _FACE_BATCH_LIMIT:
-                        break
-                    selected.append(groups[camera_id][rank])
-                    if len(groups[camera_id]) > rank + 1:
-                        remaining.append(camera_id)
-                cameras = remaining
-                rank += 1
+        cameras = sorted(groups, key=lambda camera_id: (self._face_camera_served.get(camera_id, 0), camera_id))
+        rank = 0
+        while cameras and len(selected) < _FACE_BATCH_LIMIT:
+            remaining = []
+            for camera_id in cameras:
+                if len(selected) == _FACE_BATCH_LIMIT:
+                    break
+                selected.append(groups[camera_id][rank])
+                if len(groups[camera_id]) > rank + 1:
+                    remaining.append(camera_id)
+            cameras = remaining
+            rank += 1
         selected_keys = {(work.input.camera_id, work.track_id) for work in selected}
         deferred = [work for work in eligible
                     if (work.input.camera_id, work.track_id) not in selected_keys]
@@ -529,18 +502,6 @@ class RecognitionService:
                         run.reason_codes = ("GALLERY_CHANGED",)
             self._store_revision = revision
 
-    def _expire_confirmation(self, camera_id: int, track: Track, now: float) -> None:
-        run = self._face_runs.get((camera_id, track.track_id))
-        if run is None:
-            return
-        if (track.employee_id is not None and
-                (not run.votes or now - run.votes[-1][1] > _CONFIRMATION_MAX_AGE)):
-            self._clear_run(track, run)
-        else:
-            run.votes[:] = [vote for vote in run.votes
-                            if now - vote[1] <= settings.attendance_face_window]
-            track.candidate_count = len(run.votes)
-
     @staticmethod
     def _clear_run(track: Track, run: _FaceRun) -> None:
         track.clear_identity()
@@ -553,7 +514,7 @@ class RecognitionService:
         frame = item.packet.frame
         head = self._head_region(track.bbox, frame.shape[1], frame.shape[0])
         hx1, hy1, hx2, hy2 = head
-        det_floor = settings.attendance_face_det_score if item.attendance else .8
+        det_floor = .8
         faces = (self.faces.detect_faces(frame[hy1:hy2, hx1:hx2], retry_below=det_floor)
                  if hx2 - hx1 >= 40 and hy2 - hy1 >= 40 else [])
         quality = FaceQuality(0., 0., None, False)
@@ -595,16 +556,13 @@ class RecognitionService:
                 reasons.append("FACE_MODEL_MISMATCH")
             reasons.extend(quality_reasons(
                 quality,
-                min_size=(settings.attendance_face_min_size if item.attendance else
-                          self.live_face_min_size),
+                min_size=self.live_face_min_size,
                 det_score=det_floor,
-                blur_min=settings.attendance_face_blur_min if item.attendance else 20.,
+                blur_min=20.,
             ))
             if not reasons:
                 aligned = face.aligned
                 jpeg = encode_evidence(before=None, after=None, face=aligned).face_jpeg
-                if jpeg is None and item.attendance:
-                    reasons.append("EVIDENCE_UNAVAILABLE")
         if track.association_uncertain:
             reasons.append("ASSOCIATION_UNCERTAIN")
         return _FaceWork(item, generation, track.track_id, revision, quality, bbox,
@@ -620,7 +578,7 @@ class RecognitionService:
         track = next((track for track in self._trackers[camera_id].tracks
                       if track.track_id == work.track_id and track.state == "tracked"), None)
         run = self._face_runs.get((camera_id, work.track_id))
-        if track is None or run is None or run.attendance != item.attendance:
+        if track is None or run is None:
             return None
         reasons = list(work.reasons)
         self._invalidate_gallery()
@@ -638,11 +596,9 @@ class RecognitionService:
                 match = self.store.match(embedding)
                 candidate_name = self.store.employee_name(match.employee_id)
                 runner_name = self.store.employee_name(match.runner_up_employee_id)
-                threshold = settings.attendance_face_threshold if item.attendance else self.min_confidence
-                margin = settings.attendance_face_margin if item.attendance else self.live_face_margin
-                if match.employee_id is None or match.score < threshold:
+                if match.employee_id is None or match.score < self.min_confidence:
                     reasons.append("LOW_FACE_SCORE")
-                if match.margin < margin:
+                if match.margin < self.live_face_margin:
                     reasons.append("AMBIGUOUS_FACE")
                 if (match.store_revision != work.store_revision
                         or match.store_revision != self.store.revision
@@ -670,14 +626,12 @@ class RecognitionService:
             if run.candidate_id != match.employee_id:
                 self._clear_run(track, run)
                 run.candidate_id = match.employee_id
-            window = settings.attendance_face_window if item.attendance else self.live_face_window
-            run.votes[:] = [vote for vote in run.votes if now - vote[1] <= window]
+            run.votes[:] = [vote for vote in run.votes if now - vote[1] <= self.live_face_window]
             if all(vote[0] != packet.seq for vote in run.votes):
                 run.votes.append((packet.seq, now, packet.received_at))
-            needed = settings.attendance_face_confirmations if item.attendance else self.min_confirmations
-            run.votes[:] = run.votes[-needed:]
+            run.votes[:] = run.votes[-self.min_confirmations:]
             track.candidate_id, track.candidate_count = run.candidate_id, len(run.votes)
-            if len(run.votes) >= needed:
+            if len(run.votes) >= self.min_confirmations:
                 track.employee_id = match.employee_id
                 track.employee_conf = match.score
                 track.best_unknown_sim = None
@@ -687,7 +641,7 @@ class RecognitionService:
                     logger.info("Camera %d: employee=%d similarity=%.3f revision=%d",
                                 camera_id, track.employee_id, match.score, match.store_revision)
             elif track.employee_id is not None:
-                # A positive ordinary recheck maintains the same confirmed owner;
+                # A positive recheck maintains the same confirmed owner;
                 # contradictory/negative evidence takes the clear-run path above.
                 track.employee_conf = match.score
             else:

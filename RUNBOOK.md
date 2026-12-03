@@ -37,7 +37,7 @@ Models are separate assets, not included in Git or setup transfer:
 | `person` | Full D-FINE-S COCO detector. Missing/invalid component is a visible analysis outage. |
 | `face_detection` / `face_recognition` | YuNet / AuraFace. Unavailable models or gallery do not suppress anonymous person tracking. |
 | Runtime face-session failure | `FACE_MODEL_UNAVAILABLE`: real person observations and generation-bound journal visits continue anonymously. Stale face votes/confirmations are cleared; retries keep the existing face cadence and recovery requires new evidence. No attendance credit is granted from failed face work. A person-detector failure still resets analysis continuity and uses the existing outage backoff. |
-| `scene` | Optional CPU-only outline assistance. A `body` (OSNet) entry in an already installed bundle is ignored: it is not hashed or loaded. |
+| `body`, `scene`, `scene_detector` | Retired at runtime. Declared entries remain compatible; the application neither hashes their files nor loads their models. |
 
 The model preparer pins sources and hashes, retains notices, checks graphs and real inference, and publishes only after validation. Upstream license grants do not independently guarantee training-data rights. Run **one server process**, no reload/multiple uvicorn workers: readers, tracks and queues are process-local. `AI_ENABLED=false` disables live inference, not the separate enrollment engine. No runtime path downloads models.
 
@@ -67,7 +67,7 @@ rtsp://USER:ENCODED_PASSWORD@HOST:PORT/cam/realmonitor?channel=1&subtype=1
 
 CGI title discovery, live RTSP, archive search and archive playback are separate capabilities. HTTPS certificates are verified; redirects/system proxies are not used for CGI. Real compatibility depends on device/firmware and permissions, not merely a successful protocol fixture or title lookup.
 
-Changing host, RTSP port, credentials, channel or stream invalidates the door-gate calibration and stops active recording; redraw the gate. Archive-only HTTP/offset changes do not rewrite attendance/history. Cameras with history cannot be deleted: disable them.
+Changing host, RTSP port, credentials, channel or stream stops active recording. Archive-only HTTP/offset changes do not rewrite attendance/history. Cameras with history cannot be deleted: disable them.
 
 ## 3. Employees and workplaces
 
@@ -85,25 +85,21 @@ Workplaces are optional labels, not schedules, time zones, geofences or attendan
 
 ## 4. Attendance versus observation archives
 
-**Current accounting** is `/presence` (**Рабочее время**) and `/api/attendance/*`. Enable **Учёт времени** on each participating camera (this also enables AI; turning AI off turns time tracking off). New cameras start with time tracking off. Zone does not restrict accounting. Door gates are optional and do not require commissioning or CUDA admission.
+**Current accounting** is `/presence` (**Рабочее время**) and `/api/attendance/*`. Enable **Учёт времени** on each participating camera (this also enables AI; turning AI off turns time tracking off). New cameras start with time tracking off. Zone does not restrict accounting.
 
-Continuous employee sightings no more than 60 seconds apart form a per-camera segment. Today's **LIVE** calculation bridges gaps up to `ATTENDANCE_LIVE_GAP_MINUTES` (default 35); a finished local day's **FINAL** calculation bridges up to `ATTENDANCE_DAY_GAP_MINUTES` (default 120). Longer absences are subtracted. A nearby exit/entry pair removes its door gap even when short. Reports use `ATTENDANCE_UTC_OFFSET_MINUTES` (default **UTC+05:00**), not browser/server local time; midnight splits time.
+Continuous employee sightings no more than 60 seconds apart form a per-camera segment. Today's **LIVE** calculation bridges gaps up to `ATTENDANCE_LIVE_GAP_MINUTES` (default 35); a finished local day's **FINAL** calculation bridges up to `ATTENDANCE_DAY_GAP_MINUTES` (default 120). Longer absences are subtracted. Reports use `ATTENDANCE_UTC_OFFSET_MINUTES` (default **UTC+05:00**), not browser/server local time; midnight splits time.
 
-Only faces establish employee identity; clothing and body appearance do not. Add manual presence or exclude a wrong automatic span with an operator name and reason. Corrections are at most 24 hours, cannot end in the future, and can be revoked without deletion. JSON/CSV reports share one calculation and allow up to 366 inclusive dates.
+Only faces establish employee identity in new observations. Work time is calculated from stored presence segments only. JSON/CSV reports share one calculation and allow up to 366 inclusive dates.
 
-**Upgrade warning:** attendance-v1/v2 → v3 deletes old events, sessions, evidence, review/coverage history and `presence_sessions` after a verified `data/backups/pre-attendance-<UTC>.db` backup. Employees/photos/cameras/gates remain. Operator-v6 initializes `time_tracking = ai_enabled` for existing profiles. New history starts with new observations. Setup-transfer-v4 includes this switch; v3 imports inherit AI, v1/v2 imports enable it.
+**Upgrade warning:** attendance-v1/v2 → v3 deletes old events, sessions, evidence, review/coverage history and `presence_sessions` after a verified `data/backups/pre-attendance-<UTC>.db` backup. Employees, photos, cameras and stored geometry remain. Operator-v6 initializes `time_tracking = ai_enabled` for existing profiles. New history starts with new observations. Setup-transfer-v4 includes this switch; v3 imports inherit AI, v1/v2 imports enable it.
 
-`PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Pending door crossings are bounded at 1000; overflow drops the oldest and increments `dropped_crossings`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
+`PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 
 **Human journal** at `/global` remains separate: generation-bound visits, including people without usable faces. UUID detail pages are `/global/visits/{uuid}`; links appear only after durable acknowledgement. The journal is not work-time authority. Restart closes open visits at their last real observation.
 
 `JOURNAL_DEGRADED`/`JOURNAL_GAP` mean completeness is not established. Accepted work is retried in order; saturated generations close at the admitted cutoff before continuity resets. Shutdown reports unresolved work honestly. Disable cameras with history or pending journal generations instead of deleting them. `JOURNAL_IMAGE_KEEP_DAYS` defaults to30, range1–365, applied on next startup. Hourly purge removes visit images, never visit/event metadata, employee samples or the legacy archive; maintenance runs even with live AI disabled.
 
 A visit shows its details, saved person image, aligned face and events. The employee name comes only from face recognition and cannot be edited there.
-
-**Scene calibration** on the camera page uses a frozen native frame: at most 2 installation-wide, TTL 300s. Floor/object outlines and measured four-corner planar references are separate from the finite entrance gate and the camera's time-tracking switch. CPU MobileSAM suggestions require explicit operator prompts, acceptance into the draft and a separate save. Disconnected/holed masks can yield no candidate; manual editing remains available. No physical store dimensions or hidden floor are inferred. Grid/rectification are approximate, lens distortion is not silently corrected, and hidden/clipped feet have no metric label without removing the person.
-
-Source replacement/disable invalidates snapshots/jobs and leaves saved geometry STALE. Freeze again and explicitly reconcile the preserved draft. Snapshot expiry blocks editing-token save/AI use, not a previously CURRENT saved calibration on the unchanged camera. Physical movement with an unchanged source/stream is not automatically detectable.
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 
@@ -162,7 +158,7 @@ Use current bodies/revisions/UUID request IDs from `/docs` and [reference exampl
 | Camera test fails | Server→device access, credentials, ports, channel/stream, tool and Windows containment readiness. |
 | Test passes, preview stalls | Camera status frame age, errors/reconnect count; test does not prove sustained decoding. Try a suitable substream and inspect source/network health. |
 | Video but unavailable AI/photos | Actual model/provider errors, complete compatible models, `AI_ENABLED`/per-camera AI, accepted active employee photos and live face quality. |
-| No automatic work time | `/api/attendance/status`: camera enabled/AI/time-tracking switches, live worker, model/gallery availability and recorder errors; then inspect real detections. Door calibration and CUDA are not admission requirements. |
+| No automatic work time | `/api/attendance/status`: camera enabled/AI/time-tracking switches, live worker, model/gallery availability and recorder errors; then inspect real detections. |
 | Recording/playback unavailable | `/debug`: containment, storage ownership, quota/free space, FFmpeg/ffprobe/libx264, archive permissions/confirmed device offset. |
 | Config edit appears ignored | Compare active/pending values and precedence; restart. Do not reconnect every camera manually. |
 
@@ -178,15 +174,15 @@ SQLite contains camera credentials, face embeddings/thumbnails, attendance histo
 
 Use `/settings` → **Перенос на другой компьютер** directly on the app machine through `localhost` (remote desktop is fine). LAN/public/proxy transfer requests are rejected; forwarded headers are not accepted. Export/import still requires the operator header and matching Origin when present.
 
-Use the same application/dependency version (`cryptography>=46` is retained) and compatible declared `face_model_id` on both machines; model files themselves are not exported. V1 is a data migration decoder, not a legacy model backend. V2 checks each sample's actual provenance; compatible vectors remain unchanged, valid legacy thumbnails are re-embedded, and unusable samples remain stored without matching provenance. Preview reports reencoded/reenrollment/scene-review counts.
+Use the same application/dependency version (`cryptography>=46` is retained) and compatible declared `face_model_id` on both machines; model files themselves are not exported. V1 is a data migration decoder, not a legacy model backend. V2 checks each sample's actual provenance; compatible vectors remain unchanged, valid legacy thumbnails are re-embedded, and unusable samples remain stored without matching provenance.
 
 1. Export a `.nmsetup` with a unique **12–1024 UTF-8-byte** passphrase, repeated in the form. Maximum file size: **64 MiB**. The passphrase cannot be recovered.
 2. Move the encrypted file and communicate its password separately.
 3. Start the destination with an **empty database**. Preview the file, compare counts/warnings, then explicitly confirm import. Non-empty destinations are rejected: no merge/overwrite.
 4. If the response is lost, retry confirmation using the unchanged form/file/password; do not clear it and invent a different request.
-5. Restart normally. Enabled camera readers restore, recording does not. Check model readiness, camera AI/time-tracking switches, door geometry and network reachability; there is no separate attendance commissioning step.
+5. Restart normally. Enabled camera readers restore, recording does not. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
 
-Included: camera credentials/live/archive setup, disabled door-calibration geometry, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance, plus descriptive scene geometry/reference dimensions. Imported scenes have source revision zero and require explicit review/resave; visits, history, video and frozen/assistance images remain excluded.
+Included: camera credentials/live/archive setup, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance. Visits, history and video remain excluded.
 
 Excluded: video, recording metadata/cache, attendance/observation history and evidence, operator learning history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v6; imports v1–v5 remain supported.
 
@@ -202,19 +198,19 @@ Manifest v1 `identity_labels` must be operator-confirmed, time/visit-held-out en
 
 Recognition acceptance requires >=90% recall on eligible-known visits, zero wrong employee confirmations across known/unknown visits, and complete attributable confirmation evidence. Every published confirmed identity needs unambiguous labeled ground truth within 0.125s; an intervening unscored confirmation remains incomplete even if corrected later. Supply denser timestamps in the existing annotation format where needed; the runner never interpolates identities. Missing/partial labels, missing unknown coverage, or unattributable confirmations cannot certify acceptance. These are evaluation criteria, not an application startup or attendance-admission switch.
 
-The runner now exercises the actual `AIWorker`, deadline scheduler, durable journal, one production preview cache and separate live/enrollment face owners. Use explicit reviewed local scene prompts via `--scene-prompts`; no eligible enrollment-quality face means concurrent enrollment is `NOT_EVALUATED`, not a fabricated workload. Prompt format: `{version:1,prompts:[{clip_path,source_camera_key,time_seconds,kind,positive_points,negative_points,box}]}`, with local clip paths relative to that file, normalized points and `kind` floor/object.
+The runner now exercises the actual `AIWorker`, deadline scheduler, durable journal, one production preview cache and separate live/enrollment face owners. With no eligible enrollment-quality face, concurrent enrollment is `NOT_EVALUATED`, not a fabricated workload.
 
 Run it with the application's interpreter (`.venv\Scripts\python.exe`). The evaluation inputs below are private operator-supplied files, not assets shipped with the repository.
 
 ```bat
-.venv\Scripts\python.exe tools\evaluate_cctv.py --manifest data/evaluation/store-recording.json --scene-prompts data/evaluation/scene-prompts.json --copies 10 --duration 900 --device cuda --report data/evaluation/production-replay-10.json
+.venv\Scripts\python.exe tools\evaluate_cctv.py --manifest data/evaluation/store-recording.json --copies 10 --duration 900 --device cuda --report data/evaluation/production-replay-10.json
 ```
 
-Warmup 30s is excluded; compare ordinary >=4.5 FPS (target 5), attendance >=8 FPS (target 10), p95 receipt-to-publication <=1s, worst rolling 60s windows, OOM/queues, journal integrity and concurrent-workload prerequisites. Run 30 copies only after 10 passes. Repeated single-view load does not establish multi-store accuracy or camera-exposure latency. Empty AI-floor output remains an unmet AI-floor acceptance result; never fill holes or fabricate an outline to clear it.
+Warmup 30s is excluded; compare analyzed FPS (>=4.5 for a target of 5), p95 receipt-to-publication <=1s, worst rolling 60s windows, OOM/queues, journal integrity and concurrent-workload prerequisites. Run 30 copies only after 10 passes. Repeated single-view load does not establish multi-store accuracy or camera-exposure latency.
 
 ### Measured provisional result — 2026-11-16
 
-Historical measurement of the revision named below, not a benchmark of current `main`. Its former commissioning terminology does not describe the current all-camera accounting workflow.
+Historical measurement of the revision named below, not a benchmark of the current worker. It used two different analysis rates.
 
 The corrected 900s/10-camera replay used revision `e7b3bf1267bf145a5083ef4b612cdf75f72a600f`, RTX 4070 12GB, ten independent native 1920×1080/15FPS software decoders, and a 30s excluded warmup. Private report: `data/evaluation/rtx4070-production-10-budgeted-fixed.json`. Other desktop GPU processes were present; this is a contaminated provisional result, not RTX 5060 Ti certification. Later label-scoring/report-only changes were not part of that measured source snapshot.
 
@@ -231,4 +227,4 @@ The corrected 900s/10-camera replay used revision `e7b3bf1267bf145a5083ef4b612cd
 
 **Not deployment accepted.** All camera FPS and anonymous quality gates failed; 30 cameras were not attempted. No OOM/runtime errors, persistent journal growth, gaps, orphan/duplicate/missing visits or unresolved shutdown work were observed. Seated/occluded/distant recall was 23.35%/23.19%/1.21%; sparse analysis left 6,424 annotated opportunities without nearby inference. Journaling every observed track does not mean every visible person was detected.
 
-Remaining measured stage costs include per-camera person p95 about 37–38ms, combined face p95 109–130ms. Throughput was not established. The run returned 11,705 preview responses and 71 usable object suggestions, but zero usable floor suggestions. Employee identity accuracy, eligible concurrent enrollment, attendance crossing/commissioning, and target-GPU capacity remain unverified. Manual calibration remains available; it is not an AI-floor acceptance pass.
+Remaining measured stage costs include per-camera person p95 about 37–38ms, combined face p95 109–130ms. Preview throughput, employee identity accuracy, eligible concurrent enrollment and target-GPU capacity were not established.

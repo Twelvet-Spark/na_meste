@@ -243,19 +243,19 @@ def test_missing_face_or_gallery_preserves_first_hit_and_unknown_people():
 
 
 @test
-def test_fresh_face_evidence_is_available_for_ordinary_and_attendance_only_when_attempted():
+def test_fresh_face_evidence_is_available_only_when_attempted():
     with database() as engine:
-        for attendance in (False, True):
-            service = RecognitionService(Detector(), Faces(), load_store(engine), min_hits=1)
-            service.set_expected_gallery_revision(7)
-            first = process(service, 1, 10., attendance=attendance).observed_tracks[0]
-            assert first.fresh_face_evidence.frame_seq == 1
-            assert first.fresh_face_evidence.aligned_jpeg
-            assert first.visit_id is None
-            cached = process(service, 2, 10.01, attendance=attendance).observed_tracks[0]
-            assert cached.fresh_face_evidence is None
-            replay = process(service, 2, 10.01, attendance=attendance)
-            assert not replay.observed_tracks and replay.detections[0].fresh_face_evidence is None
+        service = RecognitionService(Detector(), Faces(), load_store(engine), min_hits=1)
+        service.set_expected_gallery_revision(7)
+        first = process(service, 1, 10.).observed_tracks[0]
+        assert first.fresh_face_evidence.frame_seq == 1
+        assert first.fresh_face_evidence.aligned_jpeg
+        assert first.visit_id is None
+        cached = process(service, 2, 10.01).observed_tracks[0]
+        assert cached.fresh_face_evidence is None
+        replay = process(service, 2, 10.01)
+        assert not replay.observed_tracks and replay.detections[0].fresh_face_evidence is None
+
 
 
 @test

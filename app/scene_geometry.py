@@ -1,13 +1,6 @@
-"""Strict scene-v2 JSON and planar geometry in normalized native coordinates.
-
-Objects describe silhouettes; they are not exclusion masks. Doors are 4-point
-frames [threshold_start, threshold_end, top_end, top_start]; the threshold
-edge is on the floor. Measured rectangles assume a stationary camera, a
-coplanar floor and no lens-distortion correction.
-"""
+"""Geometry validation and upgrade helpers for persisted camera setup data."""
 import json
 import math
-from dataclasses import dataclass
 from fractions import Fraction
 from uuid import UUID
 
@@ -20,8 +13,6 @@ MAX_OBJECTS = 32
 MAX_DOORS = 8
 MIN_DOOR_THRESHOLD = .02
 DOOR_HEIGHT_RATIO = {'DOOR': 1.8, 'PASSAGE': 1.0}
-MAX_RECTIFIED_EDGE = 1280
-MAX_RECTIFIED_PIXELS = 1_700_000
 
 
 class GeometryError(ValueError):
@@ -126,13 +117,6 @@ def validate_door_quad(value, name):
     return quad
 
 
-def validate_door(line_start, line_end, door_top):
-    """door_top is [top_start, top_end]: the tops of the posts above line_start and line_end."""
-    if not isinstance(door_top, (list, tuple)) or len(door_top) != 2:
-        raise GeometryError('Door top needs exactly 2 points')
-    validate_door_quad([list(line_start), list(line_end), list(door_top[1]), list(door_top[0])], 'Door')
-
-
 def extruded_door_top(line_start, line_end, reference_width, reference_height, kind):
     """Default door top, or None with no room above the threshold.
 
@@ -227,7 +211,7 @@ def validate_geometry(value):
     result = dict(version=2, floor=floor, objects=objects, doors=doors, metric=metric)
     if len(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > MAX_DOCUMENT_BYTES:
         raise GeometryError('Normalized scene exceeds 128 KiB')
-    build_metric_transform(result)
+    _validate_metric_transform(result)
     return result
 
 
@@ -262,47 +246,11 @@ def _project(matrix, points, *, minimum_denominator=0):
     return result
 
 
-@dataclass(frozen=True, slots=True)
-class MetricTransform:
-    image_to_metres: np.ndarray
-    metres_to_image: np.ndarray
-    width_m: float
-    depth_m: float
-
-    def to_metres(self, points):
-        return _project(self.image_to_metres, points, minimum_denominator=1e-6)
-
-    def to_image(self, points):
-        return _project(self.metres_to_image, points)
-
-    def rectified_size(self):
-        return rectified_size(self.width_m, self.depth_m)
-
-    def rectify(self, frame, floor):
-        """Bounded, floor-masked preview; never allocate metre-sized images."""
-        height, width = frame.shape[:2]
-        out_width, out_height = self.rectified_size()
-        to_pixels = np.diag([(out_width - 1) / self.width_m, (out_height - 1) / self.depth_m, 1])
-        from_native = np.diag([1 / width, 1 / height, 1])
-        matrix = to_pixels @ self.image_to_metres @ from_native
-        result = cv2.warpPerspective(frame, matrix, (out_width, out_height))
-        mask = np.zeros((height, width), np.uint8)
-        vertices = np.rint(np.asarray(floor) * [width, height]).astype(np.int32)
-        cv2.fillPoly(mask, [vertices], 255)
-        projected_mask = cv2.warpPerspective(mask, matrix, (out_width, out_height), flags=cv2.INTER_NEAREST)
-        result[projected_mask == 0] = 0
-        return result
-
-
-def build_metric_transform(geometry):
-    """Compile already structure-validated geometry, checking numerical safety.
-
-    Cache this result by saved scene revision; do not recompute it per frame.
-    H is image-normalized -> measured metres, scaled by its largest coefficient.
-    """
+def _validate_metric_transform(geometry):
+    """Validate the image-to-metres homography of imported scene geometry."""
     metric = geometry['metric']
     if metric is None:
-        return None
+        return
     source = np.asarray(metric['corners'], dtype=np.float64)
     width, depth = metric['width_m'], metric['depth_m']
     destination = np.array([[0, 0], [width, 0], [width, depth], [0, depth]], dtype=np.float64)
@@ -337,16 +285,3 @@ def build_metric_transform(geometry):
             raise GeometryError('Metric inverse roundtrip error exceeds 1e-5')
     except (cv2.error, np.linalg.LinAlgError, FloatingPointError, OverflowError) as exc:
         raise GeometryError('Metric homography cannot be computed safely') from exc
-    matrix.setflags(write=False)
-    inverse.setflags(write=False)
-    return MetricTransform(matrix, inverse, width, depth)
-
-
-def rectified_size(width_m, depth_m):
-    """Return width,height with bounded pixel count; metres determine aspect only."""
-    _number(width_m, 'Width in metres', maximum=1000, exclusive_minimum=True)
-    _number(depth_m, 'Depth in metres', maximum=1000, exclusive_minimum=True)
-    longest = min(MAX_RECTIFIED_EDGE, math.isqrt(MAX_RECTIFIED_PIXELS))
-    if width_m >= depth_m:
-        return longest, max(2, round(longest * (depth_m / width_m)))
-    return max(2, round(longest * (width_m / depth_m))), longest

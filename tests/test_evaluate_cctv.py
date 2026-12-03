@@ -337,14 +337,14 @@ class QualityTests(unittest.TestCase):
 
 class MetricsTests(unittest.TestCase):
     def test_warmup_idle_time_and_zero_camera_are_in_fps_denominator(self):
-        measurements = CameraMeasurements(1, target_fps=5, attendance=False)
+        measurements = CameraMeasurements(1, target_fps=5)
         for stamp in (1, 29, 30, 31, 40):
             measurements.record_analysis(AnalysisSample(stamp, stamp + .1, stamp + .2))
         summary = measurements.summary(0, 90)
         self.assertAlmostEqual(summary["analyzed_fps"], 3 / 60)
         self.assertAlmostEqual(summary["p95_completion_age_seconds"], .2)
         self.assertAlmostEqual(summary["worst_rolling_60s"]["analyzed_fps"], 3 / 60)
-        empty = CameraMeasurements(2, target_fps=5, attendance=False).summary(0, 90)
+        empty = CameraMeasurements(2, target_fps=5).summary(0, 90)
         self.assertEqual(empty["analyzed_fps"], 0)
         self.assertIsNone(empty["p95_completion_age_seconds"])
 
@@ -359,7 +359,7 @@ class MetricsTests(unittest.TestCase):
         self.assertNotEqual(result["capacity"]["status"], "PASS")
 
     def test_all_cameras_and_worst_window_must_meet_fps_and_age_gates(self):
-        good = {"camera_id": 1, "attendance": False, "analyzed_fps": 5,
+        good = {"camera_id": 1, "analyzed_fps": 5,
                 "p95_completion_age_seconds": .2,
                 "worst_rolling_60s": {"analyzed_fps": 5, "p95_completion_age_seconds": .3}}
         slow = {**good, "camera_id": 2, "analyzed_fps": 4.4}
@@ -391,7 +391,7 @@ class MetricsTests(unittest.TestCase):
 
 class ProductionAccountingTests(unittest.TestCase):
     def test_unpublished_or_wrong_generation_batch_never_counts_as_analysis(self):
-        metrics = {1: CameraMeasurements(1, 5, False)}
+        metrics = {1: CameraMeasurements(1, 5)}
         accounting = runner.ProductionAccounting(metrics, None, None)
         packet = SimpleNamespace(stream_id="stream", source_revision=1, seq=7, received_mono=31)
         outcome = SimpleNamespace(tracking_generation="generation", observed_tracks=[])
@@ -479,9 +479,9 @@ class ProductionAccountingTests(unittest.TestCase):
             self.assertEqual(runner.journal_integrity(db, expected)["duplicate_visits"], 1)
 
     def test_capacity_rejects_loss_degradation_and_unevaluated_concurrency(self):
-        good = {"camera_id": 1, "attendance": True, "analyzed_fps": 10,
+        good = {"camera_id": 1, "analyzed_fps": 5,
                 "p95_completion_age_seconds": .2,
-                "worst_rolling_60s": {"analyzed_fps": 10, "p95_completion_age_seconds": .3}}
+                "worst_rolling_60s": {"analyzed_fps": 5, "p95_completion_age_seconds": .3}}
         for fault in ("JOURNAL_LOSS", "JOURNAL_DEGRADED", "OUT_OF_MEMORY", "PERSISTENT_QUEUE_GROWTH"):
             result = acceptance_gates([good], duration_seconds=900, copies=1,
                                       gpu_inventory=[], integration_needs=[], runtime_failures=[fault])
@@ -508,7 +508,7 @@ class ConcurrentEvidenceTests(unittest.TestCase):
         self.assertEqual(runner.profile_summary(events, ["CUDAExecutionProvider"])["status"], "PASS")
 
     def test_concurrent_impact_excludes_warmup_and_shutdown_work(self):
-        metrics = {1: CameraMeasurements(1, 5, False)}
+        metrics = {1: CameraMeasurements(1, 5)}
         metrics[1].analyses = [AnalysisSample(9, 10, 11), AnalysisSample(30.9, 31, 31.5),
                                AnalysisSample(33, 33.1, 33.5), AnalysisSample(89, 89.5, 91)]
         report = runner.concurrent_impact(metrics, [

@@ -659,15 +659,8 @@ def test_workplace_time_uses_fixed_offset_and_preserves_microseconds():
 def test_attendance_setting_ranges_reject_instead_of_clamping():
     for field, invalid in [
         ("attendance_utc_offset_minutes", -721), ("attendance_utc_offset_minutes", 841),
-        ("attendance_ai_fps", 0), ("attendance_frame_max_age", 0),
-        ("attendance_max_frame_gap", -1), ("attendance_face_threshold", 1.1),
-        ("attendance_face_margin", -0.1), ("attendance_face_confirmations", 0),
-        ("attendance_face_window", 0), ("attendance_face_interval", 0),
-        ("attendance_face_min_size", 0), ("attendance_face_det_score", 1.1),
-        ("attendance_face_blur_min", -1),
         ("attendance_live_gap_minutes", 0), ("attendance_live_gap_minutes", 241),
         ("attendance_day_gap_minutes", 0), ("attendance_day_gap_minutes", 721),
-        ("attendance_ai_fps", float("nan")), ("attendance_frame_max_age", float("inf")),
     ]:
         rejects(ValidationError, lambda: Settings(_env_file=None, **{field: invalid}))
     # The documented edges are valid, and the defaults bridge 35 minutes while running, 120 for a finished day.

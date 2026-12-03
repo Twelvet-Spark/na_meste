@@ -36,8 +36,8 @@ def test_ordinary_one_fps_reaches_display_hits_and_preserves_identity_between_fr
         assert worker.state.camera(1)['tracks'][0]['employee_id'] == 1, '1 FPS must reach its second hit'
         faces.clear(1)
         clock.advance(.8)
-        a,b = contexts(clock)
-        with a,b:
+        a = contexts(clock)
+        with a:
             worker.step()  # no newer frame: ordinary identities must not get a door-gap reset
         clock.advance(.2)
         tick(worker, readers, clock, 1)

@@ -128,7 +128,7 @@
       reset(); editing = camera;
       ['nvr_host', 'rtsp_port', 'username'].forEach((name) => { field(name).value = camera[name]; });
       field('password').required = false; field('password').placeholder = 'Пусто — оставить сохранённый пароль';
-      $('setup-password-help').textContent = 'Пустой пароль не меняет сохранённый. Изменение RTSP-параметров отключит разметку и потребует повторной наладки.';
+      $('setup-password-help').textContent = 'Пустой пароль не меняет сохранённый.';
       field('probe_channel').value = camera.channel; field('probe_stream').value = camera.stream_type;
       field('archive_enabled').checked = Boolean(camera.archive);
       // Configured rows retain their revision; the only hard removal is guarded camera deletion.

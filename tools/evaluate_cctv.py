@@ -52,7 +52,6 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 INTEGRATION_NEEDS = (
     "AI_WORKER_SCHEDULER_NOT_EXERCISED",
     "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED",
-    "DOOR_CROSSINGS_NOT_EXERCISED",
     "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED",
     "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED",
     "DECODER_CPU_LOAD_NOT_MEASURED",
@@ -426,7 +425,6 @@ class ReplaySpec:
     probe: ClipProbe
     offset_seconds: float
     stream_id: str
-    attendance: bool
     target_fps: float
 
 
@@ -443,8 +441,7 @@ def build_replay_specs(manifest: Manifest, probes: dict[Path, ClipProbe], copies
         # Independent readers, not concatenated segments; keep at least one source frame.
         span = max(0., available - (1 / probe.fps if probe.fps else .1))
         offset = clip.offset_seconds + ((index * .6180339887498949) % 1) * span
-        specs.append(ReplaySpec(index + 1, clip, probe, offset, str(uuid4()), index < 2,
-                                10. if index < 2 else 5.))
+        specs.append(ReplaySpec(index + 1, clip, probe, offset, str(uuid4()), 5.))
     return specs
 
 
@@ -824,7 +821,6 @@ class AnalysisSample:
 class CameraMeasurements:
     camera_id: int
     target_fps: float
-    attendance: bool
     decoded_times: list[float] = field(default_factory=list)
     display_times: list[float] = field(default_factory=list)
     analyses: list[AnalysisSample] = field(default_factory=list)
@@ -850,7 +846,7 @@ class CameraMeasurements:
                 samples = analyses[first:last]
                 windows.append((len(samples) / WINDOW_SECONDS,
                                 percentile((sample.completed_mono - sample.received_mono for sample in samples), .95)))
-        return {"camera_id": self.camera_id, "target_fps": self.target_fps, "attendance": self.attendance,
+        return {"camera_id": self.camera_id, "target_fps": self.target_fps,
                 "measurement_seconds": duration, "input_decoded_fps": fps(self.decoded_times),
                 "analyzed_fps": len(analyses) / duration if duration else None,
                 "display_fps": fps(self.display_times),
@@ -935,13 +931,12 @@ def native_annotation_quality(frame, person, people, engine):
 
 class IdentityEvaluator:
     """Explicit operator labels, annotation-only visits, identity-free eligibility."""
-    def __init__(self, specs, labels, employee_subjects, face_engine, *,
-                 ordinary_interval, attendance_interval):
+    def __init__(self, specs, labels, employee_subjects, face_engine, *, ordinary_interval):
         self.specs = {spec.camera_id: spec for spec in specs}
         self.labels = {(item["source_camera_key"], item["track_label"]): item["subject_id"] for item in labels}
         self.employee_subjects = dict(employee_subjects)
         self.face_engine = face_engine
-        self.intervals = {spec.camera_id: attendance_interval if spec.attendance else ordinary_interval for spec in specs}
+        self.intervals = {spec.camera_id: ordinary_interval for spec in specs}
         if any(not math.isfinite(value) or value <= 0 for value in self.intervals.values()):
             raise EvaluationError("IDENTITY_EVALUATION_CADENCE_INVALID")
         self.frames = {camera: (spec.clip.annotations or {}).get("frames", []) for camera, spec in self.specs.items()}
@@ -1025,7 +1020,7 @@ class IdentityEvaluator:
                        for frame in self.frames[camera] for person in frame["people"]):
                 continue
             native_spec = ReplaySpec(camera, spec.clip, spec.probe, 0.,
-                                     f"quality-prepass-{camera}", False, spec.probe.fps)
+                                     f"quality-prepass-{camera}", spec.probe.fps)
             reader = FFmpegReplay(native_spec, ffmpeg, realtime=False, repeat=False,
                                   on_frame=lambda packet, owner=camera: self.capture_quality(owner, packet))
             deadline = time.monotonic() + max(60., spec.probe.duration_seconds * 20.)
@@ -1253,7 +1248,7 @@ def acceptance_gates(cameras: list[dict], *, duration_seconds: float, copies: in
     if len(cameras) != copies:
         failures.append("CAMERA_RESULTS_MISSING")
     for camera in cameras:
-        floor = 8. if camera["attendance"] else 4.5
+        floor = 4.5
         window = camera["worst_rolling_60s"]
         if camera["analyzed_fps"] is None or camera["analyzed_fps"] < floor:
             failures.append(f"CAMERA_{camera['camera_id']}_FPS")
@@ -1779,8 +1774,7 @@ class ApprovedInference:
             expected = f"sqlite:///{isolated.database_path.as_posix()}"
             if settings.database_url != expected or settings.telegram_enabled:
                 raise EvaluationError("OFFLINE_SETTINGS_BOOTSTRAP_NOT_ACTIVE")
-            if (settings.ai_fps != 5 or settings.attendance_ai_fps != 10
-                    or settings.ai_batch_size != 4 or settings.ai_batch_wait_ms != 10):
+            if (settings.ai_fps != 5 or settings.ai_batch_size != 4 or settings.ai_batch_wait_ms != 10):
                 raise EvaluationError("ACCEPTANCE_SCHEDULER_POLICY_MISMATCH")
             from app.ai.model_bundle import ModelBundle
             from app.ai.detector import PersonDetector
@@ -1826,8 +1820,7 @@ class ApprovedInference:
                 tracker_high_threshold=settings.tracker_new_track_threshold)
             accounting.identity_evaluator = IdentityEvaluator(
                 specs, manifest.identity_labels, self.employee_subjects, self.face_engine,
-                ordinary_interval=self.service.retry_interval,
-                attendance_interval=settings.attendance_face_interval)
+                ordinary_interval=self.service.retry_interval)
             self.presence = PresenceRecorder(engine)
             self.journal = HumanJournal(engine, min_hits=self.service.min_hits,
                                         lost_timeout=settings.track_lost_timeout,
@@ -1915,7 +1908,6 @@ class ApprovedInference:
 def configure_replay_cameras(engine, specs):
     from app.database.database import immediate_session
     from app.database.models import Camera, AttendanceCamera, CameraProfile
-    from app.scene_geometry import extruded_door_top
     from app.time_utils import utcnow
     with immediate_session(engine) as db:
         for spec in specs:
@@ -1923,21 +1915,9 @@ def configure_replay_cameras(engine, specs):
                           username="", password="", channel=spec.camera_id, enabled=True))
         db.flush()
         for spec in specs:
-            line = ([.2, .5], [.8, .5])
-            db.add(AttendanceCamera(
-                camera_id=spec.camera_id, source_revision=1, revision=1, enabled=spec.attendance,
-                role=("ENTRY" if spec.camera_id == 1 else "EXIT") if spec.attendance else None,
-                line_start=line[0] if spec.attendance else None,
-                line_end=line[1] if spec.attendance else None,
-                inside_point=[.5, .8] if spec.attendance else None,
-                door_kind="DOOR" if spec.attendance else None,
-                door_top=extruded_door_top(*line, spec.probe.width, spec.probe.height, "DOOR")
-                if spec.attendance else None,
-                reference_width=spec.probe.width, reference_height=spec.probe.height))
-            db.add(CameraProfile(camera_id=spec.camera_id, zone="ENTRANCE" if spec.attendance else "INTERIOR",
+            db.add(AttendanceCamera(camera_id=spec.camera_id, source_revision=1, revision=1, enabled=False))
+            db.add(CameraProfile(camera_id=spec.camera_id, zone="INTERIOR",
                                  ai_enabled=True, time_tracking=True, revision=0, updated_at=utcnow()))
-
-
 
 
 def gpu_inventory() -> list[dict]:
@@ -2135,7 +2115,7 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     face_observations = FaceObservations()
     manager = ReplayManager(specs, ffmpeg, annotations)
     replays = [manager.get(spec.camera_id) for spec in specs]
-    metrics = {spec.camera_id: CameraMeasurements(spec.camera_id, spec.target_fps, spec.attendance) for spec in specs}
+    metrics = {spec.camera_id: CameraMeasurements(spec.camera_id, spec.target_fps) for spec in specs}
     accounting = ProductionAccounting(metrics, annotations, manager, face_observations)
     inference = ApprovedInference(manifest, isolated, device, specs, manager, accounting)
     try:
@@ -2156,7 +2136,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     last_resource_sample = started
     runtime_samples = []
     attendance_reasons = Counter()
-    peak_attendance_pending = 0
     try:
         for replay in replays:
             replay.start()
@@ -2180,7 +2159,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
                 recorder = inference.presence.snapshot()
                 if recorder["last_error"]:
                     attendance_reasons.update([recorder["last_error"]])
-                peak_attendance_pending = max(peak_attendance_pending, recorder["pending_crossings"])
                 last_resource_sample = now
             time.sleep(.05)
         ended = min(time.monotonic(), started + duration)
@@ -2227,7 +2205,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     with closing(sqlite3.connect(isolated.database_path)) as db:
         integrity = journal_integrity(db, accounting.expected)
         segments = db.execute("SELECT count(*) FROM attendance_presence_segments").fetchone()[0]
-        crossings = db.execute("SELECT count(*) FROM attendance_door_crossings").fetchone()[0]
     journal_health = accounting.health_report(ended)
     journal_report = dict(
         integrity=integrity, **journal_health, admissions=dict(accounting.admission_counts),
@@ -2242,7 +2219,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
     exercised = {
         "AI_WORKER_SCHEDULER_NOT_EXERCISED": bool(accounting.batch_calls and all(metric.analyses for metric in metrics.values())),
         "DURABLE_HUMAN_JOURNAL_NOT_EXERCISED": bool(integrity["durable_visits"] and accounting.ack_counts["COMMITTED"]),
-        "DOOR_CROSSINGS_NOT_EXERCISED": crossings > 0,
         "ENROLLMENT_CONCURRENT_LOAD_NOT_EXERCISED": enrollment_report["status"] == "MEASURED" and enrollment_report["impact"]["overlapping_analyses"] > 0,
         "CUDA_HEAVY_NODE_PLACEMENT_NOT_PROFILED": bool(gpu_profiles) and all(item["status"] == "PASS" for item in gpu_profiles),
         "DECODER_CPU_LOAD_NOT_MEASURED": all(replay.decoder_resource_samples for replay in replays),
@@ -2262,8 +2238,6 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         failures.extend(enrollment_report["errors"])
     if any(item["status"] == "FAIL" for item in gpu_profiles):
         failures.append("CUDA_HEAVY_NODE_FALLBACK")
-    if inference.presence.snapshot()["pending_crossings"]:
-        failures.append("ATTENDANCE_WRITES_UNFLUSHED")
     if any(reason in attendance_reasons for reason in ("EVIDENCE_LOST", "PERSISTENCE_ERROR")):
         failures.append("ATTENDANCE_PERSISTENCE_DEGRADED")
     elapsed = ended - started
@@ -2298,8 +2272,7 @@ def evaluate(manifest: Manifest, *, copies: int, duration: float, device: str,
         "preview": dict(responses=len(metrics[1].display_times), latest_jpeg_bytes=len(preview) if preview else 0,
                         long_edge_limit=1280, consumer="PRODUCTION_JPEG_CACHE_ONE_LOCAL_PREVIEW"),
         "face_observations": face_observations.summary(), "journal": journal_report,
-        "attendance": dict(segments=segments, crossings=crossings, recorder=inference.presence.snapshot(),
-                           peak_pending_crossings=peak_attendance_pending,
+        "attendance": dict(segments=segments, recorder=inference.presence.snapshot(),
                            observed_health_reasons=dict(attendance_reasons)),
         "enrollment": enrollment_report,
         "errors": errors, "runtime_failures": sorted(set(failures)), "integration_needs": integration_needs,

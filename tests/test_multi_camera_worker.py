@@ -18,7 +18,7 @@ from app.ai.scheduler import DeadlineScheduler
 from app.ai.inference_metrics import InferenceMetrics
 from app.config import settings
 from app.database.database import immediate_session
-from app.database.models import AttendanceCamera, Camera, CameraProfile, DoorCrossing
+from app.database.models import AttendanceCamera, Camera, CameraProfile
 from sqlalchemy.orm import Session
 from attendance_test_support import Clock, FRAME, BufferedReader, database, step, worker_for
 
@@ -87,8 +87,7 @@ def test_capacity_hysteresis_latency_and_retention_use_real_completions():
 
 
 def contexts(clock):
-    return (patch("app.ai.worker.time.monotonic", side_effect=clock.monotonic),
-            patch("app.ai.doorway.time.monotonic", side_effect=clock.monotonic))
+    return patch("app.ai.worker.time.monotonic", side_effect=clock.monotonic)
 
 
 def publish(manager, clock, camera_id=1, stream="stream-a"):
@@ -97,23 +96,22 @@ def publish(manager, clock, camera_id=1, stream="stream-a"):
                       received_at=clock.utc, received_mono=clock.mono)
 
 
-def test_disabled_attendance_camera_still_runs_general_person_tracking():
+def test_legacy_calibration_state_does_not_gate_person_tracking():
     with database() as (engine, service):
         clock = Clock()
         worker, manager, observations = worker_for(engine, service, clock)
         with immediate_session(engine) as db:
-            db.get(AttendanceCamera, 1).enabled = False
+            legacy = db.get(AttendanceCamera, 1)
+            legacy.enabled, legacy.role, legacy.door_kind = True, "ENTRY", "DOOR"
+            legacy.line_start, legacy.line_end, legacy.inside_point = [.2, .6], [.8, .6], [.5, .8]
+            legacy.door_top = [[.2, .25], [.8, .25]]
+            legacy.reference_width, legacy.reference_height = 800, 600
         observations.y = .3
         publish(manager, clock)
-        a, b = contexts(clock)
-        with a, b:
+        a = contexts(clock)
+        with a:
             assert worker.step()
         assert worker.state.camera(1)["people_count"] == 1
-        assert worker._configurations[1].attendance is False
-        assert service.snapshot()["pending_crossings"] == 0
-        service.flush()
-        with Session(engine) as db:
-            assert db.query(DoorCrossing).count() == 0
 
 
 def test_local_probe_observes_only_the_requested_camera():
@@ -128,8 +126,8 @@ def test_local_probe_observes_only_the_requested_camera():
         observations.y = .45
         publish(manager, clock, camera_id=1)
         publish(manager, clock, camera_id=2)
-        a, b = contexts(clock)
-        with a, b:
+        a = contexts(clock)
+        with a:
             assert worker.step()
             assert worker.state.camera(1)["people_count"] == 1
             assert worker.state.camera(2)["people_count"] == 1
@@ -141,7 +139,7 @@ def test_local_probe_observes_only_the_requested_camera():
         assert result["metrics"] == {}
 
 
-def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings():
+def test_replacement_during_native_inference_publishes_no_old_boxes_or_probe_samples():
     with TemporaryDirectory() as directory, database() as (engine, service):
         clock = Clock()
         worker, manager, observations = worker_for(engine, service, clock)
@@ -159,8 +157,8 @@ def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings
             manager.readers[1] = replacement
             publish(manager, clock, stream="replacement")
             return outcomes
-        a, b = contexts(clock)
-        with a, b, patch.object(worker.service, "process_batch", side_effect=replace_reader):
+        a = contexts(clock)
+        with a, patch.object(worker.service, "process_batch", side_effect=replace_reader):
             assert worker.step()
             clock.advance(60.)
             # Close the probe without processing the replacement reader.
@@ -168,10 +166,6 @@ def test_replacement_during_native_inference_publishes_no_old_boxes_or_crossings
         result = json.loads((path / "reply.json").read_text(encoding="utf-8"))
         assert result["frames"] == 0 and result["attempts"] == 0
         assert worker.state.camera(1) is None
-        assert service.snapshot()["pending_crossings"] == 0
-        service.flush()
-        with Session(engine) as db:
-            assert db.query(DoorCrossing).count() == 0
         assert 1 not in worker.service._trackers
 
 
@@ -194,8 +188,8 @@ def test_newer_slot_is_refreshed_at_admission_and_batch_failures_are_rate_limite
         def fail(inputs):
             captured.extend(inputs)
             raise RuntimeError("controlled batch failure")
-        a, b = contexts(clock)
-        with a, b, patch.object(worker, "_read_configurations", side_effect=read), \
+        a = contexts(clock)
+        with a, patch.object(worker, "_read_configurations", side_effect=read), \
                 patch.object(worker.service, "process_batch", side_effect=fail) as inference:
             import logging
             from unittest import TestCase
@@ -208,7 +202,7 @@ def test_newer_slot_is_refreshed_at_admission_and_batch_failures_are_rate_limite
             assert worker.inference_snapshot()[1]["reason_codes"] == ["AI_UNAVAILABLE"]
 
 
-def test_ten_cameras_are_batched_once_and_attendance_deadlines_remain_faster():
+def test_ten_cameras_are_batched_once():
     with database() as (engine, service):
         clock = Clock()
         with patch.object(settings, "ai_batch_size", 4):
@@ -230,9 +224,8 @@ def test_ten_cameras_are_batched_once_and_attendance_deadlines_remain_faster():
         def capture(inputs):
             batches.append([item.camera_id for item in inputs])
             return original(inputs)
-        a, b = contexts(clock)
-        with a, b, patch.object(settings, "ai_fps", 5.), \
-                patch.object(settings, "attendance_ai_fps", 10.), \
+        a = contexts(clock)
+        with a, patch.object(settings, "ai_fps", 5.), \
                 patch.object(worker.service, "process_batch", side_effect=capture):
             for camera_id in manager.reader_ids():
                 publish(manager, clock, camera_id)
@@ -243,12 +236,6 @@ def test_ten_cameras_are_batched_once_and_attendance_deadlines_remain_faster():
             assert all(len(batch) <= 4 for batch in batches)
             assert all(worker.state.camera(camera_id)["people_count"] == 1
                        for camera_id in range(1, 11))
-            clock.advance(.11)
-            for camera_id in manager.reader_ids():
-                publish(manager, clock, camera_id)
-            assert worker.step()
-            assert set(batches[-1]) == {1, 2} and len(batches[-1]) == 2
-            assert worker.step() is False
 
 def interior_camera(engine, manager, camera_id, **profile):
     with immediate_session(engine) as db:
@@ -270,8 +257,8 @@ def run_rounds(worker, manager, clock, batches, advances):
         batches.append([item.camera_id for item in inputs])
         return original(inputs)
 
-    a, b = contexts(clock)
-    with a, b, patch.object(settings, "ai_fps", 5.), patch.object(settings, "attendance_ai_fps", 10.), \
+    a = contexts(clock)
+    with a, patch.object(settings, "ai_fps", 5.), \
             patch.object(worker.service, "process_batch", side_effect=capture):
         for seconds in advances:
             clock.advance(seconds)
@@ -321,13 +308,10 @@ class RecordingPresence:
     """Presence sink double: records what the worker reports; storage has its own recorder tests."""
     def __init__(self, engine):
         self.engine = engine
-        self.observed, self.crossings = [], []
+        self.observed = []
 
     def observe(self, camera_id, employee_id, source, observed_at):
         self.observed.append((camera_id, employee_id, source))
-
-    def record_crossing(self, **crossing):
-        self.crossings.append(crossing)
 
     def has_employee_work(self, employee_id):
         return False
@@ -391,8 +375,8 @@ def tracking_worker(engine, clock):
 def tick(worker, manager, clock, *camera_ids, advance=.25):
     for camera_id in camera_ids:
         publish(manager, clock, camera_id)
-    a, b = contexts(clock)
-    with a, b, patch("app.ai.doorway.time.monotonic", side_effect=clock.monotonic):
+    a = contexts(clock)
+    with a:
         while worker.step():
             pass
     clock.advance(advance)
@@ -445,59 +429,6 @@ def test_presence_is_observed_only_on_time_tracking_cameras_and_toggling_never_r
         tick(worker, manager, clock, 1, 2)
         assert worker.presence.observed == [(2, 1, "FACE")]
         assert worker.service._generations[2] == generation, "Toggling time tracking must not reset a camera"
-
-
-def door_crossings(*, employee, time_tracking=True, expire_with_frames=False, evidence=True):
-    """One person walks through the ENTRY door of camera 1; returns what reached the presence sink."""
-    with database() as (engine, _presence):
-        if not time_tracking:
-            with immediate_session(engine) as db:
-                db.get(CameraProfile, 1).time_tracking = False
-        clock = Clock()
-        worker, manager, observations, faces = tracking_worker(engine, clock)
-        seen, record = [], worker._record_crossings
-
-        def spy(crossings, *args):
-            crossings = list(crossings)
-            seen.extend(crossings)
-            return record(crossings, *args)
-
-        worker._record_crossings = spy
-        generation = None
-        if employee is not None:
-            faces.set(1, employee=employee, evidence=evidence)
-        for index, y in enumerate((.25, .3, .45, .55, .7)):
-            step(worker, manager, observations, clock, y)
-            if index == 0:
-                faces.clear(1)  # the face is visible on the first frame only
-                generation = worker.service._generations[1]
-        if expire_with_frames:
-            for _ in range(16):
-                step(worker, manager, observations, clock, None)
-        else:
-            clock.advance(2.1)
-            step(worker, manager, observations, clock, publish=False)
-        return worker.presence.crossings, seen, generation
-
-
-def test_door_crossing_of_a_known_employee_is_recorded_with_the_documented_source_key():
-    for evidence in (True, False):
-        for expire_with_frames in (False, True):
-            recorded, seen, generation = door_crossings(
-                employee=1, evidence=evidence, expire_with_frames=expire_with_frames)
-            # With evidence the door itself confirmed the face; without it only the track identity knows.
-            assert [(item.direction, item.confirmed_employee_id) for item in seen] == [
-                ("ENTRY", 1 if evidence else None)], (evidence, expire_with_frames)
-            assert recorded == [dict(
-                source_key=f"camera:1:source-a:{generation}:1:1", camera_id=1, employee_id=1,
-                direction="ENTRY", occurred_at=seen[0].occurred_at)], (evidence, expire_with_frames)
-
-
-def test_unidentified_crossing_and_crossing_on_a_camera_without_time_tracking_are_discarded():
-    recorded, seen, _generation = door_crossings(employee=None)
-    assert len(seen) == 1 and recorded == []
-    recorded, seen, _generation = door_crossings(employee=1, time_tracking=False)
-    assert len(seen) == 1 and recorded == []
 
 
 def test_track_identity_ends_with_an_expired_track_and_with_a_camera_reset():

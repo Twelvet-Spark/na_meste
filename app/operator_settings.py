@@ -22,10 +22,6 @@ EDITABLE = (
     "min_recognition_confidence", "min_confirmations", "face_recognition_retry_interval",
     "live_face_min_size", "live_face_margin", "live_face_window", "live_face_recheck_interval",
     "journal_image_keep_days",
-    "attendance_ai_fps", "attendance_frame_max_age", "attendance_max_frame_gap",
-    "attendance_face_threshold", "attendance_face_margin", "attendance_face_confirmations",
-    "attendance_face_window", "attendance_face_interval", "attendance_face_min_size",
-    "attendance_face_det_score", "attendance_face_blur_min",
     "attendance_live_gap_minutes", "attendance_day_gap_minutes",
     "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
     "recording_retention_days", "recording_max_bytes",
@@ -34,6 +30,10 @@ EDITABLE = (
 RETIRED_KEYS = frozenset({
     "ai_cameras", "attendance_evidence_keep_days",
     "telegram_notify_global_transition", "telegram_notify_global_new", "mc_debug",
+    "attendance_ai_fps", "attendance_frame_max_age", "attendance_max_frame_gap",
+    "attendance_face_threshold", "attendance_face_margin", "attendance_face_confirmations",
+    "attendance_face_window", "attendance_face_interval", "attendance_face_min_size",
+    "attendance_face_det_score", "attendance_face_blur_min",
 })
 SECRET = "telegram_bot_token"
 # One writer across service instances in this single-worker deployment. Read/CAS/
@@ -117,9 +117,6 @@ def validate_values(values, settings_cls):
             field = settings_cls.model_fields[name]
             annotation = Annotated[field.annotation, *field.metadata] if field.metadata else field.annotation
             result[name] = TypeAdapter(annotation).validate_python(value, strict=True)
-        if ("attendance_face_window" in result and "attendance_face_interval" in result
-                and result["attendance_face_interval"] > result["attendance_face_window"]):
-            raise ValueError("ATTENDANCE_INTERVAL_EXCEEDS_WINDOW")
     except (ValidationError, ValueError, TypeError, OverflowError):
         raise OverrideError("OPERATOR_SETTINGS_INVALID_VALUES") from None
     return result

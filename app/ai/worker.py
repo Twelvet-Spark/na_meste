@@ -1,7 +1,7 @@
-"""Single inference owner: recognition → doorway → presence.
+"""Single inference owner: recognition → presence.
 
-Only this thread mutates local trajectories and track identities. Presence and door
-crossings go to the in-memory PresenceRecorder; the flusher thread owns the database.
+Only this thread mutates local trajectories and track identities. Presence goes to the
+in-memory PresenceRecorder; the flusher thread owns the database.
 Reader publication remains the transaction-captured CameraSource interface.
 """
 import logging
@@ -15,7 +15,6 @@ from typing import Optional
 import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.ai.doorway import DoorwayCalibration, DoorwayDetector
 from app.ai.face_detector import FaceEngine
 from app.ai.face_probe import DIRECTORY as FACE_PROBE_DIRECTORY, FaceProbe
 from app.ai.face_recognition import EmbeddingStore
@@ -92,7 +91,6 @@ class DetectionState:
                 "frame_width": int(packet.frame.shape[1]) if packet is not None else None,
                 "frame_height": int(packet.frame.shape[0]) if packet is not None else None,
                 "gallery_revision": configuration.gallery_revision if configuration is not None else None,
-                "calibration_revision": configuration.calibration_revision if configuration is not None else None,
                 "observed_at": ((packet.received_at.replace(tzinfo=timezone.utc)
                                  if packet.received_at.tzinfo is None else packet.received_at)
                                 .astimezone(timezone.utc).isoformat()) if packet is not None else None,
@@ -138,11 +136,7 @@ class DetectionState:
 @dataclass(frozen=True, slots=True)
 class _CameraConfiguration:
     source_revision: int
-    calibration_revision: int
     enabled: bool
-    attendance: bool
-    role: str | None
-    calibration: DoorwayCalibration | None
     gallery_revision: int
     ai_enabled: bool
     # Changing the AI rate must neither reset a camera nor discard in-flight frames.
@@ -182,16 +176,15 @@ def loaded_providers(*, detector=None, live=None, enroll=None):
 
 
 class AIWorker(threading.Thread):
-    def __init__(self, manager, service, presence, detection_state, *, doorway=None, journal=None):
+    def __init__(self, manager, service, presence, detection_state, *, journal=None):
         super().__init__(name="ai-worker", daemon=True)
         self.manager, self.service, self.presence = manager, service, presence
         self.state, self.journal = detection_state, journal
         self._journal_generations = {}
         self._visit_bindings = OrderedDict()
         self._identities = OrderedDict()
-        self.doorway = doorway if doorway is not None else DoorwayDetector()
         self._stop_event = threading.Event()
-        self._last_seq, self._last_received = {}, {}
+        self._last_seq = {}
         self._streams, self._configurations = {}, {}
         self._reset_epochs, self._retry_after = {}, {}
         self._gallery_revision = service.store.revision if service.store is not None else None
@@ -229,35 +222,9 @@ class AIWorker(threading.Thread):
             delay = min(delay, min(retries))
         return delay if delay > 0 else .001
 
-
-    def _record_crossings(self, crossings, configurations=None):
-        """Fence admission against TIME_OFF commits, including delayed doorway expirations."""
-        if not crossings:
-            return
-        with publication_guard(self.presence.engine):
-            current = self._read_configurations() if configurations is None else configurations
-            for crossing in crossings:
-                if crossing.direction not in ("ENTRY", "EXIT"):
-                    continue
-                camera_id, stream, generation, track = crossing.track_key
-                config = current.get(camera_id)
-                if config is None or not config.time_tracking:
-                    continue
-                employee_id = crossing.confirmed_employee_id
-                if employee_id is None:
-                    identity = self._identities.get((camera_id, generation, track))
-                    employee_id = identity.employee_id if identity is not None else None
-                if employee_id is None:
-                    continue
-                self.presence.record_crossing(
-                    source_key=f"camera:{camera_id}:{stream}:{generation}:{track}:{crossing.crossing_index}",
-                    camera_id=camera_id, employee_id=employee_id, direction=crossing.direction,
-                    occurred_at=crossing.occurred_at)
-
     def flush(self, reason):
         for camera_id in list(self._configurations):
             self._reset_camera(camera_id, reason)
-        self._record_crossings(self.doorway.expire(time.monotonic()))
 
     def inference_snapshot(self):
         result = self.metrics.snapshots(time.monotonic())
@@ -298,9 +265,7 @@ class AIWorker(threading.Thread):
             self._gallery_revision = revision
         try:
             packets = self._collect_frames()
-            selected = self.scheduler.select(
-                (item[0] for item in packets), time.monotonic(),
-                attendance_ids=(camera_id for camera_id, _packet, config in packets if config.attendance))
+            selected = self.scheduler.select((item[0] for item in packets), time.monotonic())
             # Configuration is re-read at admission, not inferred from cached readers.
             configurations = self._read_configurations() if selected or self.journal is not None else {}
             if self.journal is not None:
@@ -311,7 +276,6 @@ class AIWorker(threading.Thread):
             logger.exception("Attendance camera configuration unavailable")
             for camera_id in list(self._configurations):
                 self._reset_camera(camera_id, "CONFIGURATION_UNAVAILABLE")
-            self._record_crossings(self.doorway.expire(now))
             return False
         candidates = {camera_id: config for camera_id, _packet, config in packets}
         if selected and configurations:
@@ -338,21 +302,16 @@ class AIWorker(threading.Thread):
             if not self._is_current(camera_id, packet, config, reader, epoch, revision, configurations):
                 self._reset_camera(camera_id, "SOURCE_CHANGED")
                 continue
-            if config.attendance and time.monotonic() - packet.received_mono > settings.attendance_frame_max_age:
-                self._reset_camera(camera_id, "FRAME_GAP")
-                continue
             submissions.append((camera_id, packet, config, reader, epoch))
             self.metrics.pending(camera_id, packet.received_mono)
             self.metrics.admit_packet(camera_id, packet, reader_token=id(reader))
         if not submissions:
-            self._record_crossings(self.doorway.expire(time.monotonic()))
             self.metrics.snapshots(time.monotonic())
             return False
         started = time.monotonic()
         try:
             outcomes = self.service.process_batch([
-                RecognitionInput(camera_id, packet, config.attendance)
-                for camera_id, packet, config, _reader, _epoch in submissions])
+                RecognitionInput(camera_id, packet) for camera_id, packet, _config, _reader, _epoch in submissions])
             if len(outcomes) != len(submissions):
                 raise ValueError("Recognition batch omitted a camera")
             completed = time.monotonic()
@@ -373,10 +332,8 @@ class AIWorker(threading.Thread):
                 self.metrics.complete(camera_id, packet.received_mono, completed,
                                       skipped=skipped, error_code="AI_UNAVAILABLE", started_mono=started)
                 self.state.update(camera_id, [], packet=packet)
-            self._record_crossings(self.doorway.expire(completed))
             self.metrics.snapshots(completed)
             return True
-        self._record_crossings(self.doorway.expire(time.monotonic()))
         self.metrics.snapshots(time.monotonic())
         return True
 
@@ -396,12 +353,8 @@ class AIWorker(threading.Thread):
                 config = configurations[camera_id]
                 self._configurations[camera_id] = config
                 self._last_seq[camera_id] = packet.seq
-                self._last_received[camera_id] = packet.received_mono
                 self._observe_journal(camera_id, packet, outcome)
                 identities = self._observe_presence(camera_id, packet, outcome, config)
-                if config.calibration is not None:
-                    self._record_crossings(
-                        self.doorway.process(packet, camera_id, outcome, config.calibration), configurations)
                 self.state.update(camera_id, outcome.detections, packet=packet,
                                   generation=outcome.tracking_generation, configuration=config,
                                   identities=identities,
@@ -413,9 +366,7 @@ class AIWorker(threading.Thread):
                 if self._face_probe is not None:
                     window = self._face_probe.window_for(camera_id)
                     if window is not None:
-                        threshold = (settings.attendance_face_threshold if config.attendance
-                                     else self.service.min_confidence)
-                        window.observe(outcome, threshold)
+                        window.observe(outcome, self.service.min_confidence)
 
     def _observe_journal(self, camera_id, packet, outcome):
         if self.journal is None:
@@ -515,13 +466,12 @@ class AIWorker(threading.Thread):
             self.journal.reset_camera(camera_id, generation, reason)
         for key in [key for key in self._visit_bindings if key[0] == camera_id]:
             self._visit_bindings.pop(key)
-        self._record_crossings(self.doorway.reset_camera(camera_id, reason))
         for key in [key for key in self._identities if key[0] == camera_id]:
             self._identities.pop(key)
         self.service.reset_camera(camera_id)
         self.state.drop_camera(camera_id)
         self.metrics.clear_pending(camera_id)
-        for mapping in (self._streams, self._last_seq, self._last_received, self._retry_after):
+        for mapping in (self._streams, self._last_seq, self._retry_after):
             mapping.pop(camera_id, None)
 
     def _read_configurations(self):
@@ -533,16 +483,8 @@ class AIWorker(threading.Thread):
             for config, camera_enabled, profile in db.query(AttendanceCamera, Camera.enabled, CameraProfile).join(
                     Camera, Camera.id == AttendanceCamera.camera_id).join(
                     CameraProfile, CameraProfile.camera_id == AttendanceCamera.camera_id):
-                attendance = config.enabled and config.role is not None
-                calibration = None
-                if attendance:
-                    calibration = DoorwayCalibration(
-                        config.camera_id, config.role, config.revision, config.source_revision,
-                        tuple(config.line_start), tuple(config.line_end), tuple(config.inside_point),
-                        config.reference_width, config.reference_height)
                 result[config.camera_id] = _CameraConfiguration(
-                    config.source_revision, config.revision, camera_enabled,
-                    attendance, config.role, calibration, runtime.gallery_revision,
+                    config.source_revision, camera_enabled, runtime.gallery_revision,
                     profile.ai_enabled, profile.ai_fps, profile.time_tracking)
             return result
         return read_snapshot(self.presence.engine, read)
@@ -568,7 +510,7 @@ class AIWorker(threading.Thread):
             if previous is not None and previous != config:
                 reason = ("SOURCE_CHANGED" if previous.source_revision != config.source_revision else
                           "GALLERY_CHANGED" if previous.gallery_revision != config.gallery_revision else
-                          "CALIBRATION_CHANGED")
+                          "CONFIGURATION_CHANGED")
                 self._reset_camera(camera_id, reason)
             self._configurations[camera_id] = config
             self.metrics.configure(camera_id, self._fps(config), now)
@@ -590,23 +532,8 @@ class AIWorker(threading.Thread):
                 self._reset_camera(camera_id, "STREAM_RESET")
                 self.metrics.configure(camera_id, self._fps(config), now)
             self._streams[camera_id] = stream
-            age = now - packet.received_mono
-            if config.attendance and age > settings.attendance_frame_max_age:
-                if camera_id in self._last_received:
-                    self._reset_camera(camera_id, "FRAME_GAP")
-                continue
             if packet.seq <= self._last_seq.get(camera_id, 0):
-                if config.attendance and camera_id in self._last_received and age > settings.attendance_max_frame_gap:
-                    self._reset_camera(camera_id, "FRAME_GAP")
-                    self._streams[camera_id] = stream
-                    self._last_seq[camera_id] = packet.seq
                 continue
-            previous_receipt = self._last_received.get(camera_id)
-            if (config.attendance and previous_receipt is not None
-                    and packet.received_mono - previous_receipt > settings.attendance_max_frame_gap):
-                self._reset_camera(camera_id, "FRAME_GAP")
-                self._streams[camera_id] = stream
-                self.metrics.configure(camera_id, self._fps(config), now)
             packets.append((camera_id, packet, config))
             self.metrics.pending(camera_id, packet.received_mono)
         self._runnable_ids = {camera_id for camera_id, _packet, _config in packets}
@@ -614,7 +541,7 @@ class AIWorker(threading.Thread):
 
     @staticmethod
     def _fps(config):
-        return settings.attendance_ai_fps if config.attendance else (config.ai_fps or settings.ai_fps)
+        return config.ai_fps or settings.ai_fps
 
     @staticmethod
     def _camera_ids(reader_ids, configurations):

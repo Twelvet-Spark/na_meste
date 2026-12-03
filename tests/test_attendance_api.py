@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.api import attendance
 from app.database.database import get_db
-from app.database.models import DoorCrossing, PresenceSegment
+from app.database.models import DoorCrossing, ManualPresenceInterval, PresenceExclusion, PresenceSegment
 from app.services.presence_recorder import PresenceRecorder
 from operator_test_support import Client
 from test_presence_recorder import database
@@ -151,23 +152,28 @@ def csv_export_has_bom_header_and_rows():
 
 
 @test
-def timeline_shows_sessions_door_gaps_and_excluded_rows():
+def timeline_shows_one_bridged_session_and_ignores_retired_history():
     with api() as (client, engine):
         seed(engine, 1, 1, local(9), local(11, 40))
         seed(engine, 1, 2, local(12), local(15))
         with Session(engine) as db:
             db.add_all([
-                DoorCrossing(source_key="a", camera_id=1, employee_id=1, direction="EXIT", occurred_at=local(11, 40)),
-                DoorCrossing(source_key="b", camera_id=1, employee_id=1, direction="ENTRY", occurred_at=local(12)),
+                DoorCrossing(source_key="old-exit", camera_id=1, employee_id=1,
+                             direction="EXIT", occurred_at=local(11, 40)),
+                DoorCrossing(source_key="old-entry", camera_id=1, employee_id=1,
+                             direction="ENTRY", occurred_at=local(12)),
+                ManualPresenceInterval(request_id=str(uuid4()), employee_id=1, actor="Test",
+                                       reason="Legacy", started_at=local(8), ended_at=local(9)),
+                PresenceExclusion(request_id=str(uuid4()), employee_id=1, actor="Test",
+                                  reason="Legacy", started_at=local(13), ended_at=local(14)),
             ])
             db.commit()
         line = get(client, "/api/attendance/timeline?employee_id=1&date=2026-03-10")
-        assert line["worked_ms"] == 21600000 - 1200000 and line["method"] == "FINAL"
-        assert len(line["sessions"]) == 2 and len(line["door_gaps"]) == 1
-        assert line["door_gaps"][0] == {"started_at": "2026-03-10T11:40:00+05:00",
-                                        "ended_at": "2026-03-10T12:00:00+05:00"}
+        assert line["worked_ms"] == 21600000 and line["method"] == "FINAL"
+        assert line["sessions"] == [{"started_at": "2026-03-10T09:00:00+05:00",
+                                     "ended_at": "2026-03-10T15:00:00+05:00"}]
         assert [s["camera_name"] for s in line["segments"]] == ["Вход", "Зал"]
-        assert [c["direction"] for c in line["crossings"]] == ["EXIT", "ENTRY"]
+        assert not {"door_gaps", "crossings", "manual", "exclusions"} & line.keys()
         get(client, "/api/attendance/timeline?employee_id=99&date=2026-03-10", 404)
 
 

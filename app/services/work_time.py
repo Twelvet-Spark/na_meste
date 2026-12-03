@@ -2,15 +2,14 @@
 
 Inputs are naive-UTC instants. A day is the half-open interval [lower, upper).
 No I/O and no clocks: callers pass `as_of`, so results are deterministic.
+Work time is the union of the face presence segments, bridged across gaps up to
+`attendance_live_gap_minutes` (a running day) or `attendance_day_gap_minutes` (a finished day).
 """
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal
 
 from app.config import settings
-
-DOOR_SNAP = timedelta(seconds=30)
-_PRIORITY = {"SEGMENT": 1, "DOOR": 0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,15 +21,7 @@ class Span:
 @dataclass(frozen=True, slots=True)
 class Mark(Span):
     face_seen: bool
-    source: Literal["SEGMENT", "DOOR"]
     camera_id: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class Crossing:
-    at: datetime
-    direction: Literal["ENTRY", "EXIT"]
-    camera_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,35 +31,30 @@ class DayResult:
     worked: timedelta
     first: datetime | None
     last: datetime | None
-    door_gaps: tuple[Span, ...]
     last_mark: Mark | None
 
 
-def _clip(span: Span, lower: datetime, upper: datetime) -> Span | None:
-    if span.start == span.end:
-        return span if lower <= span.start < upper else None
-    if isinstance(span, Mark) and span.source == "SEGMENT" and span.end == lower:
+def _clip(mark: Mark, lower: datetime, upper: datetime) -> Mark | None:
+    if mark.start == mark.end:
+        return mark if lower <= mark.start < upper else None
+    if mark.end == lower:
         # last_seen_at is an inclusive observation: a segment ending exactly at `lower` still touches the day.
-        return replace(span, start=lower)
-    clipped = replace(span, start=max(span.start, lower), end=min(span.end, upper))
+        return replace(mark, start=lower)
+    clipped = replace(mark, start=max(mark.start, lower), end=min(mark.end, upper))
     return clipped if clipped.start < clipped.end else None
 
 
-def compute_day(*, segments: list[Mark], crossings: list[Crossing], lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
+def compute_day(*, segments: list[Mark], lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
     final = as_of >= upper
     bridge = timedelta(minutes=settings.attendance_day_gap_minutes if final
                        else settings.attendance_live_gap_minutes)
-    clipped_segments = [c for c in (_clip(mark, lower, upper) for mark in segments) if c is not None]
-    marks: list[Mark] = list(clipped_segments)
-    kept = [c for c in crossings if lower <= c.at < upper]
-    for crossing in kept:
-        marks.append(Mark(crossing.at, crossing.at, False, "DOOR", crossing.camera_id))
+    marks = [c for c in (_clip(mark, lower, upper) for mark in segments) if c is not None]
 
     method = "FINAL" if final else "LIVE"
     if not marks:
-        return DayResult(method, (), timedelta(0), None, None, (), None)
+        return DayResult(method, (), timedelta(0), None, None, None)
 
-    last_mark = max(marks, key=lambda m: (m.end, _PRIORITY[m.source]))
+    last_mark = max(marks, key=lambda m: m.end)
     marks.sort(key=lambda m: (m.start, m.end))
     pieces: list[Span] = []
     for mark in marks:
@@ -78,22 +64,14 @@ def compute_day(*, segments: list[Mark], crossings: list[Crossing], lower: datet
         else:
             pieces.append(Span(mark.start, mark.end))
 
-    exits = [c.at for c in kept if c.direction == "EXIT"]
-    entries = [c.at for c in kept if c.direction == "ENTRY"]
     sessions: list[Span] = []
-    door_gaps: list[Span] = []
     current = pieces[0]
     for previous, following in zip(pieces, pieces[1:]):
-        door_closed = (any(previous.end - DOOR_SNAP <= at <= previous.end for at in exits)
-                       and any(following.start <= at <= following.start + DOOR_SNAP for at in entries))
-        if door_closed:
-            door_gaps.append(Span(previous.end, following.start))
-        if following.start - previous.end <= bridge and not door_closed:
+        if following.start - previous.end <= bridge:
             current = Span(current.start, following.end)
         else:
             sessions.append(current)
             current = following
     sessions.append(current)
     worked = sum((s.end - s.start for s in sessions), timedelta(0))
-    return DayResult(method, tuple(sessions), worked, pieces[0].start, pieces[-1].end,
-                     tuple(door_gaps), last_mark)
+    return DayResult(method, tuple(sessions), worked, pieces[0].start, pieces[-1].end, last_mark)

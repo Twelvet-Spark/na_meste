@@ -33,8 +33,8 @@ def test_repeated_failed_batches_cannot_restart_capacity_hysteresis():
         clock = Clock()
         worker, manager, observations = worker_for(engine, service, clock)
         observations.y = .3
-        a, b = contexts(clock)
-        with a, b:
+        a = contexts(clock)
+        with a:
             with patch.object(worker.service, "process_batch", side_effect=RuntimeError("injected inference failure")), \
                     TestCase().assertLogs("app.ai.worker", level=logging.ERROR):
                 for _ in range(12):
@@ -65,8 +65,8 @@ def test_reconnect_keeps_both_windows_until_expiry_but_analysis_removal_retires_
                 clock.advance(.2)
                 slow_once = False
             return result
-        a, b = contexts(clock)
-        with a, b, patch.object(worker.service, "process_batch", side_effect=inferred):
+        a = contexts(clock)
+        with a, patch.object(worker.service, "process_batch", side_effect=inferred):
             publish(manager, clock)
             assert worker.step()
             clock.advance(.2)
@@ -102,8 +102,8 @@ def test_offline_and_cooldown_do_not_force_tight_polling_or_block_healthy_camera
         def inferred(inputs):
             batches.append([item.camera_id for item in inputs])
             return original(inputs)
-        a, b = contexts(clock)
-        with a, b, patch.object(worker.service, "process_batch", side_effect=inferred):
+        a = contexts(clock)
+        with a, patch.object(worker.service, "process_batch", side_effect=inferred):
             publish(manager, clock, 1)
             publish(manager, clock, 3)
             assert worker.step()
@@ -128,11 +128,9 @@ def test_source_frame_skips_are_not_missed_deadlines_and_restart_never_inflates_
     with database() as (engine, service):
         clock = Clock()
         worker, manager, observations = worker_for(engine, service, clock)
-        with immediate_session(engine) as db:
-            db.get(AttendanceCamera, 1).enabled = False
         observations.y = .3
-        a, b = contexts(clock)
-        with a, b, patch.object(settings, "ai_fps", 5.):
+        a = contexts(clock)
+        with a, patch.object(settings, "ai_fps", 5.):
             publish(manager, clock)
             assert worker.step()
             clock.advance(.2)
@@ -165,9 +163,8 @@ def test_ten_and_thirty_cameras_with_nonzero_batch_cost_keep_due_service_fair():
                 clock.advance(.005 + .002 * len(inputs))
                 return result
             started, next_source = clock.mono, clock.mono
-            a, b = contexts(clock)
-            with a, b, patch.object(settings, "ai_fps", 5.), \
-                    patch.object(settings, "attendance_ai_fps", 10.), \
+            a = contexts(clock)
+            with a, patch.object(settings, "ai_fps", 5.), \
                     patch.object(worker.service, "process_batch", side_effect=costed):
                 while clock.mono - started < 25.:
                     while next_source <= clock.mono + 1e-9:
@@ -182,7 +179,7 @@ def test_ten_and_thirty_cameras_with_nonzero_batch_cost_keep_due_service_fair():
                 measurements = worker.inference_snapshot()
                 assert set(measurements) == set(range(1, camera_count + 1))
                 for camera_id, view in measurements.items():
-                    minimum = 8. if camera_id in (1, 2) else 4.5
+                    minimum = 4.5
                     assert view["processed_fps_10s"] >= minimum, (camera_count, camera_id, view)
                     assert view["completion_age_p95_seconds"] <= 1., (camera_count, camera_id, view)
                 print(f"MEASURED synthetic-cost cameras={camera_count}, batch=4, fixed=5ms + 2ms/frame")

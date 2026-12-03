@@ -28,7 +28,6 @@ from sqlalchemy.orm import Session
 from app.ai.face_detector import FaceInfo
 from app.ai.face_recognition import EmbeddingStore
 from app.ai.recognition_service import RecognitionInput, RecognitionService
-from app.config import settings
 from app.database.attendance_schema import initialize_attendance_schema
 from app.database.models import AttendanceRuntime, Employee, EmployeeFace, FaceModelMetadata
 from app.services import employee_service
@@ -135,14 +134,15 @@ class Faces:
 
 def recognition(engine, **kwargs):
     people, faces, store = Persons(), Faces(), load_store(engine)
-    return RecognitionService(people, faces, store, min_hits=1, **kwargs), people, faces, store
+    options = {"retry_interval": .25, "live_face_recheck_interval": .25, "live_face_window": 1.5, **kwargs}
+    return RecognitionService(people, faces, store, min_hits=1, **options), people, faces, store
 
 
-def process(service, seq, mono, *, attendance=True):
+def process(service, seq, mono):
     packet = FramePacket(
         "recognition-test", 1, seq, STAMP + timedelta(seconds=mono - 10.), mono, FRAME,
     )
-    return service.process_batch([RecognitionInput(1, packet, attendance)])[0]
+    return service.process_batch([RecognitionInput(1, packet)])[0]
 
 
 def detection(service, seq, mono, **kwargs):
@@ -207,7 +207,7 @@ def test_invalid_gallery_samples_cannot_poison_valid_employee_match():
 
 
 @test
-def test_attendance_near_tie_never_confirms_even_after_many_frames():
+def test_near_tie_never_confirms_even_after_many_frames():
     with database([(1, vector()), (2, vector(.98, .199))]) as engine:
         service, _people, _faces, _store = recognition(engine)
         for seq in range(1, 8):
@@ -282,7 +282,7 @@ def test_sampling_interval_cannot_accelerate_confirmation_with_fast_frames():
 
 
 @test
-def test_votes_older_than_window_cannot_confirm_a_new_crossing():
+def test_votes_older_than_window_cannot_confirm_an_identity():
     with database() as engine:
         service, _people, _faces, _store = recognition(engine)
         assert detection(service, 1, 10.).employee_id is None
@@ -318,18 +318,6 @@ def test_conflicting_employee_immediately_invalidates_old_confirmation():
         assert detection(service, 4, 10.75).employee_id is None
         assert detection(service, 5, 11.).employee_id is None
         assert detection(service, 6, 11.25).employee_id == 2
-
-
-@test
-@patch.object(settings, "attendance_max_frame_gap", 2.0)
-def test_confirmation_expires_without_a_new_distinct_supporting_observation():
-    with database() as engine:
-        service, _people, _faces, _store = recognition(engine)
-        confirm(service)
-        assert detection(service, 3, 11.).employee_id == 1
-        assert detection(service, 3, 11.26).employee_id is None
-        assert detection(service, 4, 11.5).employee_id is None
-
 
 @test
 def test_lost_and_ambiguous_lifecycle_clear_votes_before_reacquisition():
@@ -518,7 +506,7 @@ def test_shared_face_center_is_rejected_even_when_other_person_is_not_display_el
 @test
 def test_bad_quality_and_nonfinite_embedding_break_live_confirmation():
     bad = [face(aligned=None), face(aligned=np.zeros((112, 112, 3), dtype=np.uint8)),
-           face(det_score=.79), face(bbox=np.array([30., 30., 109., 130.])),
+           face(det_score=.79), face(bbox=np.array([30., 30., 77., 130.])),
            face(embedding=np.full(512, np.nan, dtype=np.float32)),
            face(embedding=np.zeros(512, dtype=np.float32))]
     for observation in bad:
@@ -532,12 +520,12 @@ def test_bad_quality_and_nonfinite_embedding_break_live_confirmation():
 
 
 @test
-def test_nonattendance_camera_retains_its_existing_threshold_and_confirmation_count():
+def test_live_threshold_and_confirmation_count_are_configurable():
     with database([(1, vector(.5, .8660254))]) as engine:
         service, _people, _faces, _store = recognition(
             engine, min_confidence=.45, min_confirmations=2, retry_interval=.25)
-        assert detection(service, 1, 10., attendance=False).employee_id is None
-        assert detection(service, 2, 10.25, attendance=False).employee_id == 1
+        assert detection(service, 1, 10.).employee_id is None
+        assert detection(service, 2, 10.25).employee_id == 1
 
 
 @test

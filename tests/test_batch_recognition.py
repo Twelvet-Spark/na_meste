@@ -74,9 +74,9 @@ class Faces:
         return np.stack([vector() for _crop in crops])
 
 
-def process(service, seq, mono, *, camera=1, attendance=False, **kwargs):
+def process(service, seq, mono, *, camera=1, **kwargs):
     return service.process_batch([
-        RecognitionInput(camera, packet(seq, mono, **kwargs), attendance),
+        RecognitionInput(camera, packet(seq, mono, **kwargs)),
     ])[0]
 
 
@@ -260,7 +260,7 @@ def test_engine_gallery_model_mismatch_never_detects_faces_or_confirms():
 
 
 @test
-def test_ordinary_margin_window_and_retry_cannot_borrow_attendance_policy():
+def test_live_margin_window_and_retry_control_confirmation():
     with database([(1, vector()), (2, vector(.95, .31225))]) as engine:
         service = RecognitionService(Detector(), Faces(), load_store(engine), min_hits=1)
         for seq in range(1, 5):
@@ -352,34 +352,6 @@ def test_embedding_budget_rotates_tracks_and_deferral_is_not_negative_evidence()
 
 
 @test
-def test_attendance_attempts_precede_ordinary_budget_and_keep_independent_native_minimum():
-    with database() as engine:
-        people = [(np.array([i * 300. + 20., 0., i * 300. + 220., 500.]), .99)
-                  for i in range(16)]
-        faces = Faces([face(bbox=np.array([30., 30., 90., 90.]))])
-        detector = Detector(people)
-        service = RecognitionService(detector, faces, load_store(engine), min_hits=1)
-        image = np.zeros((600, 4900, 3), dtype=np.uint8)
-        outcomes = service.process_batch([
-            RecognitionInput(1, packet(frame=image)),
-            RecognitionInput(2, packet(frame=image, stream="attendance"), True),
-        ])
-        assert len(outcomes[0].observed_tracks) == len(outcomes[1].observed_tracks) == 16
-        assert outcomes[0].face_deferred == 0
-        assert all("FACE_TOO_SMALL" in item.identity_reason_codes for item in outcomes[1].observed_tracks)
-        assert [len(chunk) for chunk in faces.chunks] == [16]
-        # With eligible attendance faces they take all 16 slots, irrespective of
-        # camera input ordering; ordinary work is explicitly deferred.
-        faces.observations = [face()]
-        outcomes = service.process_batch([
-            RecognitionInput(1, packet(2, 10.5, frame=image)),
-            RecognitionInput(2, packet(2, 10.5, frame=image, stream="attendance"), True),
-        ])
-        assert outcomes[0].face_deferred == 16 and outcomes[1].face_deferred == 0
-        assert all(item.fresh_face_evidence is not None for item in outcomes[1].observed_tracks)
-
-
-@test
 def test_ordinary_low_similarity_does_not_confirm_with_an_unambiguous_owner():
     with database([(1, vector(.59, np.sqrt(1. - .59 ** 2)))]) as engine:
         service = RecognitionService(Detector(), Faces(), load_store(engine), min_hits=1)
@@ -397,18 +369,6 @@ def test_positive_ordinary_recheck_retains_confirmation_without_fabricating_vote
         assert result.employee_id == 1
         assert result.fresh_face_evidence.supporting_frame_sequences == (4,)
         assert result.fresh_face_evidence.confirmed_at_mono == 11.
-
-
-@test
-def test_attendance_switch_cannot_borrow_ordinary_identity_even_on_replayed_pixels():
-    with database() as engine:
-        service = RecognitionService(Detector(), Faces(), load_store(engine), min_hits=1)
-        confirmed(service)
-        replay = process(service, 3, 11., attendance=True)
-        assert not replay.observed_tracks and replay.detections[0].employee_id is None
-        assert process(service, 4, 11.25, attendance=True).detections[0].employee_id is None
-        assert process(service, 5, 11.5, attendance=True).detections[0].employee_id is None
-        assert process(service, 6, 11.75, attendance=True).detections[0].employee_id == 1
 
 
 @test

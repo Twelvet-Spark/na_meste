@@ -257,9 +257,8 @@ def list_cameras(db: Session) -> list[Camera]:
 
 
 def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
-    """Profile and attendance state for many cameras in one query."""
-    rows = db.query(CameraProfile, Workplace.name, Workplace.active, AttendanceCamera.enabled,
-                    AttendanceCamera.role, AttendanceCamera.source_revision).outerjoin(
+    """Profile and source revision for many cameras in one query."""
+    rows = db.query(CameraProfile, Workplace.name, Workplace.active, AttendanceCamera.source_revision).outerjoin(
         Workplace, Workplace.id == CameraProfile.workplace_id).outerjoin(
         AttendanceCamera, AttendanceCamera.camera_id == CameraProfile.camera_id).filter(
         CameraProfile.camera_id.in_(list(ids))).all()
@@ -268,8 +267,8 @@ def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
                     "workplace_active": workplace_active, "zone": profile.zone,
                     "ai_enabled": profile.ai_enabled, "ai_fps": profile.ai_fps,
                     "time_tracking": profile.time_tracking, "revision": profile.revision},
-        "attendance": {"enabled": bool(enabled), "role": role, "source_revision": source_revision}}
-        for profile, workplace_name, workplace_active, enabled, role, source_revision in rows}
+        "attendance": {"source_revision": source_revision}}
+        for profile, workplace_name, workplace_active, source_revision in rows}
 
 
 def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None = None) -> dict:
@@ -455,8 +454,6 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
                     changed.add(field)
             if changed & CONNECTION_FIELDS:
                 config.source_revision += 1
-                config.revision += 1
-                config.enabled = False
             if "archive" in data.model_fields_set:
                 actual_revision = archive.revision if archive is not None else None
                 if data.expected_archive_revision != actual_revision:

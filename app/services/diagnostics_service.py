@@ -252,8 +252,6 @@ class DiagnosticsService:
         return {"cameras": len(rows), "time_tracking_cameras": len(tracked), "time_tracking_online": online,
                 "face_available": store is not None,
                 "recorder": {"open_segments": number(raw.get("open_segments"), integer=True),
-                             "pending_crossings": number(raw.get("pending_crossings"), integer=True),
-                             "dropped_crossings": number(raw.get("dropped_crossings"), integer=True),
                              "last_flush_at": timestamp(raw.get("last_flush_at")),
                              "last_error": safe_code(error) if error else None},
                 "error_code": None}
@@ -421,8 +419,7 @@ class DiagnosticsService:
     def status(self):
         time_tracking = self._isolated(self._time_tracking, {
             "cameras": 0, "time_tracking_cameras": 0, "time_tracking_online": 0, "face_available": False,
-            "recorder": {"open_segments": None, "pending_crossings": None, "dropped_crossings": None,
-                         "last_flush_at": None, "last_error": None}})
+            "recorder": {"open_segments": None, "last_flush_at": None, "last_error": None}})
         startup_error = getattr(self.state, "ai_startup_error", None)
         def tools():
             manager = self.state.manager

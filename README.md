@@ -62,5 +62,5 @@ NVIDIA определяется автоматически; принудител
 ## Документация
 
 - [docs/REFERENCE.md](docs/REFERENCE.md) — интерфейс, API, трекинг, конфигурация, перенос настроек.
-- [ATTENDANCE.md](ATTENDANCE.md) — правила учёта и корректировки.
+- [ATTENDANCE.md](ATTENDANCE.md) — правила учёта рабочего времени.
 - [RUNBOOK.md](RUNBOOK.md) — эксплуатация и диагностика (на английском).

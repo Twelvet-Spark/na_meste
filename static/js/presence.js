@@ -5,8 +5,7 @@ const $ = (id) => document.getElementById(id);
 const UI = window.OperatorUI;
 const api = UI.api;
 const state = { tab: null, employees: [], status: null, reportLoaded: false, warnings: '', activeLoad: 0, reportLoad: 0 };
-const sourceLabels = { FACE: 'по лицу', REID: 'по внешности', DOOR: 'проход' };
-const directionLabels = { ENTRY: 'Вход', EXIT: 'Выход' };
+const sourceLabels = { FACE: 'по лицу', REID: 'по внешности' };
 
 function el(tag, text, className) { const node = document.createElement(tag); if (text != null) node.textContent = String(text); if (className) node.className = className; return node; }
 function button(text, action, className = 'btn') { const node = el('button', text, className); node.type = 'button'; node.onclick = action; return node; }
@@ -29,7 +28,7 @@ const methodLabel = (method) => (method === 'FINAL' ? 'Итог дня' : 'Де�
 
 // ---------- status ----------
 function explainer(status) {
-  return `Время считается по всем камерам с включённым «Учёт времени»: сотрудник на месте, пока его узнаёт хотя бы одна камера по лицу. Пока день идёт, перерывы дольше ${status.live_gap_minutes} мин не считаются; после окончания дня считается время от первого до последнего появления за вычетом отсутствий дольше ${status.day_gap_minutes} мин. Выход через дверь и последующий вход не считаются рабочим временем.`;
+  return `Время считается по всем камерам с включённым «Учёт времени». Промежутки до ${status.live_gap_minutes} мин между появлениями сотрудника входят в текущую рабочую сессию. Для закрытого дня этот предел — ${status.day_gap_minutes} мин.`;
 }
 function renderWarnings(status) {
   const items = [];
@@ -201,7 +200,7 @@ function dayMinutes(iso, date) {
   if (day < date) return 0;
   return Number(iso.slice(11, 13)) * 60 + Number(iso.slice(14, 16)) + Number(iso.slice(17, 19) || 0) / 60;
 }
-function dayBar(date, sessions, gaps) {
+function dayBar(date, sessions) {
   const bar = el('div');
   bar.setAttribute('role', 'img');
   bar.setAttribute('aria-label', sessions.length ? `Рабочие сессии: ${sessions.map((s) => `${clock(s.started_at)}–${clock(s.ended_at)}`).join(', ')}` : 'Рабочих сессий нет');
@@ -213,9 +212,7 @@ function dayBar(date, sessions, gaps) {
     node.title = `${title} ${clock(item.started_at)}–${clock(item.ended_at)}`;
     return node;
   };
-  bar.append(
-    ...gaps.map((gap) => block(gap, 'background:repeating-linear-gradient(45deg,var(--md-error) 0 3px,transparent 3px 6px)', 'Проход, не считается')),
-    ...sessions.map((session) => block(session, 'background:var(--md-primary)', 'Работа')));
+  bar.append(...sessions.map((session) => block(session, 'background:var(--md-primary)', 'Работа')));
   const ticks = el('div', null, 'muted');
   ticks.style.cssText = 'display:flex;justify-content:space-between;font-size:12px';
   for (const hour of [0, 6, 12, 18, 24]) ticks.append(el('span', hour));
@@ -236,11 +233,9 @@ function list(title, items, render) {
 function timelineNodes(data) {
   return [
     el('p', `${methodLabel(data.method)} · отработано ${hm(data.worked_ms)}`),
-    dayBar(data.date, data.sessions, data.door_gaps),
+    dayBar(data.date, data.sessions),
     ...list('Сессии', data.sessions, (s) => `${clock(s.started_at)}–${clock(s.ended_at)} (${hm(Date.parse(s.ended_at) - Date.parse(s.started_at))})`),
-    ...list('Выход и вход через дверь — не считается', data.door_gaps, (g) => `${clock(g.started_at)}–${clock(g.ended_at)}`),
     ...list('Наблюдения', data.segments, (s) => `${s.camera_name} · ${clock(s.started_at)}–${clock(s.last_seen_at)} · ${s.face_seen ? 'по лицу' : 'по внешности'}`),
-    ...list('Проходы', data.crossings, (c) => `${directionLabels[c.direction] || c.direction} · ${c.camera_name} · ${stamp(c.occurred_at)}`),
   ];
 }
 $('report-filter').onsubmit = (event) => { event.preventDefault(); loadReport(); };

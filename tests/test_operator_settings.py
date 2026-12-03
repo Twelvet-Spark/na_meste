@@ -57,10 +57,6 @@ EDITABLE = {
     "min_recognition_confidence", "min_confirmations", "face_recognition_retry_interval",
     "live_face_min_size", "live_face_margin", "live_face_window", "live_face_recheck_interval",
     "journal_image_keep_days",
-    "attendance_ai_fps", "attendance_frame_max_age", "attendance_max_frame_gap",
-    "attendance_face_threshold", "attendance_face_margin", "attendance_face_confirmations",
-    "attendance_face_window", "attendance_face_interval", "attendance_face_min_size",
-    "attendance_face_det_score", "attendance_face_blur_min",
     "attendance_live_gap_minutes", "attendance_day_gap_minutes",
     "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
     "recording_retention_days", "recording_max_bytes",
@@ -208,7 +204,7 @@ def test_startup_rejects_unknown_malformed_and_invalid_documents_without_echo():
         json.dumps({"version": 1, "values": {"preview_fps": TOKEN}}).encode(),
         json.dumps({"version": 1, "values": {"telegram_bot_token": TOKEN}, "extra": AUTH}).encode(),
         b'{"version":1,"values":{"ai_fps":NaN}}',
-        b'{"version":1,"values":{"attendance_face_window":1,"attendance_face_interval":2}}',
+        b'{"version":1,"values":{"attendance_live_gap_minutes":60,"attendance_day_gap_minutes":30}}',
     ]
     with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
         path = Path(directory) / "operator-settings.json"
@@ -263,16 +259,11 @@ def test_each_editable_field_accepts_valid_value_and_remains_pending():
         "preview_fps": 30, "rtsp_connect_timeout": 60, "rtsp_reconnect_max_delay": 300,
         "frame_stall_timeout": 120, "ai_enabled": False, "ai_device": "cpu", "ai_fps": 30,
         "stream_output_fps": 30, "stream_hwaccel": "none", "ai_batch_size": 8, "ai_batch_wait_ms": 50,
-        "attendance_ai_fps": 12.5, "attendance_frame_max_age": 2.,
         "min_recognition_confidence": .72, "min_confirmations": 4,
         "face_recognition_retry_interval": .4, "live_face_min_size": 64,
         "live_face_margin": .12, "live_face_window": 3., "live_face_recheck_interval": 3.,
         "journal_image_keep_days": 45,
-        "attendance_max_frame_gap": 1., "attendance_face_threshold": .65,
-        "attendance_face_margin": .12, "attendance_face_confirmations": 4,
-        "attendance_face_window": 2., "attendance_face_interval": .5,
-        "attendance_face_min_size": 90, "attendance_face_det_score": .85,
-        "attendance_face_blur_min": 25., "attendance_live_gap_minutes": 30, "attendance_day_gap_minutes": 90,
+        "attendance_live_gap_minutes": 30, "attendance_day_gap_minutes": 90,
         "telegram_enabled": False, "telegram_bot_token": TOKEN, "telegram_chat_id": "-100123456",
         "telegram_notify_presence": False, "recording_retention_days": 365,
         "recording_max_bytes": 100000000000000,
@@ -289,12 +280,12 @@ def test_each_editable_field_accepts_valid_value_and_remains_pending():
 
 
 @test
-def test_all_numeric_bounds_nonfinite_values_and_crossfield_window_are_enforced():
+def test_all_numeric_bounds_nonfinite_values_and_crossfield_day_gap_are_enforced():
     invalid = {
         "preview_fps": [0, 31, 1.5, True], "rtsp_connect_timeout": [0, 61],
         "rtsp_reconnect_max_delay": [0, 301], "frame_stall_timeout": [0, 121],
         "ai_fps": [0, -1, 30.1, float("nan"), float("inf"), float("-inf")],
-        "ai_device": ["gpu", "", TOKEN], "attendance_ai_fps": [0, float("inf")],
+        "ai_device": ["gpu", "", TOKEN],
         "stream_output_fps": [4, 31, True], "stream_hwaccel": ["gpu", "", "software"],
         "ai_batch_size": [0, 9, 1.5, True], "ai_batch_wait_ms": [-1, 51, 1.5, True],
         "min_recognition_confidence": [-.01, 1.01, float("nan")],
@@ -303,13 +294,6 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_window_are_enforced(
         "live_face_window": [0, 60.1, float("nan")],
         "live_face_recheck_interval": [0, 60.1, float("inf")],
         "journal_image_keep_days": [0, 366, 1.5, True],
-        "attendance_frame_max_age": [0, float("nan")], "attendance_max_frame_gap": [0, float("inf")],
-        "attendance_face_threshold": [-.01, 1.01, float("nan")],
-        "attendance_face_margin": [-.01, 1.01, float("inf")],
-        "attendance_face_confirmations": [0, 1.5], "attendance_face_window": [0, float("inf")],
-        "attendance_face_interval": [0, float("nan")], "attendance_face_min_size": [0, 1.5],
-        "attendance_face_det_score": [-.01, 1.01, float("inf")],
-        "attendance_face_blur_min": [-1, float("nan")],
         "attendance_live_gap_minutes": [0, 241, 1.5, True], "attendance_day_gap_minutes": [0, 721, 1.5, True],
         "recording_retention_days": [0, 366], "recording_max_bytes": [9999999999, 100000000000001],
         "ai_enabled": [None, "not-bool"], "telegram_enabled": [None],
@@ -320,10 +304,6 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_window_are_enforced(
             for value in values:
                 no_secrets(save(f, {key: value}, status=422))
                 assert f.path.read_bytes() == before, key
-        save(f, {"attendance_face_interval": 2}, status=422)
-        save(f, {"attendance_face_window": .1}, status=422)
-        assert f.path.read_bytes() == before
-        save(f, {"attendance_face_window": 2, "attendance_face_interval": 2})
         # A finished day may never forgive less than a running day does.
         save(f, {"attendance_live_gap_minutes": 60, "attendance_day_gap_minutes": 30}, status=422)
         save(f, {"attendance_day_gap_minutes": 20}, status=422)  # below the default live gap of 35
@@ -366,6 +346,21 @@ def test_retired_evidence_keep_days_key_is_dropped_on_read_and_absent_after_save
 
 
 @test
+def test_retired_door_analysis_values_do_not_break_settings_startup_or_save():
+    retired = dict(attendance_ai_fps=10, attendance_frame_max_age=1.0, attendance_max_frame_gap=.75,
+                   attendance_face_threshold=.6, attendance_face_margin=.1, attendance_face_confirmations=3,
+                   attendance_face_window=1.5, attendance_face_interval=.25, attendance_face_min_size=80,
+                   attendance_face_det_score=.8, attendance_face_blur_min=20.)
+    with api(overrides={"preview_fps": 9, **retired}) as f:
+        active = load(f.path, f.env_file).model_dump()
+        assert active["preview_fps"] == 9 and not retired.keys() & active.keys()
+        assert not retired.keys() & get(f)["fields"].keys()
+        save(f, {"ai_fps": 4})
+        assert json.loads(f.path.read_text(encoding="utf-8"))["values"] == {"preview_fps": 9, "ai_fps": 4}
+        save(f, {"attendance_ai_fps": 10}, status=422)
+
+
+@test
 def test_legacy_ai_camera_selection_precedence_is_environment_then_document_then_dotenv():
     from app.operator_settings import legacy_ai_camera_ids
     with tempfile.TemporaryDirectory() as directory:
@@ -400,14 +395,14 @@ def test_partial_save_and_reset_preserve_unrelated_overrides_and_reveal_dotenv()
 
 @test
 def test_reset_validates_next_effective_settings_not_old_active_override():
-    with api(overrides={"attendance_face_window": 3, "attendance_face_interval": 2},
-             dotenv="ATTENDANCE_FACE_WINDOW=1\nATTENDANCE_FACE_INTERVAL=0.25\n") as f:
+    with api(overrides={"attendance_live_gap_minutes": 35, "attendance_day_gap_minutes": 120},
+             dotenv="ATTENDANCE_LIVE_GAP_MINUTES=180\nATTENDANCE_DAY_GAP_MINUTES=240\n") as f:
         before = f.path.read_bytes()
-        save(f, reset_keys=["attendance_face_window"], status=422)
+        save(f, reset_keys=["attendance_live_gap_minutes"], status=422)
         assert f.path.read_bytes() == before
-        view = save(f, reset_keys=["attendance_face_window", "attendance_face_interval"])
-        assert view["pending"]["attendance_face_window"] == 1
-        assert view["pending"]["attendance_face_interval"] == .25
+        view = save(f, reset_keys=["attendance_live_gap_minutes", "attendance_day_gap_minutes"])
+        assert view["pending"]["attendance_live_gap_minutes"] == 180
+        assert view["pending"]["attendance_day_gap_minutes"] == 240
 
 
 @test
@@ -592,7 +587,6 @@ def test_diagnostics_reports_actual_ai_off_camera_off_and_time_tracking_state():
         assert view["time_tracking"]["cameras"] == 1
         assert view["time_tracking"]["time_tracking_cameras"] == 0
         assert view["time_tracking"]["time_tracking_online"] == 0
-        assert view["time_tracking"]["recorder"]["pending_crossings"] == 0
         assert view["time_tracking"]["recorder"]["last_error"] is None
         camera = next(row for row in view["cameras"] if row["id"] == 1)
         assert camera["status"] == "OFFLINE" and camera["reconnect_count"] == 0
