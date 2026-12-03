@@ -197,7 +197,7 @@ class DahuaSetup:
     def discover(self, payload, *, source=None):
         client = DahuaClient(host=payload.nvr_host, http_scheme=payload.http_scheme,
                              http_port=payload.http_port, username=payload.username,
-                             password=payload.password or (source.password if source else ""))
+                             password=payload.password)
         try:
             with self._track(client, source):
                 channels = client.channel_titles()

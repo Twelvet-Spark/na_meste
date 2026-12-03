@@ -112,7 +112,7 @@
       reset(); editing = camera;
       ['nvr_host', 'rtsp_port', 'username'].forEach((name) => { field(name).value = camera[name]; });
       field('password').required = false; field('password').placeholder = 'Пусто — оставить сохранённый пароль';
-      $('setup-password-help').textContent = 'Пустой пароль не меняет сохранённый.';
+      $('setup-password-help').textContent = 'Если меняете адрес, RTSP-порт или логин, введите пароль. Иначе его можно оставить пустым.';
       field('probe_channel').value = camera.channel; field('probe_stream').value = camera.stream_type;
       rows = [{ channel: camera.channel, name: camera.name, stream_type: camera.stream_type, enabled: camera.enabled, selected: true }];
       renderRows(); $('setup-title').textContent = `Изменить камеру: ${camera.name}`;
@@ -153,6 +153,12 @@
   });
   $('setup-discover').addEventListener('click', async () => {
     if (busy) return;
+    if (!field('password').value) {
+      showStep(1);
+      ui.message(live, 'Введите пароль для обнаружения каналов и вернитесь на шаг «Каналы».', 'error');
+      field('password').focus();
+      return;
+    }
     const portField = field('http_port'), value = portField.value.trim(), port = Number(value);
     if (!/^\d{1,5}$/.test(value) || port < 1 || port > 65535) {
       ui.message(discovery, 'Укажите HTTP-порт от 1 до 65535.', 'error');

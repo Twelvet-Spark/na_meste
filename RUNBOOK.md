@@ -53,8 +53,8 @@ The **server**, not the browser, must reach the device. Enable RTSP and obtain i
 
 At `/` (**Камеры**), choose **Добавить устройство**:
 
-1. Enter a bare hostname/IP, separate RTSP port (normally 554), username and password. Do not enter a URL, credentials or port in the host field. IPv6 is accepted with or without brackets. Blank password while editing retains the saved secret.
-2. For a recorder, set the HTTP/HTTPS scheme and port (normally 80/443) to discover channel titles through CGI, or enter channels **1–64** manually. The discovery parameters are not saved. Lack of CGI permission does not prevent manual RTSP setup. Choose a name and `main` (subtype 0) or `sub` (subtype 1) per selected channel.
+1. Enter a bare hostname/IP, separate RTSP port (normally 554), username and password. Do not enter a URL, credentials or port in the host field. IPv6 is accepted with or without brackets. In an edit or test, a blank password is allowed only if the host, RTSP port and username are unchanged.
+2. For a recorder, set the HTTP/HTTPS scheme and port (normally 80/443) to discover channel titles through CGI, or enter channels **1–64** manually. Discovery requires an explicitly entered password; the HTTP parameters are not saved. Lack of CGI permission does not prevent manual RTSP setup. Choose a name and `main` (subtype 0) or `sub` (subtype 1) per selected channel.
 3. Probe the connection, then save and inspect the live preview. The connection test probes metadata; it does not save/start a reader or prove sustained decoding. Saving an enabled camera starts its reader; disabled cameras can be saved for later. Opening preview does not itself start a stopped reader.
 4. Selected recorder channels save in one atomic batch: invalid/duplicate sources reject the batch, without a partial set. Saving a camera does **not** start recording or enable time tracking.
 

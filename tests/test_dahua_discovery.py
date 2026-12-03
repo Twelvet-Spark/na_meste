@@ -355,7 +355,7 @@ def test_committed_source_change_cancels_old_discovery_but_rename_does_not():
 
             def request_discovery():
                 try:
-                    responses.append(discover(client, peer, camera_id=saved["id"], password=""))
+                    responses.append(discover(client, peer, camera_id=saved["id"]))
                 except BaseException as exc:
                     failures.append(exc)
 
@@ -391,11 +391,9 @@ def test_cgi_permission_failure_does_not_prevent_independent_live_probe_or_save(
 
 
 @test
-def test_saved_camera_password_reuse_for_discovery_and_blank_edit_never_exposes_secret():
-    with api() as (client, engine, _manager, _root), device() as peer:
-        saved = create(client, nvr_host="127.0.0.1")
-        result = discover(client, peer, camera_id=saved["id"], password="")
-        assert result["error_code"] is None
+def test_blank_password_edit_never_exposes_saved_secret():
+    with api() as (client, engine, _manager, _root):
+        saved = create(client)
         changed = client.json("PUT", f"/api/cameras/{saved['id']}", {"password": "", "name": "Дверь"})
         assert changed["has_password"] is True and changed["name"] == "Дверь"
         assert_private(changed)
@@ -408,6 +406,57 @@ def test_saved_camera_password_reuse_for_discovery_and_blank_edit_never_exposes_
         invalid = client.json("POST", "/api/cameras",
                               dict(name="Invalid", **connection(password=PASSWORD * 20)), status=422)
         assert_private(invalid)
+
+
+@test
+def test_discovery_requires_explicit_password_before_device_contact():
+    with api() as (client, _engine, _manager, _root):
+        saved = create(client)
+        with patch("app.services.dahua_service.DahuaClient.channel_titles") as titles:
+            payload = discovery_payload(camera_id=saved["id"], http_scheme="https", http_port=8443)
+            payload.pop("password")
+            for credentials in (payload, dict(payload, password="")):
+                body = client.json("POST", "/api/cameras/discover", credentials, status=422)
+                assert_private(body)
+            titles.assert_not_called()
+
+
+@test
+def test_rtsp_probe_only_reuses_password_for_saved_authority():
+    with api() as (client, _engine, _manager, _root):
+        saved = create(client, nvr_host="NVR.Example.")
+        payload = connection(nvr_host="NVR.EXAMPLE", camera_id=saved["id"], password="", channel=2)
+        with patch.object(cameras.service, "test_rtsp_connection",
+                          return_value=cameras.service.ConnectionTestResult(success=True)) as probe:
+            for changes in ({"nvr_host": "different.invalid"}, {"rtsp_port": 8554}, {"username": "other"}):
+                denied = client.json("POST", "/api/cameras/test", dict(payload, **changes))
+                assert denied["success"] is False and denied["error"]
+                assert_private(denied)
+            probe.assert_not_called()
+            assert client.json("POST", "/api/cameras/test", payload)["success"]
+            assert probe.call_args.kwargs["password"] == PASSWORD
+            assert probe.call_args.kwargs["channel"] == 2
+            assert client.json("POST", "/api/cameras/test",
+                               dict(payload, rtsp_port=8554, password="explicit"))["success"]
+            assert probe.call_args.kwargs["password"] == "explicit"
+
+
+@test
+def test_camera_save_requires_explicit_password_for_changed_authority():
+    with api() as (client, engine, manager, _root):
+        saved = create(client, nvr_host="NVR.Example.")
+        path = f"/api/cameras/{saved['id']}"
+        before = dump(engine)
+        for changes in ({"nvr_host": "different.invalid"}, {"rtsp_port": 8554}, {"username": "other"}):
+            for password in ({}, {"password": ""}):
+                error = client.json("PUT", path, {**changes, **password}, status=422)
+                assert_private(error)
+        assert dump(engine) == before and manager.synced == []
+        kept = client.json("PUT", path, {"nvr_host": "NVR.EXAMPLE", "channel": 2, "password": ""})
+        assert kept["channel"] == 2 and manager.synced[-1][0].password == PASSWORD
+        changed = client.json("PUT", path, {"rtsp_port": 8554, "password": "explicit"})
+        assert changed["rtsp_port"] == 8554 and manager.synced[-1][0].password == "explicit"
+        assert_private(changed)
 
 
 @test
@@ -468,6 +517,39 @@ def test_batch_retry_replays_result_without_duplicate_rows_readers_or_persisted_
         with engine.begin() as db:
             db.exec_driver_sql("UPDATE operator_requests SET operation='employee.create' WHERE id=?",
                                (value["request_id"],))
+        client.json("POST", "/api/cameras/batch", value, status=409)
+        assert len(manager.started) == 2
+
+
+@test
+def test_legacy_live_only_batch_retry_projects_saved_result_without_republishing():
+    with api() as (client, engine, manager, _root):
+        value = batch()
+        original = client.json("POST", "/api/cameras/batch", value, status=201)
+        legacy = {key: item for key, item in value.items() if key != "request_id"}
+        stored = {"cameras": [dict(row, archive=None, password=PASSWORD) for row in original["cameras"]]}
+        stored["cameras"][0]["profile"] = dict(stored["cameras"][0]["profile"], password=PASSWORD)
+        stored["cameras"][0]["attendance"] = dict(stored["cameras"][0]["attendance"], password=PASSWORD)
+        stored["password"] = PASSWORD
+
+        def store_legacy(archive):
+            signed = json.dumps(dict(legacy, archive=archive), sort_keys=True,
+                                separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            with engine.begin() as db:
+                db.exec_driver_sql("UPDATE operator_requests SET payload_sha256=?, result=? WHERE id=?",
+                                   (hashlib.sha256(signed).hexdigest(), json.dumps(stored), value["request_id"]))
+
+        store_legacy(None)
+        original_id = original["cameras"][0]["id"]
+        client.json("PUT", f"/api/cameras/{original_id}", {"name": "Later rename"})
+        before = dump(engine)
+        status, _headers, replay = client.request("POST", "/api/cameras/batch", value)
+        assert status in (200, 201) and replay == original
+        assert_private(replay)
+        client.json("POST", "/api/cameras/batch", dict(value, password="different"), status=409)
+        client.json("POST", "/api/cameras/batch", dict(value, channels=list(reversed(value["channels"]))), status=409)
+        assert dump(engine) == before and len(manager.started) == 2 and len(manager.synced) == 1
+        store_legacy({"http_scheme": "http", "http_port": 80, "utc_offset_minutes": 180})
         client.json("POST", "/api/cameras/batch", value, status=409)
         assert len(manager.started) == 2
 

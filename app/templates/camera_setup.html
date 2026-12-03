@@ -28,7 +28,7 @@
     <fieldset id="setup-channels" class="plain-fieldset" data-setup-step="2" hidden disabled>
       <legend class="section-subtitle">Каналы и названия</legend>
       <div id="setup-recorder-tools">
-        <p class="muted field-help">Параметры HTTP нужны только для обнаружения каналов. Если устройство не разрешает чтение настроек через CGI, добавьте каналы вручную.</p>
+        <p class="muted field-help">Для обнаружения каналов нужны HTTP-параметры и пароль, введённый на шаге «Подключение». Если устройство не разрешает чтение настроек через CGI, добавьте каналы вручную.</p>
         <div class="setup-manual">
           <label class="field">Протокол<select name="http_scheme"><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
           <label class="field">HTTP-порт<input name="http_port" type="text" inputmode="numeric" value="80" maxlength="5"></label>

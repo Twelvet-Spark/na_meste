@@ -137,12 +137,15 @@ def api_test_unsaved(
 ):
     """Проверка параметров подключения без сохранения (форма добавления/правки).
 
-    Если пароль не указан, но передан camera_id — пароль берётся из базы.
+    Сохранённый пароль применим только к прежнему адресу, RTSP-порту и логину.
     """
     password = payload.password or ""
     if not password and payload.camera_id:
         camera = service.get_camera(db, payload.camera_id)
         if camera:
+            if not service.rtsp_authority_matches(camera, nvr_host=payload.nvr_host,
+                                                  rtsp_port=payload.rtsp_port, username=payload.username):
+                return {"success": False, "error": "При смене адреса, RTSP-порта или логина введите пароль для проверки"}
             password = camera.password
     if not password:
         return {"success": False, "error": "Укажите пароль для проверки подключения"}
@@ -174,8 +177,6 @@ def api_discover(
         if source is None:
             raise HTTPException(404, "Camera not found")
     db.rollback()
-    if not payload.password and source is None:
-        return {"channels": [], "capabilities": {"channel_titles": False}, "error_code": "DEVICE_AUTH_FAILED"}
     return _setup(request).discover(payload, source=source)
 
 

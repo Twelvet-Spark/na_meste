@@ -61,7 +61,7 @@ class CameraCreate(HostInput):
 
 
 class CameraUpdate(HostInput):
-    """Blank or absent password keeps the stored secret."""
+    """Blank or absent password keeps the stored secret for the same RTSP authority."""
     name: str | None = Field(default=None, min_length=1, max_length=100)
     nvr_host: str | None = Field(default=None, min_length=1, max_length=255)
     rtsp_port: StrictInt | None = Field(default=None, ge=1, le=65535)
@@ -121,8 +121,8 @@ class CameraOut(BaseModel):
 class ConnectionTestRequest(HostInput):
     """Параметры для проверки подключения без сохранения камеры.
 
-    password может быть пустым, если передан camera_id существующей камеры —
-    тогда пароль берётся из базы (для формы редактирования).
+    Пароль можно не указывать только при совпадении адреса, RTSP-порта и
+    логина с сохранённой камерой, указанной в camera_id.
     """
     nvr_host: str = Field(min_length=1, max_length=255)
     rtsp_port: int = Field(default=554, ge=1, le=65535)
@@ -136,7 +136,7 @@ class ConnectionTestRequest(HostInput):
 class DiscoveryRequest(HostInput):
     nvr_host: str = Field(min_length=1, max_length=255)
     username: str = Field(min_length=1, max_length=100)
-    password: str | None = Field(default=None, max_length=255, repr=False)
+    password: str = Field(min_length=1, max_length=255, repr=False)
     camera_id: int | None = None
     http_scheme: Literal["http", "https"] = "http"
     http_port: StrictInt = Field(default=80, ge=1, le=65535)
@@ -152,6 +152,17 @@ class ConnectionTestResult(BaseModel):
 
 
 # ------------------------------------------------------- проверка подключения
+
+def rtsp_authority_matches(camera: Camera, *, nvr_host: str, rtsp_port: int, username: str) -> bool:
+    if (rtsp_port, username) != (camera.rtsp_port, camera.username):
+        return False
+    if nvr_host == camera.nvr_host:
+        return True
+    try:
+        return nvr_host == normalize_host(camera.nvr_host)
+    except ValueError:
+        return False
+
 
 def test_rtsp_connection(
     *,
@@ -355,19 +366,43 @@ def create_camera(db: Session, data: CameraCreate) -> CameraSource:
         raise HTTPException(503, "Database unavailable; camera was not created") from exc
 
 
+def _camera_batch_digest(canonical: dict) -> str:
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _legacy_batch_result(result: dict) -> dict:
+    cameras = []
+    for row in result["cameras"]:
+        camera = CameraOut.model_validate(row).model_dump(mode="json")
+        profile = row.get("profile")
+        camera["profile"] = ({key: profile[key] for key in (
+            "workplace_id", "workplace_name", "workplace_active", "zone",
+            "ai_enabled", "ai_fps", "time_tracking", "revision",
+        )} if profile is not None else None)
+        attendance = row.get("attendance")
+        camera["attendance"] = ({"source_revision": attendance["source_revision"]}
+                                if attendance is not None else None)
+        cameras.append(camera)
+    return {"cameras": cameras}
+
+
 def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[CameraSource], bool]:
     canonical = data.model_dump(mode="json", exclude={"request_id"})
-    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"),
-                                       ensure_ascii=False).encode("utf-8")).hexdigest()
+    digest = _camera_batch_digest(canonical)
     engine = db.get_bind().engine
     db.rollback()
     try:
         with immediate_session(engine, publish=True) as writer:
             prior = writer.get(OperatorRequest, str(data.request_id))
             if prior is not None:
-                if prior.operation != "camera.batch" or prior.payload_sha256 != digest:
-                    raise HTTPException(409, "Этот request_id уже использован с другими данными")
-                return prior.result, [], True
+                if prior.operation == "camera.batch":
+                    if prior.payload_sha256 == digest:
+                        return prior.result, [], True
+                    # A pre-T3 live-only batch serialized the removed optional field as null.
+                    if prior.payload_sha256 == _camera_batch_digest(dict(canonical, archive=None)):
+                        return _legacy_batch_result(prior.result), [], True
+                raise HTTPException(409, "Этот request_id уже использован с другими данными")
             # Existing legacy hosts may not yet be normalized in storage.
             candidates = writer.query(Camera).filter_by(rtsp_port=data.rtsp_port, username=data.username).all()
             existing = set()
@@ -404,7 +439,14 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
             config = writer.get(AttendanceCamera, camera_id)
             if config is None:
                 raise HTTPException(503, "Attendance configuration unavailable")
-            for field, value in data.model_dump(exclude_unset=True).items():
+            changes = data.model_dump(exclude_unset=True)
+            if (not data.password and changes.keys() & {"nvr_host", "rtsp_port", "username"}
+                    and not rtsp_authority_matches(
+                        current, nvr_host=changes.get("nvr_host", current.nvr_host),
+                        rtsp_port=changes.get("rtsp_port", current.rtsp_port),
+                        username=changes.get("username", current.username))):
+                raise HTTPException(422, "При смене адреса, RTSP-порта или логина введите пароль на шаге «Подключение»")
+            for field, value in changes.items():
                 if field == "password" and not value:
                     continue
                 if getattr(current, field) != value:
