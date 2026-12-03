@@ -1,0 +1,53 @@
+<section id="camera-recording" class="recording-controls{% if camera_id is defined %} panel camera-section-panel{% endif %}" aria-labelledby="recording-heading" data-recording-controls data-camera-id="{{ camera_id | default('') }}" data-utc-offset="{{ recording_utc_offset_minutes }}">
+  {% if camera_id is defined %}
+  <div class="panel-head"><h2 id="recording-heading">Локальная запись</h2><a class="btn" href="/recordings?camera_id={{ camera_id }}">Смотреть записи</a></div>
+  {% else %}
+  <h3 id="recording-heading" class="sr-only">Управление записью камеры</h3>
+  <label class="field recording-camera-field">Камера для настройки
+    <select id="recording-camera-choice"><option value="">Выберите камеру</option></select>
+  </label>
+  {% endif %}
+  <p id="recording-policy" class="field-help" role="status">Загрузка состояния диска…</p>
+  <div id="recording-camera-controls" hidden>
+    <p id="recording-state" class="recording-state" role="status">Загрузка состояния записи…</p>
+    <p id="recording-activity" class="field-help"></p>
+    <div class="recording-control-forms">
+      <form id="recording-mode-form" aria-label="Режим записи">
+        <fieldset id="recording-mode-fields" class="plain-fieldset" disabled>
+          <legend>Режим записи</legend>
+          <div class="segmented">
+            <label><input type="radio" name="recording-mode" value="manual" checked>Только вручную</label>
+            <label><input type="radio" name="recording-mode" value="continuous">24/7</label>
+            <label><input type="radio" name="recording-mode" value="weekly">По неделе</label>
+          </div>
+          <p id="recording-mode-help" class="field-help"></p>
+          <div id="recording-weekly" hidden>
+            <p id="recording-zone-help" class="field-help"></p>
+            <div id="recording-windows" class="recording-windows"></div>
+            <button id="recording-add-window" class="btn" type="button">Добавить окно</button>
+          </div>
+          <div class="form-actions"><button id="recording-save-mode" class="btn primary" type="submit" disabled>Сохранить режим</button></div>
+        </fieldset>
+      </form>
+      <form id="recording-form" aria-label="Ручная запись">
+        <fieldset id="recording-manual-fields" class="plain-fieldset" disabled>
+          <legend>Ручная запись</legend>
+          <label class="field recording-duration-field">Длительность, минуты
+            <input id="recording-duration" name="duration" type="number" min="1" max="1440" step="1" value="60" required>
+          </label>
+          <label class="checkbox-field"><input id="recording-consent" type="checkbox" required>Подтверждаю: старые записи удаляются автоматически, при нехватке места запись остановится.</label>
+          <div class="form-actions">
+            <button id="recording-start" class="btn" type="submit" disabled>Начать запись</button>
+            <button id="recording-stop" class="btn danger" type="button" disabled>Остановить ручную запись</button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+    <div id="recording-conflict" class="empty" hidden>
+      <p>Режим уже изменён в другом окне. Загрузите сохранённый режим. Ваш черновик не был применён.</p>
+      <button id="recording-reload-mode" type="button" class="btn">Загрузить сохранённый режим</button>
+    </div>
+    <p id="recording-message" class="form-status" role="status"></p>
+  </div>
+  <button id="recording-retry" class="btn" type="button" hidden>Обновить состояние записи</button>
+</section>

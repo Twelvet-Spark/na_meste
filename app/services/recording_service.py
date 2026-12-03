@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, PrivateAttr
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -153,11 +153,16 @@ class RecordingManager:
         with Session(self.engine) as db:
             return self._view(db, db.get(RecordingSession, str(session_id)))
 
-    def list_sessions(self, *, camera_id=None, limit=50, offset=0):
+    def list_sessions(self, *, camera_ids=None, period=None, limit=50, offset=0):
         with Session(self.engine) as db:
             query = db.query(RecordingSession)
-            if camera_id is not None:
-                query = query.filter_by(camera_id=camera_id)
+            if camera_ids:
+                query = query.filter(RecordingSession.camera_id.in_(camera_ids))
+            if period is not None:
+                start, end = period
+                started = func.coalesce(RecordingSession.started_at, RecordingSession.requested_at)
+                query = query.filter(started < end, or_(started >= start,
+                    RecordingSession.ended_at.is_(None), RecordingSession.ended_at > start))
             return self._views(db, query.order_by(*self._session_order()).offset(offset).limit(limit).all())
 
     def start(self, camera_id, request_id, duration_seconds=86400) -> SessionView:

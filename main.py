@@ -38,7 +38,6 @@ from app.database.models import Camera, CameraProfile
 from app.rtsp.manager import ReaderManager
 from app.rtsp.source import CameraSource
 from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
-from app.time_utils import utcnow
 from app.services.telegram_service import TelegramNotifier
 from app.media.process_guard import MediaProcessGuard
 from app.services.recording_service import RecordingManager
@@ -247,7 +246,7 @@ async def index(request: Request):
 async def camera_page(request: Request, camera_id: int):
     return templates.TemplateResponse(
         request, "camera.html", {"camera_id": camera_id,
-                                  "recordings_at": utcnow().isoformat(timespec="milliseconds") + "+00:00"}
+                                  "recording_utc_offset_minutes": settings.attendance_utc_offset_minutes}
     )
 
 
@@ -270,7 +269,9 @@ async def employee_page(request: Request, employee_id: int):
 
 @app.get("/recordings", include_in_schema=False)
 async def recordings_page(request: Request):
-    return templates.TemplateResponse(request, "recordings.html", {})
+    return templates.TemplateResponse(request, "recordings.html", {
+        "recording_utc_offset_minutes": settings.attendance_utc_offset_minutes,
+    })
 
 
 @app.get("/settings", include_in_schema=False)

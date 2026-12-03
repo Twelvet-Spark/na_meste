@@ -2,56 +2,113 @@
 {% set active_page = 'recordings' %}
 {% block title %}Записи — На месте{% endblock %}
 {% block page_title %}Записи{% endblock %}
+{% block page_actions %}<button id="recordings-open-controls" class="btn" type="button">Управление записью</button>{% endblock %}
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/recordings.css">{% endblock %}
 {% block content %}
-<div class="container recordings-workspace">
-  <section class="panel" aria-label="Поиск записей">
-    <form id="recordings-search" class="recordings-filters">
-      <label class="field" for="recordings-camera">Камера<select id="recordings-camera" required><option value="">Загрузка камер…</option></select></label>
-      <label class="field" for="recordings-from">Начало периода<input id="recordings-from" type="datetime-local" step="1" required></label>
-      <label class="field" for="recordings-to">Конец периода<input id="recordings-to" type="datetime-local" step="1" required></label>
-      <button type="submit" class="btn primary" id="recordings-find">Найти записи</button>
+<div class="container recordings-workspace" data-utc-offset="{{ recording_utc_offset_minutes }}">
+  <section class="panel recordings-period" aria-label="Период архива">
+    <form id="recordings-search" class="filters">
+      <label class="field">С даты<input id="recordings-from" type="date" required></label>
+      <label class="field">По дату включительно<input id="recordings-to" type="date" required></label>
+      <button type="submit" class="btn primary">Обновить архив</button>
     </form>
-    <p class="muted small" id="recordings-zone"></p>
-    <p class="muted small">На шкале показано приблизительное время записи на сервере, не время съёмки. Видео не используется для расчёта рабочего времени.</p>
-    <p id="recordings-search-status" class="form-status" role="status" aria-live="polite"></p>
-    <button id="recordings-cameras-retry" type="button" class="btn" hidden>Повторить загрузку камер</button>
-    <a id="recordings-camera-link" class="back-link" href="/">Подключение и ручная запись камеры</a>
+    <p class="field-help" id="recordings-zone"></p>
+    <p id="recordings-search-status" class="form-status" role="status"></p>
   </section>
-  <section id="recordings-results" aria-label="Результаты поиска" class="recordings-layout">
-    <div class="panel recordings-player">
-      <h2>Просмотр видео</h2>
-      <video id="recordings-video" controls playsinline preload="metadata" aria-label="Видео выбранной камеры"></video>
-      <p class="recordings-clock">Время записи: <time id="recordings-position">—</time></p>
-      <p id="recordings-player-status" class="form-status" role="status" aria-live="polite">Выберите период и доступный фрагмент.</p>
-      <form id="recordings-seek" class="recordings-seek">
-        <label class="field" for="recordings-at">Перейти ко времени<input id="recordings-at" type="datetime-local" step="0.001" required></label>
-        <button type="submit" class="btn primary">Перейти</button>
-        <button type="button" class="btn" id="recordings-back">Назад 10 с</button>
-        <button type="button" class="btn" id="recordings-forward">Вперёд 10 с</button>
-      </form>
-      <div class="form-actions">
-        <button id="recordings-next" type="button" class="btn" hidden>Следующая доступная запись</button>
-        <button id="recordings-resume" type="button" class="btn" hidden>Продолжить с сохранённого времени</button>
-        <button id="recordings-stop" type="button" class="btn" disabled>Закрыть просмотр</button>
+  <details id="recordings-controls" class="panel recordings-details">
+    <summary>Режим записи и диск</summary>
+    {% include "recording_controls.html" %}
+  </details>
+  <div class="recordings-layout">
+    <aside class="panel recordings-sidebar" aria-labelledby="recordings-cameras-heading">
+      <div class="panel-head"><h2 id="recordings-cameras-heading">Камеры</h2></div>
+      <div class="recordings-camera-filters">
+        <label class="field">Группа<select id="recordings-group" disabled><option value="">Все группы</option></select></label>
+        <label class="field">Показывать<select id="recordings-hidden" disabled>
+          <option value="">Все камеры</option><option value="visible">Без скрытых</option><option value="hidden">Только скрытые</option>
+        </select></label>
       </div>
-      <div class="recordings-timeline">
-        <label for="recordings-time">Шкала выбранного периода</label>
-        <div id="recordings-track" class="recordings-track" aria-hidden="true"></div>
-        <input id="recordings-time" type="range" min="0" max="1" value="0" step="1000" disabled aria-describedby="recordings-time-help">
-        <div class="recordings-time-labels"><span id="recordings-left">—</span><span id="recordings-right">—</span></div>
-        <p id="recordings-time-help" class="recordings-legend">Синяя полоса — доступное видео, серая — недоступное, красная — разрыв. Стрелки меняют время; отпускание запускает просмотр.</p>
-      </div>
-    </div>
-    <aside class="panel" aria-labelledby="recordings-intervals-heading">
-      <h2 id="recordings-intervals-heading">Фрагменты и разрывы</h2>
-      <p id="recordings-empty" class="muted">Сначала выполните поиск.</p>
-      <ul id="recordings-intervals" class="recordings-intervals"></ul>
+      <details class="recordings-camera-list">
+        <summary id="recordings-camera-summary">Список камер</summary>
+        <button id="recordings-all-cameras" class="btn" type="button" aria-pressed="true">Все камеры по фильтру</button>
+        <div id="recordings-cameras"></div>
+      </details>
+      <p id="recordings-camera-status" class="form-status" role="status"></p>
     </aside>
-  </section>
+    <div class="recordings-main">
+        <section class="panel recordings-calendar" aria-labelledby="recordings-calendar-heading">
+          <div class="panel-head">
+            <h2 id="recordings-calendar-heading">Календарь</h2>
+            <div class="recordings-month-nav">
+              <button id="recordings-prev-month" class="btn icon" type="button" aria-label="Предыдущий месяц" disabled><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><path d="m10 3-5 5 5 5"/></svg></button>
+              <button id="recordings-next-month" class="btn icon" type="button" aria-label="Следующий месяц" disabled><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><path d="m6 3 5 5-5 5"/></svg></button>
+            </div>
+          </div>
+          <p id="recordings-month" class="recordings-month" aria-live="polite"></p>
+          <div class="recordings-calendar-grid" aria-hidden="true"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
+          <div id="recordings-days" class="recordings-calendar-grid" aria-label="Дни месяца"></div>
+          <p class="field-help">Точка — есть видео по индексу. Выбор дня открывает его шкалу.</p>
+          <p id="recordings-calendar-status" class="form-status" role="status"></p>
+          <button id="recordings-calendar-retry" class="btn" type="button" hidden>Обновить календарь</button>
+        </section>
+      <section class="panel recordings-history" aria-labelledby="recordings-history-heading">
+        <div class="panel-head"><h2 id="recordings-history-heading">Сеансы записи за период</h2></div>
+        <p class="field-help">Сеанс показывает работу рекордера. Наличие сеанса не гарантирует, что видео сохранилось.</p>
+        <p id="recordings-sessions-status" class="form-status" role="status"></p>
+        <div id="recordings-table-wrap" class="table-wrap sticky-table" tabindex="0" role="region" aria-label="Сеансы записи" hidden>
+          <table id="recordings-sessions" class="table">
+            <thead><tr><th scope="col">Камера</th><th scope="col">Период</th><th scope="col">Состояние</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <button id="recordings-more-sessions" class="btn" type="button" hidden>Показать ещё сеансы</button>
+        </div>
+      </section>
+        <section class="panel recordings-timeline" aria-labelledby="recordings-timeline-heading">
+          <div class="panel-head"><h2 id="recordings-timeline-heading" tabindex="-1">Шкала за день</h2></div>
+          <div class="recordings-day-controls">
+            <button id="recordings-prev-day" class="btn" type="button" disabled>Пред. день</button>
+            <label class="field"><span class="sr-only">День на шкале</span><input id="recordings-day" type="date" disabled></label>
+            <button id="recordings-next-day" class="btn" type="button" disabled>След. день</button>
+          </div>
+          <section id="recordings-player" class="recordings-player" aria-labelledby="recordings-player-heading" hidden>
+            <div class="panel-head">
+              <h3 id="recordings-player-heading" tabindex="-1">Просмотр видео</h3>
+              <button id="recordings-stop" class="btn" type="button">Закрыть просмотр</button>
+            </div>
+            <p class="recordings-clock">Время записи: <time id="recordings-position">—</time></p>
+            <video id="recordings-video" controls playsinline preload="metadata" aria-label="Видео выбранной камеры" hidden></video>
+            <p id="recordings-player-status" class="form-status" role="status"></p>
+            <div class="form-actions">
+              <button id="recordings-back" type="button" class="btn" hidden>Назад 10 с</button>
+              <button id="recordings-forward" type="button" class="btn" hidden>Вперёд 10 с</button>
+              <button id="recordings-next" type="button" class="btn" hidden>Следующая доступная запись</button>
+              <button id="recordings-resume" type="button" class="btn" hidden>Повторить просмотр с сохранённого времени</button>
+            </div>
+          </section>
+          <p class="field-help">Нажмите на дорожку или выберите фрагмент. Синий — видео по индексу, красный — разрыв, серый — недоступный файл. Видео проверяется при открытии.</p>
+          <p class="field-help">На шкале — приблизительное время записи на сервере, не время съёмки.</p>
+          <p id="recordings-timeline-status" class="form-status" role="status"></p>
+          <div id="recordings-scale" class="recordings-scale" hidden></div>
+          <div id="recordings-lanes"></div>
+          <details id="recordings-fragments" class="recordings-details" hidden>
+            <summary>Фрагменты и разрывы</summary>
+            <ul id="recordings-intervals" class="recordings-intervals"></ul>
+          </details>
+          <button id="recordings-more-timeline" class="btn" type="button" hidden>Показать ещё на шкале</button>
+          <form id="recordings-seek" class="recordings-seek" hidden>
+            <label class="field">Камера<select id="recordings-play-camera" required></select></label>
+            <label class="field">Точное время<input id="recordings-at" type="datetime-local" step="0.001" required></label>
+            <button type="submit" class="btn">Открыть видео</button>
+          </form>
+        </section>
+    </div>
+  </div>
 </div>
 {% endblock %}
 {% block scripts %}
 <script src="/static/vendor/hls/hls.min.js"></script>
+<script src="/static/js/camera_recording.js"></script>
 <script src="/static/js/recordings.js"></script>
 {% endblock %}

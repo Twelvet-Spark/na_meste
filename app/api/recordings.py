@@ -16,6 +16,11 @@ from app.media.playback import timestamp
 router = APIRouter(prefix="/api/recordings", tags=["recordings"])
 
 
+CameraIds = Annotated[list[Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]] | None, Query(max_length=200)]
+PageLimit = Annotated[int, Query(ge=1, le=5000)]
+PageOffset = Annotated[int, Query(ge=0, le=9_007_199_254_740_991)]
+
+
 class RecordingStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
     camera_id: StrictInt = Field(gt=0)
@@ -40,10 +45,15 @@ def start_session(payload: RecordingStart, response: Response, manager=Depends(g
 
 
 @router.get("/sessions", response_model=list[SessionView])
-def list_sessions(camera_id: int | None = Query(default=None, gt=0),
-                  limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+def list_sessions(camera_id: CameraIds = None,
+                  start: str | None = Query(default=None, alias="from"),
+                  end: str | None = Query(default=None, alias="to"),
+                  limit: int = Query(default=50, ge=1, le=200), offset: PageOffset = 0,
                   manager=Depends(get_manager)):
-    return manager.list_sessions(camera_id=camera_id, limit=limit, offset=offset)
+    if (start is None) != (end is None):
+        raise HTTPException(422, "RECORDING_RANGE_REQUIRED")
+    period = recording_catalog.catalog_range(start, end) if start is not None else None
+    return manager.list_sessions(camera_ids=camera_id, period=period, limit=limit, offset=offset)
 
 
 @router.get("/status")
@@ -79,11 +89,6 @@ def get_playback_manager(request: Request):
     if manager is None:
         raise HTTPException(503, getattr(request.app.state, "playback_error", None) or "PLAYBACK_UNAVAILABLE")
     return manager
-
-
-CameraIds = Annotated[list[Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]] | None, Query(max_length=200)]
-PageLimit = Annotated[int, Query(ge=1, le=5000)]
-PageOffset = Annotated[int, Query(ge=0, le=9_007_199_254_740_991)]
 
 
 @router.get("/timeline")

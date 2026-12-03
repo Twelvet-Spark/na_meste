@@ -2222,6 +2222,27 @@ def regrouping_and_hiding_leave_manual_and_automatic_recorders_running():
         assert process.poll() is None and len(r.factory.processes) == 2
 
 
+@test
+def test_session_archive_applies_half_open_period_and_camera_filter_before_paging():
+    with rig() as r:
+        older = start(r, seconds=60)
+        r.clock.advance(60)
+        r.manager.stop(older["id"])
+        inside = start(r, seconds=60)
+        r.clock.advance(60)
+        r.manager.stop(inside["id"])
+        boundary = start(r, seconds=60)
+        query = urlencode([
+            ("from", "2026-11-12T15:01:00+05:00"), ("to", "2026-11-12T15:02:00+05:00"),
+            ("camera_id", r.source.id), ("camera_id", r.source.id + 1), ("limit", 1),
+        ])
+        path = f"/api/recordings/sessions?{query}"
+        assert [item["id"] for item in r.client.json("GET", path)] == [inside["id"]]
+        assert r.client.json("GET", path + "&offset=1") == []
+        assert r.client.json("GET", "/api/recordings/sessions?limit=1")[0]["id"] == boundary["id"]
+        assert r.client.json("GET", "/api/recordings/sessions?from=2026-11-12T10:00:00", status=422)
+
+
 if __name__ == "__main__":
     if "--owned-parent" in sys.argv:
         owned_parent(sys.argv[2], sys.argv[3])

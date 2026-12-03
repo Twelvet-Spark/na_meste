@@ -10,7 +10,7 @@ from app.media.playback import bounds, iso, iso_start, timestamp
 from app.time_utils import local_date
 
 
-def _range(start, end):
+def catalog_range(start, end):
     start, end = timestamp(start), timestamp(end)
     if not timedelta(0) < end - start <= timedelta(days=366):
         raise HTTPException(422, "RANGE_MUST_BE_POSITIVE_AT_MOST_366_DAYS")
@@ -113,7 +113,7 @@ def timeline(db, camera_ids, start, end, *, grouped, limit, offset):
 
 
 def days(db, camera_ids, start, end, *, limit, offset):
-    start, end = _range(start, end)
+    start, end = catalog_range(start, end)
     _selected(db, camera_ids)
     utc_offset = settings.attendance_utc_offset_minutes
     # Group every local start-date once. The latest ending segment in that group
@@ -149,7 +149,7 @@ def days(db, camera_ids, start, end, *, limit, offset):
 
 
 def cameras(db, camera_ids, start, end, *, limit, offset):
-    start, end = _range(start, end)
+    start, end = catalog_range(start, end)
     _selected(db, camera_ids)
     coverage = _coverage(start, end, camera_ids)
     page = db.query(Camera.id, Camera.name).filter(Camera.id.in_(select(coverage.c.camera_id))).order_by(
