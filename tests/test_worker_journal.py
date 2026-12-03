@@ -413,12 +413,21 @@ def test_person_detector_failure_still_closes_continuity_and_backs_off_without_n
         visit_id = before["tracks"][0]["visit_id"]
         assert visit_id is not None
         last_seen = clock.utc
+        runtime = SimpleNamespace(get=manager.get, status=lambda camera_id: {"status": manager.get(camera_id).status().value})
+        request = request_for(worker, manager, journal)
+
+        def camera_summary():
+            with Session(engine) as db:
+                return next(row["ai"] for row in cameras.api_list_cameras(request, db, runtime) if row["id"] == 3)
+
+        assert camera_summary()["people_count"] == 1
         clock.advance(.2)
         with patch.object(detector, "detect_batch", side_effect=RuntimeError("person model failed")):
             publish(manager, clock, 3)
             assert worker.step()
         idle(journal)
-        assert worker.state.camera(3)["people_count"] == 0
+        failed = camera_summary()
+        assert failed["status"] == "ERROR" and failed["people_count"] is None
         assert "AI_UNAVAILABLE" in worker.inference_snapshot()[3]["reason_codes"]
         with Session(engine) as db:
             row = db.get(HumanVisit, visit_id)
@@ -440,6 +449,12 @@ def test_person_detector_failure_still_closes_continuity_and_backs_off_without_n
         assert recovered["tracks"][0]["visit_id"] != visit_id
         with Session(engine) as db:
             assert db.query(HumanVisit).count() == 2
+        clock.advance(.2)
+        # A successful detector on a new empty stream is an observation, not missing data.
+        detector.y = None
+        publish(manager, clock, 3, stream="empty")
+        assert worker.step()
+        assert camera_summary()["people_count"] == 0
 
 
 if __name__ == '__main__':

@@ -22,6 +22,8 @@ Port = Annotated[int, Field(strict=True, ge=1, le=65535)]
 FaceModelID = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 ALIGNMENT_ID = "arcface-5pt-112-v1"
 TRANSFER_VERSION = 7
+# Logical v7 projection; the installation schema can add storage-only metadata.
+TRANSFER_OPERATOR_SCHEMA_VERSION = 9
 MAX_RECORDING_INTERVALS = 100000
 
 
@@ -413,7 +415,7 @@ def validate_document(payload: bytes, *, expected_face_model_id: str | None = No
             raise TransferError("TRANSFER_INVALID")
         version = raw.get("transfer_version")
         schemas = {1: (3, 1), 2: (4, 1), 3: (5, 2), 4: (6, 3), 5: (7, 3),
-                   6: (8, 3), 7: (9, 4)}.get(version) if type(version) is int else None
+                   6: (8, 3), 7: (TRANSFER_OPERATOR_SCHEMA_VERSION, 4)}.get(version) if type(version) is int else None
         if schemas is None or any(type(raw.get(k)) is not type(v) or raw.get(k) != v for k, v in (
             ("operator_schema_version", schemas[0]), ("attendance_schema_version", schemas[1]),
             ("embedding_encoding", "float32-le-512"))):

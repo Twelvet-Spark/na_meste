@@ -25,7 +25,7 @@ _KNOWN_TABLES = frozenset(frozen.V1_TABLES) | frozenset(frozen.V3_TABLES) | {"wo
 # predates the first operator schema; 0/0 may be empty or pre-attendance.
 _ATTENDANCE_BY_OPERATOR = {
     0: {0, 1}, 1: {1}, 2: {1}, 3: {1}, 4: {1},
-    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4},
+    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4}, 10: {4},
 }
 _ROLE_TRIGGER = """CREATE TRIGGER attendance_camera_role_retained
 BEFORE UPDATE OF role ON attendance_cameras
@@ -172,7 +172,7 @@ def initialize_attendance_schema(engine: Engine) -> None:
             operator_installed = operator_schema.preflight(connection)
             if attendance not in _ATTENDANCE_BY_OPERATOR[operator_installed]:
                 raise _refuse(f"inconsistent attendance/operator versions ({attendance}/{operator_installed})")
-            if attendance == SCHEMA_VERSION:
+            if attendance == SCHEMA_VERSION and operator_installed == operator_schema.VERSION:
                 connection.commit()
                 return
             operator_schema.check_legacy_source_revisions(connection, operator_installed)
@@ -186,7 +186,8 @@ def initialize_attendance_schema(engine: Engine) -> None:
                 if table.name not in excluded and table.name not in existing:
                     table.create(connection)
             operator_schema.install(connection, operator_installed, attendance_installed=bool(attendance))
-            _install_attendance(connection, attendance)
+            if attendance != SCHEMA_VERSION:
+                _install_attendance(connection, attendance)
             if (_preflight(connection) != SCHEMA_VERSION
                     or operator_schema.preflight(connection) != operator_schema.VERSION):
                 raise _refuse("installation did not reach the current versions")

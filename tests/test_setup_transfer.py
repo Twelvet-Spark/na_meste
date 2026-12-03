@@ -712,8 +712,7 @@ def compatible_gallery_norm_tolerance_does_not_erase_provenance_without_a_thumbn
             assert db.get(FaceModelMetadata, 12).model_id == MODEL_ID
 
 
-@test
-def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
+def grouped_v7_document():
     data = document()
     data.update(transfer_version=7, operator_schema_version=9, attendance_schema_version=4,
                 camera_groups=[dict(id=8, name="Въезд Ё", sort_order=3, created_at=STAMP.isoformat() + "+00:00",
@@ -724,6 +723,12 @@ def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
         del data[key]
     data["profiles"][0].pop("zone")
     data["profiles"][0].update(group_id=8, hidden=True, continuous_recording=True)
+    return data
+
+
+@test
+def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
+    data = grouped_v7_document()
     blob = transfer_blob(data)
     with database() as dest:
         target = service(dest)
@@ -734,6 +739,29 @@ def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
         assert result["profiles"] == data["profiles"]
         assert sorted(result["recording_intervals"], key=lambda row: row["weekday"]) == data["recording_intervals"][::-1]
         assert not {"archives", "calibrations", "scenes"} & result.keys()
+
+
+@test
+def v7_import_into_previously_used_empty_database_does_not_reuse_group_ids():
+    data = grouped_v7_document()
+    blob = transfer_blob(data)
+    with database() as dest:
+        with Session(dest) as db:
+            db.add(CameraGroup(id=8, name="Предыдущая группа"))
+            db.commit()
+            db.delete(db.get(CameraGroup, 8))
+            db.commit()
+        dest.dispose()
+        initialize_attendance_schema(dest)
+        target = service(dest)
+        target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest())
+        exported = decode_transfer(target.export(PASSWORD), PASSWORD).model_dump()
+        group, = exported["camera_groups"]
+        assert group["name"] == "Въезд Ё" and group["id"] > 8
+        assert exported["profiles"] == [{**data["profiles"][0], "group_id": group["id"]}]
+        assert sorted(exported["recording_intervals"], key=lambda row: row["weekday"]) == data["recording_intervals"][::-1]
+        with Session(dest) as db:
+            assert db.get(CameraGroup, 8) is None
 
 
 if __name__ == "__main__":

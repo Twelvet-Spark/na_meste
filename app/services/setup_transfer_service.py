@@ -21,6 +21,7 @@ from app.database.models import (AttendanceRuntime, Camera, CameraGroup, CameraP
                                  OperatorRequest, Workplace)
 from app.services.gallery_migration import reembed_aligned_thumbnails
 from app.setup_transfer import (ALIGNMENT_ID, MAX_FILE_BYTES, MAX_RECORDING_INTERVALS, TRANSFER_VERSION,
+                                TRANSFER_OPERATOR_SCHEMA_VERSION,
                                 TransferError, decode_binary, decode_transfer, encode_transfer, validate_document)
 
 # Explicit projection: adding a database column cannot silently expand the export.
@@ -186,7 +187,7 @@ class SetupTransferService:
         try:
             payload = {"transfer_version": TRANSFER_VERSION, "exported_at": datetime.now(timezone.utc).isoformat(),
                        "attendance_schema_version": attendance_schema.SCHEMA_VERSION,
-                       "operator_schema_version": operator_schema.VERSION,
+                       "operator_schema_version": TRANSFER_OPERATOR_SCHEMA_VERSION,
                        "face_model_id": self.face_model_id, "embedding_encoding": "float32-le-512"}
             budget = 0
             with self.engine.connect() as connection:
@@ -257,14 +258,26 @@ class SetupTransferService:
                     db.add(Workplace(**row.model_dump(), name_key=row.name.casefold()))
                 for row in document.employees:
                     db.add(Employee(**_dates(row), revision=1))
-                for row in getattr(document, "camera_groups", []):
-                    db.add(CameraGroup(**_dates(row)))
+                groups = getattr(document, "camera_groups", ())
+                reissued_groups = {}
+                if groups and min(row.id for row in groups) <= operator_schema.group_id_high_water(db.connection()):
+                    # An empty installation can still have stale clients for deleted groups.
+                    # Reissue the imported groups in ID order to preserve ties in sort_order.
+                    for row in sorted(groups, key=lambda item: item.id):
+                        values = _dates(row)
+                        del values["id"]
+                        reissued_groups[row.id] = group = CameraGroup(**values)
+                        db.add(group)
+                else:
+                    db.add_all(CameraGroup(**_dates(row)) for row in groups)
                 db.flush()
                 profiles = {row.camera_id: row for row in getattr(document, "profiles", [])}
                 for row in document.cameras:
                     profile = profiles.get(row.id)
                     if profile is not None:
                         values = profile.model_dump(exclude={"zone"})
+                        if reissued_groups and values["group_id"] is not None:
+                            values["group_id"] = reissued_groups[values["group_id"]].id
                         # Version 3 had no time tracking: every AI camera starts tracking time.
                         values.setdefault("time_tracking", values["ai_enabled"])
                     else:

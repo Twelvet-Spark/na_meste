@@ -90,7 +90,7 @@ Continuous employee sightings no more than 60 seconds apart form a per-camera se
 
 Work time uses only face-confirmed presence segments. Legacy appearance-only segments remain in the database but do not count, including when past days are recalculated. JSON, CSV and Excel share that calculation and allow up to 366 inclusive dates.
 
-**Upgrade warning:** attendance-v4 / operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
+**Upgrade warning:** the current schema is attendance-v4 / operator-v10. An upgrade from before operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. The v9 → v10 upgrade retains existing camera groups and their assignments. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
 
 `PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 

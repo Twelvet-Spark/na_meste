@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session
 
 from app.database.database import immediate_session
 from app.database.models import CameraGroup, CameraProfile
+from app.database.operator_schema import MAX_GROUP_ID, group_id_high_water
 from app.time_utils import utcnow
+
+GroupId = Annotated[StrictInt, Field(ge=1, le=MAX_GROUP_ID)]
 
 
 class GroupCreate(BaseModel):
@@ -31,7 +34,7 @@ class GroupUpdate(GroupCreate):
 
 class GroupOrder(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    ids: list[Annotated[StrictInt, Field(gt=0)]]
+    ids: list[GroupId]
 
     @field_validator("ids")
     @classmethod
@@ -82,6 +85,8 @@ def _group_or_404(db: Session, group_id: int):
 
 def create_group(db: Session, data: GroupCreate) -> GroupOut:
     with _edit_groups(db) as writer:
+        if group_id_high_water(writer.connection()) >= MAX_GROUP_ID:
+            raise HTTPException(409, "Нет доступных номеров групп камер")
         last = writer.query(func.max(CameraGroup.sort_order)).scalar()
         # Imports may have saturated the SQLite integer range; ties sort by ID.
         row = CameraGroup(name=data.name, sort_order=0 if last is None else min(last + 1, 2**63 - 1))

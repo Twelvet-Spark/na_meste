@@ -21,6 +21,7 @@ from app.database.models import (
     Camera, CameraGroup, CameraProfile, CameraRecordingInterval, HumanJournalGap, HumanVisit, OperatorRequest,
     PresenceSegment, RecordingSession, RecordingSegment, Workplace,
 )
+from app.services.camera_group_service import GroupId
 from app.rtsp.source import CONNECTION_FIELDS, CameraDeletion, CameraSource
 from app.rtsp.dahua import build_rtsp_url, normalize_host
 from app.rtsp.reader import parse_frame_rate
@@ -335,8 +336,8 @@ class CameraProfileUpdate(BaseModel):
     """Partial profile update; null group/workplace unassigns, null AI rate restores its default."""
     model_config = ConfigDict(extra="forbid")
 
-    workplace_id: StrictInt | None = Field(default=None, gt=0)
-    group_id: StrictInt | None = Field(default=None, gt=0)
+    workplace_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+    group_id: GroupId | None = None
     hidden: StrictBool | None = None
     ai_enabled: StrictBool | None = None
     ai_fps: float | None = Field(default=None, gt=0, le=30, allow_inf_nan=False)

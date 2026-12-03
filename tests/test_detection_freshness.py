@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.ai.worker import DetectionState
 from app.api.cameras import api_camera_detections, api_list_cameras
+from app.ai.inference_metrics import InferenceMetrics
 from app.config import settings
 from app.database.models import AttendanceRuntime, CameraProfile
 from test_attendance_frames import database, FrameReader
@@ -80,6 +81,21 @@ def test_overlay_projects_face_names_and_counts_in_detections_and_camera_list():
         manager = SimpleNamespace(status=lambda _id: {})
         summary, = api_list_cameras(request, db, manager)
         assert (summary['people_count'], summary['known_count'], summary['unknown_count']) == (2, 1, 1)
+
+
+def test_camera_list_ignores_observation_from_previous_stream_at_same_source_revision():
+    with database() as db:
+        state = publish(db)
+        active = FrameReader('a', 1, 100.1)
+        manager = SimpleNamespace(get=lambda _id: active, status=lambda _id: {'status': 'ONLINE'})
+        worker = SimpleNamespace(metrics=InferenceMetrics())
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(detection_state=state, ai_worker=worker)))
+        with patch('app.ai.worker.time.monotonic', return_value=100.1):
+            camera, = api_list_cameras(request, db, manager)
+            assert camera['ai']['people_count'] == 1
+            active = FrameReader('b', 1, 100.1)
+            camera, = api_list_cameras(request, db, manager)
+            assert camera['ai']['people_count'] is None
 
 
 if __name__ == '__main__':

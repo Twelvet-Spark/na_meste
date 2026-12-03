@@ -365,7 +365,7 @@ def assert_operator_current(engine):
     tables = set(inspect(engine).get_table_names())
     assert OPERATOR_TABLES <= tables, f"Missing additive operator tables: {OPERATOR_TABLES - tables}"
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 9)]
+        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 10)]
         assert connection.exec_driver_sql("SELECT schema_version FROM attendance_runtime").scalar_one() == 4
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     assert ATTENDANCE_TABLES <= tables, f"Missing attendance tables: {ATTENDANCE_TABLES - tables}"
@@ -1514,12 +1514,58 @@ def test_current_preflight_refuses_missing_overlap_trigger_and_retired_tables():
 
 @test
 def test_deployed_catalogs_v1_to_v7_are_still_recognized():
-    assert sorted(operator_schema.SCHEMAS) == list(range(1, 10)) == sorted(operator_schema.INDEXES)
-    assert operator_schema.VERSION == 9
+    assert sorted(operator_schema.SCHEMAS) == list(range(1, 11)) == sorted(operator_schema.INDEXES)
+    assert operator_schema.VERSION == 10
     assert set(operator_schema.V8_TABLES) - set(operator_schema.V7_TABLES) == V8_TABLES
     assert RETIRED.isdisjoint(operator_schema.V9_TABLES)
     for version in range(1, 8):
         assert not V8_TABLES & set(operator_schema.SCHEMAS[version])
+
+
+@test
+def test_operator_v9_upgrade_preserves_groups_and_persists_identity_after_last_delete():
+    with database() as (engine, root):
+        with engine.begin() as connection:
+            operator_schema.create_legacy_employees(connection)
+            for addition in operator_schema.EMPLOYEE_ADDITIONS:
+                connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
+            Base.metadata.tables["cameras"].create(connection)
+            for ddl in (*operator_schema.V9_TABLES.values(), *operator_schema.V9_INDEXES.values(),
+                        *operator_schema.V9_TRIGGERS.values(),
+                        *frozen.V4_TABLES.values(), *frozen.V4_INDEXES.values()):
+                connection.exec_driver_sql(ddl)
+            connection.exec_driver_sql("INSERT INTO operator_schema VALUES (1,9,?)", (STAMP,))
+            connection.exec_driver_sql("INSERT INTO attendance_runtime (id,gallery_revision) VALUES (1,7)")
+            connection.exec_driver_sql(
+                "INSERT INTO cameras (id,name,nvr_host,rtsp_port,username,password,channel,stream_type,"
+                "enabled,created_at,updated_at) VALUES (12,'Door','unused',554,'u','p',1,'main',1,?,?)", (STAMP, STAMP))
+            connection.exec_driver_sql("INSERT INTO camera_groups VALUES (7,'Первый',1,?,?,5),(8,'Второй',0,?,?,6)",
+                                       (STAMP, STAMP, STAMP, STAMP))
+            connection.exec_driver_sql(
+                "INSERT INTO camera_profiles (camera_id,group_id,ai_enabled,time_tracking,revision,source_revision,"
+                "hidden,continuous_recording,updated_at) VALUES (12,8,1,1,17,3,1,1,?)", (STAMP,))
+            connection.exec_driver_sql("INSERT INTO camera_recording_intervals VALUES (12,3,60,120)")
+        schema.initialize_attendance_schema(engine)
+        assert_operator_current(engine)
+        with closing(sqlite3.connect(next((root / "backups").glob("*.db")))) as backup:
+            assert backup.execute("SELECT version FROM operator_schema").fetchone() == (9,)
+        with engine.begin() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT id,sort_order,revision FROM camera_groups ORDER BY id").all() == [(7, 1, 5), (8, 0, 6)]
+            assert connection.exec_driver_sql(
+                "SELECT camera_id,group_id,revision,source_revision,hidden,continuous_recording FROM camera_profiles"
+            ).all() == [(12, 8, 17, 3, 1, 1)]
+            assert connection.exec_driver_sql("SELECT * FROM camera_recording_intervals").all() == [(12, 3, 60, 120)]
+            assert connection.exec_driver_sql("SELECT gallery_revision FROM attendance_runtime").scalar_one() == 7
+            connection.exec_driver_sql("DELETE FROM camera_groups")
+            assert connection.exec_driver_sql("SELECT group_id FROM camera_profiles").scalar_one() is None
+        engine.dispose()
+        schema.initialize_attendance_schema(engine)
+        assert len(list((root / "backups").glob("*.db"))) == 1
+        with engine.begin() as connection:
+            ident = connection.exec_driver_sql("INSERT INTO camera_groups (name,created_at,updated_at)"
+                                               " VALUES ('Новая',?,?)", (STAMP, STAMP)).lastrowid
+            assert ident == 9
 
 
 @test
@@ -1582,17 +1628,17 @@ def test_v8_v3_failed_backup_and_late_ddl_rollback_preserve_db_and_foreign_keys(
         (root / "backups").unlink()
 
         def fail(_conn, _cursor, statement, parameters, _context, _many):
-            if statement == 'ALTER TABLE human_visits_v9 RENAME TO "human_visits"':
-                raise OperationalError(statement, parameters, RuntimeError("injected v9 failure"))
+            if statement.startswith("ALTER TABLE ") and statement.endswith(' RENAME TO "human_visits"'):
+                raise OperationalError(statement, parameters, RuntimeError("injected table replacement failure"))
 
         event.listen(engine, "before_cursor_execute", fail)
         try:
             try:
                 schema.initialize_attendance_schema(engine)
             except OperationalError as exc:
-                assert "injected v9 failure" in str(exc)
+                assert "injected table replacement failure" in str(exc)
             else:
-                raise AssertionError("v9 rebuild did not reach the injected failure")
+                raise AssertionError("Migration did not reach the injected failure")
         finally:
             event.remove(engine, "before_cursor_execute", fail)
         assert dump(engine) == before

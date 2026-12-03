@@ -30,10 +30,12 @@ from fastapi.routing import APIRoute
 from app.config import settings
 from app.database.database import get_db, publication_guard
 from app.database.models import AttendanceRuntime, Camera, CameraProfile
+from app.database.operator_schema import MAX_GROUP_ID
 from app.rtsp.manager import ReaderManager
 from app.rtsp.jpeg_cache import JPEG_QUALITY
 from app.rtsp.reader import CameraStatus, FramePacket, RTSPReader
 from app.services import camera_service as service
+from app.services.camera_group_service import GroupId
 from app.services.camera_service import ConnectionTestRequest
 from app.api.operator_security import require_operator_request
 from app.services.dahua_service import DahuaSetup
@@ -107,6 +109,17 @@ def _detection_state(request: Request):
     return getattr(request.app.state, "detection_state", None)
 
 
+def _matches_detection_stream(manager, camera_id, observation, source_revision):
+    if observation.get("source_revision") != source_revision:
+        return False
+    reader = manager.get(camera_id) if manager is not None else None
+    if reader is None or not reader.is_alive() or reader.status() is not CameraStatus.ONLINE:
+        return False
+    packet = reader.buffer.latest()
+    return (packet is not None and packet.source_revision == source_revision
+            and packet.stream_id == observation.get("stream_id"))
+
+
 def _camera_or_404(db: Session, camera_id: int):
     camera = service.get_camera(db, camera_id)
     if camera is None:
@@ -134,8 +147,8 @@ def _camera_response(camera, manager: ReaderManager, request: Request, db: Sessi
     target = data["ai"]["target_fps"]
     data["ai"]["people_count"] = (
         observed["people_count"] if observed is not None and ai_runtime[0] and target is not None
-        and data.get("status") == "ONLINE" and observed.get("source_revision") == data["attendance"]["source_revision"]
-        and observed["age_ms"] < max(2000., 3000. / target) else None
+        and data.get("status") == "ONLINE" and observed["age_ms"] < max(2000., 3000. / target)
+        and _matches_detection_stream(manager, camera.id, observed, data["attendance"]["source_revision"]) else None
     )
     recordings = getattr(request.app.state, "recordings", None)
     if latest is None:
@@ -256,14 +269,12 @@ def api_list_cameras(
     db: Session = Depends(get_db),
     manager: ReaderManager = Depends(get_manager),
     *,
-    group_id: int | Literal["none"] | None = None,
+    group_id: Annotated[int, Field(ge=1, le=MAX_GROUP_ID)] | Literal["none"] | None = None,
     hidden: bool | None = None,
     include_hidden: bool = False,
     ai: bool | None = None,
     q: Annotated[str | None, Query(max_length=255)] = None,
 ):
-    if isinstance(group_id, int) and not 0 < group_id < 2**63:
-        raise HTTPException(422, "Некорректный номер группы")
     visible = hidden if hidden is not None else (None if include_hidden else False)
     cameras, profiles = service.camera_catalog(db, group_id=group_id, hidden=visible, ai=ai, q=q)
     if not cameras:
@@ -382,8 +393,8 @@ class BulkCameraAction(BaseModel):
     camera_ids: list[StrictInt] = Field(min_length=1, max_length=200)
     action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF",
                     "RECORD_ON", "RECORD_OFF", "SET_GROUP", "HIDE", "SHOW"]
-    workplace_id: StrictInt | None = Field(default=None, gt=0)
-    group_id: StrictInt | None = Field(default=None, gt=0)
+    workplace_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+    group_id: GroupId | None = None
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -422,6 +433,9 @@ def api_bulk_cameras(
         update = service.CameraUpdate(enabled=payload.action == "ENABLE")
     results = []
     for camera_id in payload.camera_ids:
+        if camera_id >= 2**63:
+            results.append({"camera_id": str(camera_id), "ok": False, "detail": "Некорректный номер камеры"})
+            continue
         try:
             if payload.action in ("ENABLE", "DISABLE"):
                 _apply_camera_update(request, db, manager, camera_id, update)
@@ -512,14 +526,9 @@ def api_camera_detections(
         state = _detection_state(request)
         data = state.camera(camera_id) if state else None
         manager = getattr(request.app.state, "manager", None)
-        reader = manager.get(camera_id) if manager is not None else None
-        packet = reader.buffer.latest() if reader is not None else None
         runtime = db.get(AttendanceRuntime, 1)
-        if (data is not None and (not source.enabled or packet is None
-                or not reader.is_alive() or reader.status() is not CameraStatus.ONLINE
-                or data.get("source_revision") != source.source_revision
-                or packet.source_revision != source.source_revision
-                or data.get("stream_id") != packet.stream_id)):
+        if data is not None and (not source.enabled or not _matches_detection_stream(
+                manager, camera_id, data, source.source_revision)):
             data = None
         if data is not None and (runtime is None or data.get("gallery_revision") != runtime.gallery_revision):
             data = None

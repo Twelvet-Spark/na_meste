@@ -366,7 +366,6 @@ class AIWorker(threading.Thread):
                 self.metrics.configure(camera_id, fps, completed)
                 self.metrics.complete(camera_id, packet.received_mono, completed,
                                       skipped=skipped, error_code="AI_UNAVAILABLE", started_mono=started)
-                self.state.update(camera_id, [], packet=packet)
             self.metrics.snapshots(completed)
             return True
         self.metrics.snapshots(time.monotonic())

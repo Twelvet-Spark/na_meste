@@ -236,6 +236,8 @@ class CameraGroup(Base):
         CheckConstraint(operator_schema._GROUP_NAME_CHECK),
         CheckConstraint("typeof(sort_order) = 'integer'"),
         CheckConstraint("typeof(revision) = 'integer' AND revision >= 0"),
+        CheckConstraint(operator_schema._GROUP_ID_CHECK),
+        {"sqlite_autoincrement": True},
     )
 
 

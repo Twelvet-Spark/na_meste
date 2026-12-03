@@ -341,6 +341,49 @@ def a_group_can_be_appended_after_an_imported_maximum_sort_order():
 
 
 @test
+def deleted_groups_cannot_be_targeted_after_restart_and_recreation():
+    path = "/api/camera-groups"
+    with fixture() as f:
+        old = f.client.json("POST", path, {"name": "Старая"}, status=201)
+        assert f.client.request("DELETE", f"{path}/{old['id']}")[0] == 204
+        f.engine.dispose()
+        schema.initialize_attendance_schema(f.engine)
+        new = f.client.json("POST", path, {"name": "Новая"}, status=201)
+        f.client.json("PUT", f"{path}/{old['id']}",
+                      {"name": "Не та группа", "expected_revision": old["revision"]}, status=404)
+        bulk = f.client.json("POST", "/api/cameras/bulk",
+                             {"camera_ids": [1, 2], "action": "SET_GROUP", "group_id": old["id"]})
+        assert [row["ok"] for row in bulk["results"]] == [False, False]
+        assert new["id"] > old["id"] and new["id"] <= 2**53 - 1
+        assert f.client.json("GET", path) == [new]
+        assert profile(f, 1)["group_id"] is None and profile(f, 2)["group_id"] is None
+
+
+@test
+def group_ids_are_js_safe_and_bulk_isolates_an_out_of_sqlite_range_camera():
+    path = "/api/camera-groups"
+    outside_sqlite = 2**63
+    with fixture() as f:
+        for group_id in (2**53, outside_sqlite):
+            f.client.json("GET", f"/api/cameras?group_id={group_id}", status=422)
+            f.client.json("PUT", f"{path}/{group_id}", {"name": "Склад", "expected_revision": 0}, status=422)
+            f.client.json("DELETE", f"{path}/{group_id}", status=422)
+            f.client.json("PUT", f"{path}/order", {"ids": [group_id]}, status=422)
+            f.client.json("PUT", "/api/cameras/1/profile", {"expected_revision": 0, "group_id": group_id}, status=422)
+            f.client.json("POST", "/api/cameras/bulk", {"camera_ids": [1], "action": "SET_GROUP",
+                                                       "group_id": group_id}, status=422)
+        result = f.client.json("POST", "/api/cameras/bulk",
+                               {"camera_ids": [1, outside_sqlite, 2], "action": "HIDE"})["results"]
+        assert [r["camera_id"] for r in result] == [1, str(outside_sqlite), 2]
+        assert [r["ok"] for r in result] == [True, False, True]
+        assert profile(f, 1)["hidden"] and profile(f, 2)["hidden"]
+        with Session(f.engine) as db:
+            db.add(CameraGroup(id=2**53 - 1, name="Последний допустимый"))
+            db.commit()
+        f.client.json("POST", path, {"name": "Нет свободного ID"}, status=409)
+
+
+@test
 def groups_and_visibility_preserve_source_and_recording_and_deleting_group_invalidates_draft():
     with fixture() as f:
         group_id = f.client.json("POST", "/api/camera-groups", {"name": "Склад"}, status=201)["id"]
