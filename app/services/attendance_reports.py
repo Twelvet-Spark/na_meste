@@ -278,6 +278,9 @@ def report_xlsx(report: dict) -> bytes:
     def cell(target, value, *, header=False):
         if value is None:
             return None
+        if isinstance(value, date) and value.year < 1900:
+            # Excel's date system cannot represent these dates reliably.
+            value = value.isoformat()
         if isinstance(value, str):
             value = ILLEGAL_CHARACTERS_RE.sub("", value).replace("\ufffe", "").replace("\uffff", "")
         result = WriteOnlyCell(target, value=value)
@@ -324,14 +327,14 @@ def report_xlsx(report: dict) -> bytes:
     long_range = days > _EXCEL_DAY_COLUMNS
     if long_range:
         columns = list(_month_labels(lower, upper))
-        labels, cutoff = columns, today[:7]
+        first_selected = report["from_date"]
+        visible_labels = [label if max(first_selected, f"{label}-01") <= today else None for label in columns]
         counted = defaultdict(int)
         for row in report["rows"]:
             counted[row["employee_id"], row["date"][:7]] += row["worked_ms"]
     else:
         columns = [lower + timedelta(days=offset) for offset in range(days)]
-        cutoff = today
-        labels = [day.isoformat() for day in columns]
+        visible_labels = [label if label <= today else None for label in map(date.isoformat, columns)]
         counted = {(row["employee_id"], row["date"]): row["worked_ms"] for row in report["rows"]}
     totals = {row["employee_id"]: row["worked_ms"] for row in report["totals"]}
     zero = timedelta(0)
@@ -342,7 +345,7 @@ def report_xlsx(report: dict) -> bytes:
             values = [employee["last_name"] or "", employee["first_name"] or "", employee["name"],
                       ", ".join(place["name"] for place in employee["workplaces"])]
             values.extend((timedelta(milliseconds=ms) if (ms := counted.get((owner, label))) else zero)
-                          if label <= cutoff else None for label in labels)
+                          if label is not None else None for label in visible_labels)
             values.append(timedelta(milliseconds=totals.get(owner, 0)))
             yield values
 

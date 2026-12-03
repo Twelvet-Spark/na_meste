@@ -215,6 +215,44 @@ def longest_allowed_excel_range_uses_month_columns_well_below_excel_limit():
             book.close()
 
 
+@test
+def monthly_excel_does_not_show_zero_for_a_partially_selected_month_wholly_in_the_future():
+    with api(datetime(2026, 3, 10, 12)) as (client, _engine):
+        for start, expected in (('2026-03-10', timedelta(0)), ('2026-03-11', None)):
+            book = excel(client, f'from_date={start}&to_date=2026-06-30&employee_id=1')
+            try:
+                sheet = book['По месяцам']
+                assert [cell.value for cell in sheet[1][4:]] == ['2026-03', '2026-04', '2026-05', '2026-06', 'Итого']
+                assert [cell.value for cell in sheet[2][4:]] == [expected, None, None, None, timedelta(0)]
+                assert book['По дням']['D2'].value == expected
+            finally:
+                book.close()
+
+
+@test
+def excel_preserves_distinct_dates_before_1900_and_native_dates_from_1900():
+    with api() as (client, engine):
+        start = datetime(1899, 12, 30, 4)
+        seed(engine, start=start, end=start + timedelta(hours=1))
+        start += timedelta(days=1)
+        seed(engine, start=start, end=start + timedelta(hours=2))
+        for end in ('1900-01-01', '1900-03-02'):
+            book = excel(client, f'from_date=1899-12-30&to_date={end}&employee_id=1')
+            try:
+                if end == '1900-01-01':
+                    sheet = book['Рабочее время']
+                    dates, durations = sheet[1][4:7], sheet[2][4:7]
+                else:
+                    sheet = book['По дням']
+                    dates = [sheet[f'A{row}'] for row in (2, 3, 4)]
+                    durations = [sheet[f'D{row}'] for row in (2, 3, 4)]
+                assert [cell.value for cell in dates] == ['1899-12-30', '1899-12-31', datetime(1900, 1, 1)]
+                assert [cell.data_type for cell in dates] == ['s', 's', 'd']
+                assert [cell.value for cell in durations] == [timedelta(hours=1), timedelta(hours=2), timedelta(0)]
+            finally:
+                book.close()
+
+
 if __name__ == '__main__':
     failures = 0
     for case in TESTS:
