@@ -37,19 +37,24 @@
     TELEGRAM_TOKEN_REQUIRED: 'Сначала сохраните токен бота.',
     TELEGRAM_CHAT_REQUIRED: 'Укажите чат и сохраните его или отправьте боту /start в нужной группе.',
     TELEGRAM_CHAT_INVALID: 'Сохранённый идентификатор чата неверен. Введите числовой ID или имя канала с @.',
-    TELEGRAM_CONFIGURATION_CHANGED: 'Настройки Telegram изменились. Повторите тест.',
+    TELEGRAM_CONFIGURATION_CHANGED: 'Чат или бот изменились. Проверьте действующий чат и повторите тест.',
     TELEGRAM_REQUEST_FAILED: 'Не удалось связаться с Telegram. Проверьте токен и соединение.',
     TELEGRAM_API_ERROR: 'Telegram не подтвердил отправку.',
   };
   let baseline = null, latest = null, reviewed = null, busy = false, loading = false;
-  let testingTelegram = false;
+  let testingTelegram = false, telegramRoute;
   let generation = 0, clearToken = false, lastUpdated = null;
   const touched = new Set(), resets = new Set(), controls = new Map();
   const dirty = () => touched.size > 0 || resets.size > 0 || clearToken;
   const errorText = (error) => errors[error.detail] || error.message || 'Не удалось получить данные. Повторите запрос.';
-  const display = (key, value) => key === 'telegram_bot_token' ? 'Секрет изменён (значение скрыто)' :
-    typeof value === 'boolean' ? (value ? 'Включено' : 'Выключено') :
-    key === 'recording_max_bytes' ? `${Number(value) / 1e9} ГБ` : String(value === '' ? 'Не задано' : value);
+  function display(key, value) {
+    if (value === null || (key === 'telegram_chat_id' && !/^(?:-?[0-9]+|@[A-Za-z0-9_]+)?$/.test(value.trim()))) {
+      return 'Значение скрыто';
+    }
+    if (typeof value === 'boolean') return value ? 'Включено' : 'Выключено';
+    if (key === 'recording_max_bytes') return `${Number(value) / 1e9} ГБ`;
+    return value === '' ? 'Не задано' : String(value);
+  }
 
   function buildFields(view) {
     for (const [key, labelText] of Object.entries(labels)) {
@@ -116,7 +121,7 @@
       row.reset.disabled = busy || info.locked || (!info.overridden && info.source !== 'operator' && !resets.has(key));
     }
     $('settings-clear-token').disabled = busy || baseline.fields.telegram_bot_token.locked || resets.has('telegram_bot_token');
-    $('settings-test-telegram').disabled = busy || testingTelegram;
+    $('settings-test-telegram').disabled = busy || testingTelegram || telegramRoute === undefined;
     $('settings-save').disabled = busy;
   }
   function fill(view, preserve = false) {
@@ -130,18 +135,25 @@
       row.note.textContent = sources[view.fields[key].source] || 'Источник недоступен';
       row.reset.checked = resets.has(key);
     }
-    if (baseline && baseline.version !== view.version) message($('settings-telegram-message'), '');
-    baseline = view; latest = view; syncDisabled();
-    $('settings-token-state').textContent = view.values.has_telegram_bot_token ? 'Токен задан.' : 'Токен не задан.';
-    const chat = view.telegram_delivery_chat_id;
-    $('settings-telegram-help').textContent = chat
-      ? `Тест отправит сообщение в чат ${chat}. Черновик не используется.`
-      : 'Тест использует применённые настройки, не черновик.';
+    baseline = view; syncDisabled();
     const offset = view.values.attendance_utc_offset_minutes;
     const minutes = Math.abs(offset);
     const hhmm = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
     $('settings-offset').textContent = `Часовой пояс отчётов: UTC${offset >= 0 ? '+' : '−'}${hhmm} (только чтение).`;
   }
+  function observeTelegram(view) {
+    const observed = view?.telegram_route_version;
+    if (observed !== telegramRoute) message($('settings-telegram-message'), '');
+    telegramRoute = observed;
+    const chat = view?.telegram_delivery_chat_id;
+    $('settings-token-state').textContent = !view ? '' :
+      (view.values.has_telegram_bot_token ? 'Токен задан.' : 'Токен не задан.');
+    $('settings-telegram-help').textContent = !view ? 'Действующий чат не удалось проверить.' : chat
+      ? `Тест отправит сообщение в чат ${chat}. Черновик не используется.`
+      : 'Тест использует применённые настройки, не черновик.';
+    syncDisabled();
+  }
+
   function connectivity(offline = false) {
     $('settings-connection').textContent = offline ? `Нет связи с сервером. ${lastUpdated ? `Последнее обновление: ${lastUpdated.toLocaleTimeString('ru-RU')}. Данные устарели.` : 'Настройки ещё не загружены.'}` :
       `Обновлено ${lastUpdated.toLocaleTimeString('ru-RU')}. ${latest.disk_drift
@@ -154,12 +166,13 @@
     try {
       const view = await api('/api/settings');
       if (request !== generation) return;
-      latest = view; lastUpdated = new Date(); connectivity();
+      latest = view; observeTelegram(view); lastUpdated = new Date(); connectivity();
       if (!baseline || (!dirty() && !form.contains(document.activeElement))) fill(view);
       else if (baseline.version !== view.version) $('settings-conflict').hidden = false;
       $('settings-retry').hidden = true;
     } catch (error) {
       if (request !== generation) return;
+      observeTelegram(null);
       connectivity(true); $('settings-retry').hidden = false;
       message($('settings-message'), errorText(error), 'error');
     } finally { loading = false; }
@@ -184,6 +197,7 @@
       const view = await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expected_version: baseline.version, values: values(), reset_keys: [...resets] }) });
       touched.clear(); resets.clear(); clearToken = false; reviewed = null;
+      latest = view; observeTelegram(view);
       fill(view); $('settings-conflict').hidden = true; $('settings-review-panel').hidden = true;
       lastUpdated = new Date(); connectivity();
       message($('settings-message'), 'Настройки сохранены и применены.');
@@ -199,15 +213,24 @@
     try {
       const view = await api('/api/settings');
       if (busy || baseline !== original) return;
-      reviewed = view; latest = reviewed;
+      reviewed = view; latest = view; observeTelegram(view);
       const list = $('settings-review-list'); list.replaceChildren();
-      const keys = new Set([...Object.keys(labels).filter((key) => key !== 'telegram_bot_token' && baseline.values[key] !== reviewed.values[key]), ...touched, ...resets]);
-      if (baseline.version !== reviewed.version && (baseline.values.has_telegram_bot_token || reviewed.values.has_telegram_bot_token)) keys.add('telegram_bot_token');
       const draft = values();
+      const keys = new Set([...Object.keys(labels).filter((key) => key !== 'telegram_bot_token' &&
+        (baseline.values[key] !== reviewed.values[key] || Object.hasOwn(reviewed.disk_values, key))),
+        ...Object.keys(draft), ...resets]);
+      if (baseline.version !== reviewed.version && (baseline.values.has_telegram_bot_token || reviewed.values.has_telegram_bot_token)) keys.add('telegram_bot_token');
       for (const key of keys) {
         const li = document.createElement('li');
-        li.textContent = key === 'telegram_bot_token' ? `${labels[key]}: значение скрыто; ${resets.has(key) ? 'вы выбрали сброс переопределения' : Object.hasOwn(draft, key) ? 'ваш секретный черновик сохранён' : 'токен не будет перезаписан вашим черновиком'}.` :
-          `${labels[key]}: на сервере ${display(key, reviewed.values[key])}; ${resets.has(key) ? 'вы выбрали сброс переопределения' : Object.hasOwn(draft, key) ? `ваш черновик ${display(key, draft[key])}` : 'принять серверное значение'}.`;
+        if (key === 'telegram_bot_token') {
+          li.textContent = `${labels[key]}: значение скрыто; ${resets.has(key) ? 'сброс переопределения' : Object.hasOwn(draft, key) ? 'изменение токена в черновике' : 'черновик не меняет токен'}.`;
+        } else {
+          const running = reviewed.values[key];
+          const disk = Object.hasOwn(reviewed.disk_values, key) ? reviewed.disk_values[key] : running;
+          const draftText = resets.has(key) ? 'сброс переопределения' :
+            Object.hasOwn(draft, key) ? display(key, draft[key]) : 'без изменений';
+          li.textContent = `${labels[key]}: действует ${display(key, running)}; в файле ${display(key, disk)}; черновик: ${draftText}.`;
+        }
         list.append(li);
       }
       if (!keys.size) { const li = document.createElement('li'); li.textContent = 'Значения совпадают; изменилась версия файла.'; list.append(li); }
@@ -234,18 +257,24 @@
   });
   $('settings-retry').addEventListener('click', refresh);
   $('settings-test-telegram').addEventListener('click', async () => {
-    if (!baseline || busy || testingTelegram) return;
+    if (!baseline || busy || testingTelegram || telegramRoute === undefined) return;
     const status = $('settings-telegram-message');
-    const version = baseline.version;
+    const observed = telegramRoute;
     testingTelegram = true; syncDisabled();
     message(status, 'Отправляем тестовое сообщение…');
     try {
-      const result = await api('/api/settings/telegram/test', { method: 'POST' });
-      if (baseline.version !== version) return;
+      const result = await api('/api/settings/telegram/test', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_route_version: observed }) });
+      if (telegramRoute !== observed) return;
       if (result.ok) message(status, 'Тестовое сообщение отправлено.');
       else message(status, errors[result.code] || 'Telegram не принял сообщение. Проверьте токен и чат.', 'error');
     } catch (error) {
-      if (baseline.version === version) message(status, errorText(error), 'error');
+      if (error.status === 409) {
+        observeTelegram(null);
+        await refresh();
+        message(status, errorText(error), 'error');
+      } else if (telegramRoute === observed) message(status, errorText(error), 'error');
     } finally { testingTelegram = false; syncDisabled(); }
   });
 

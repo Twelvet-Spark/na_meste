@@ -1,4 +1,6 @@
 """Operator settings HTTP boundary: no validation input or secret reflection."""
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
@@ -33,6 +35,11 @@ class SettingsUpdate(BaseModel):
     reset_keys: list[StrictStr] = Field(default_factory=list)
 
 
+class TelegramTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_route_version: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{32}$")] | None
+
+
 def get_service(request: Request):
     service = getattr(request.app.state, "settings_service", None)
     if service is None:
@@ -51,5 +58,5 @@ def update_settings(payload: SettingsUpdate, service=Depends(get_service)):
 
 
 @router.post("/telegram/test", dependencies=[Depends(require_operator_request)])
-def send_telegram_test(service=Depends(get_service)):
-    return service.test_telegram()
+def send_telegram_test(payload: TelegramTest, service=Depends(get_service)):
+    return service.test_telegram(payload.expected_route_version)

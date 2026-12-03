@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from app.config import BASE_DIR
 from app.operator_settings import valid_telegram_chat
@@ -30,6 +31,7 @@ class TelegramNotifier:
         self._bot_id = hashlib.sha256(self.token.encode()).hexdigest()
         self.chat_id = chat_id.strip() or self._load_state()
         self._state_lock = threading.Lock()
+        self._route_version = uuid4().hex
         self._ready = threading.Event()
         self._queue: queue.Queue = queue.Queue(maxsize=200)
         self._stop = threading.Event()
@@ -52,13 +54,23 @@ class TelegramNotifier:
         if not paused:
             self.activate()
 
-    def activate(self) -> None:
+    def activate(self, *, inherited_chat="") -> None:
+        if inherited_chat:
+            with self._state_lock:
+                self.chat_id = inherited_chat
+                self._route_version = uuid4().hex
         self._ready.set()
 
-    def test_message(self) -> dict:
+    def delivery_route(self) -> tuple[str, str]:
         with self._state_lock:
-            if self._stop.is_set():
-                return {"ok": False, "code": "TELEGRAM_CONFIGURATION_CHANGED"}
+            return self.chat_id, self._route_version
+
+    def test_message(self, expected_version: str | None) -> dict | None:
+        with self._state_lock:
+            if self._stop.is_set() or expected_version != self._route_version:
+                return None
+            # Admit precisely the observed token/chat pair. Release the lock
+            # before network I/O; admitted requests may finish.
             chat_id = self.chat_id
         if not chat_id:
             return {"ok": False, "code": "TELEGRAM_CHAT_REQUIRED"}
@@ -76,7 +88,7 @@ class TelegramNotifier:
             return {"ok": False, "code": "TELEGRAM_API_ERROR"}
         return {"ok": True}
 
-    def stop(self) -> None:
+    def stop(self) -> str:
         with self._state_lock:
             self._stop.set()
             self._ready.set()
@@ -85,6 +97,7 @@ class TelegramNotifier:
                     self._queue.get_nowait()
                 except queue.Empty:
                     break
+            return self.chat_id
 
     # ------------------------------------------------------------- отправка
 
@@ -205,6 +218,7 @@ class TelegramNotifier:
                         if not self._stop.is_set():
                             self._cache_chat(chat_id)
                             self.chat_id = chat_id
+                            self._route_version = uuid4().hex
                     return
             except Exception:
                 logger.debug("Telegram: ошибка авто-определения chat_id")

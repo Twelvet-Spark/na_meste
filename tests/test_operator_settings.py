@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -119,6 +120,13 @@ def save(f, values=None, reset_keys=(), *, version=None, status=200, **kwargs):
     }, status=status, **kwargs)
 
 
+def telegram_test(f, *, route=..., status=200, **kwargs):
+    if route is ...:
+        route = get(f)["telegram_route_version"]
+    return f.client.json("POST", "/api/settings/telegram/test", {"expected_route_version": route},
+                         status=status, **kwargs)
+
+
 @test
 def test_real_settings_environment_overrides_canonical_init_and_dotenv():
     with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
@@ -165,7 +173,7 @@ def test_missing_file_defaults_and_base_relative_startup_path():
         assert not f.path.exists()
         assert view["values"]["recording_retention_days"] == 14
         assert view["values"]["recording_max_bytes"] == 150000000000
-        assert view["version"] == hashlib.sha256(b"").hexdigest()
+        assert view["version"] == get(f)["version"]
 
 
 @test
@@ -187,7 +195,7 @@ def test_saved_gap_applies_to_imported_settings_and_work_time():
         assert view["applied_keys"] == ["attendance_live_gap_minutes"]
         assert json.loads(f.path.read_text(encoding="utf-8")) == {
             "version": 1, "values": {"attendance_live_gap_minutes": 60}}
-        assert view["version"] == hashlib.sha256(f.path.read_bytes()).hexdigest()
+        assert view["version"] == get(f)["version"]
         assert f.env_file.read_text(encoding="utf-8") == "ATTENDANCE_LIVE_GAP_MINUTES=25\n"
 
 
@@ -394,17 +402,18 @@ def test_reset_validates_next_effective_settings_not_old_active_override():
 
 @test
 def test_stale_cas_and_external_byte_only_edit_cannot_overwrite_file():
-    with api(overrides={"preview_fps": 9}) as f:
+    with api(overrides={"preview_fps": 9, "telegram_bot_token": TOKEN}) as f:
         old = get(f)["version"]
         save(f, {"ai_fps": 12})
         before = f.path.read_bytes()
         save(f, {"ai_fps": 6}, version=old, status=409)
         assert f.path.read_bytes() == before
         baseline = get(f)["version"]
+        assert baseline != hashlib.sha256(before).hexdigest()
         f.path.write_bytes(before + b"\n")
         save(f, {"ai_fps": 6}, version=baseline, status=409)
         assert f.path.read_bytes() == before + b"\n"
-        assert get(f)["version"] == hashlib.sha256(before + b"\n").hexdigest()
+        assert get(f)["version"] != baseline
 
 
 @test
@@ -489,6 +498,10 @@ def test_chat_id_cannot_reflect_a_token_even_after_clearing_it():
         no_secrets(save(f, {"telegram_chat_id": OTHER_TOKEN}, status=422))
         no_secrets(save(f, {"telegram_bot_token": ""}))
         no_secrets(get(f))
+        document(f.path, {"telegram_chat_id": OTHER_TOKEN})
+        drift = get(f)
+        assert drift["disk_values"] == {"telegram_chat_id": None}
+        no_secrets(drift)
 
 
 @test
@@ -859,29 +872,33 @@ def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
     with live_settings() as f, ThreadingHTTPServer(("127.0.0.1", 0), Telegram) as server:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
-        url = "/api/settings/telegram/test"
         try:
             with (
                 patch.object(telegram_service, "_API", f"http://127.0.0.1:{server.server_port}/bot{{token}}/{{method}}"),
                 patch.object(telegram_service, "_STATE_FILE", f.root / "telegram_chat_id.txt"),
             ):
                 state = f.app.state
-                assert f.client.json("POST", url)["ok"] is False
-                f.client.json("POST", url, operator=False, status=403)
-                f.client.json("POST", url, headers={"origin": "http://evil.test"}, status=403)
+                assert telegram_test(f)["ok"] is False
+                telegram_test(f, operator=False, status=403)
+                telegram_test(f, headers={"origin": "http://evil.test"}, status=403)
+                no_secrets(telegram_test(f, route=TOKEN, status=422))
                 save(f, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "telegram_chat_id": "-1",
                          "telegram_notify_presence": False})
                 save_version = get(f)["version"]
-                document(f.path, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "ai_enabled": False,
+                old_route = get(f)["telegram_route_version"]
+                document(f.path, {"telegram_enabled": True, "telegram_bot_token": OTHER_TOKEN, "ai_enabled": False,
                                   "telegram_chat_id": "-2", "telegram_notify_presence": False})
                 drift = get(f)
                 assert drift["telegram_delivery_chat_id"] == "-1"
                 assert drift["version"] != save_version and drift["disk_drift"]
                 assert drift["values"]["telegram_chat_id"] == "-1"
+                assert drift["disk_values"] == {"telegram_chat_id": "-2"}
+                assert drift["telegram_route_version"] == old_route
+                no_secrets(drift)
                 save(f, {"ai_fps": 6}, version=save_version, status=409)
                 assert save(f, {"ai_fps": 6})["values"]["telegram_chat_id"] == "-1"
                 assert json.loads(f.path.read_text())["values"]["telegram_chat_id"] == "-2"
-                assert f.client.json("POST", url)["ok"] is True
+                assert telegram_test(f, route=old_route)["ok"] is True
                 path, payload = requests.get(timeout=2)
                 assert path == f"/bot{TOKEN}/sendMessage" and payload["chat_id"] == "-1"
                 with Session(f.engine) as db:
@@ -909,18 +926,25 @@ def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
                 release_first_http.set()
                 old._sender.join(2)
                 assert not old._sender.is_alive() and requests.empty() and old._queue.empty()
-                failure = f.client.json("POST", url)
+                stale = telegram_test(f, route=old_route, status=409)
+                assert stale == {"detail": "TELEGRAM_CONFIGURATION_CHANGED"} and requests.empty()
+                failure = telegram_test(f)
                 assert failure == {"ok": False, "code": "TELEGRAM_HTTP_403"}
                 no_secrets(failure)
                 assert requests.get(timeout=2)[0] == f"/bot{OTHER_TOKEN}/sendMessage"
+                current = get(f)
+                replacement = save(f, {"telegram_bot_token": TOKEN})
+                assert replacement["telegram_delivery_chat_id"] == current["telegram_delivery_chat_id"]
+                telegram_test(f, route=current["telegram_route_version"], status=409)
+                assert requests.empty()
                 save(f, {"telegram_chat_id": "-3"})
-                partial = f.client.json("POST", url)
+                partial = telegram_test(f)
                 assert partial == {"ok": False, "code": "TELEGRAM_REQUEST_FAILED"}
                 no_secrets(partial)
                 assert requests.get(timeout=2)[1]["chat_id"] == "-3"
                 save(f, {"telegram_enabled": False})
                 assert state.telegram is None
-                assert f.client.json("POST", url)["ok"] is False and requests.empty()
+                assert telegram_test(f)["ok"] is False and requests.empty()
                 cache = f.root / "telegram_chat_id.txt"
                 cache.write_text("-777\n", encoding="utf-8")
                 assert telegram_service.TelegramNotifier(OTHER_TOKEN).chat_id == ""
@@ -930,6 +954,86 @@ def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
             server.shutdown()
             server_thread.join()
 
+@test
+def test_notification_flag_keeps_discovered_chat_when_cache_cannot_be_written():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from queue import Queue
+    from threading import Event, Thread
+    from app.services import telegram_service
+
+    discovery_entered, allow_discovery_reply = Event(), Event()
+    release_message = Event()
+    messages = Queue()
+
+    class Telegram(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path.endswith("/getUpdates"):
+                updates = []
+                if self.path.startswith(f"/bot{TOKEN}/"):
+                    discovery_entered.set()
+                    assert allow_discovery_reply.wait(4)
+                    updates = [{"update_id": 1, "message": {"chat": {"id": -42, "type": "group"}}}]
+                result = {"ok": True, "result": updates}
+            else:
+                messages.put((self.path, body["chat_id"]))
+                if body["text"] == "already admitted":
+                    assert release_message.wait(4)
+                result = {"ok": True}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with live_settings() as f, ThreadingHTTPServer(("127.0.0.1", 0), Telegram) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        invalid_cache = f.root / "not-a-chat-file"
+        invalid_cache.mkdir()
+        state = f.app.state
+        try:
+            with (
+                patch.object(telegram_service, "_API", f"http://127.0.0.1:{server.server_port}/bot{{token}}/{{method}}"),
+                patch.object(telegram_service, "_STATE_FILE", invalid_cache),
+            ):
+                try:
+                    save(f, {"telegram_enabled": True, "telegram_bot_token": TOKEN})
+                    assert discovery_entered.wait(2)
+                    before_discovery = get(f)
+                    assert before_discovery["telegram_delivery_chat_id"] == ""
+                    allow_discovery_reply.set()
+                    deadline = time.monotonic() + 3
+                    while get(f)["telegram_delivery_chat_id"] != "-42" and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    initial = get(f)
+                    assert initial["telegram_delivery_chat_id"] == "-42"
+                    telegram_test(f, route=before_discovery["telegram_route_version"], status=409)
+                    assert messages.empty()
+                    previous = state.telegram
+                    previous.send_text("already admitted")
+                    assert messages.get(timeout=2) == (f"/bot{TOKEN}/sendMessage", "-42")
+                    previous.send_text("should be discarded")
+                    after_toggle = save(f, {"telegram_notify_presence": False})
+                    release_message.set()
+                    previous._sender.join(2)
+                    assert not previous._sender.is_alive() and messages.empty()
+                    assert after_toggle["telegram_delivery_chat_id"] == "-42"
+                    assert telegram_test(f)["ok"]
+                    assert messages.get(timeout=2) == (f"/bot{TOKEN}/sendMessage", "-42")
+                    switched = save(f, {"telegram_bot_token": OTHER_TOKEN})
+                    assert switched["telegram_delivery_chat_id"] == ""
+                    telegram_test(f, route=after_toggle["telegram_route_version"], status=409)
+                    assert not telegram_test(f)["ok"] and messages.empty()
+                finally:
+                    allow_discovery_reply.set()
+                    release_message.set()
+                    if state.telegram is not None:
+                        state.telegram.stop()
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @contextmanager

@@ -1,7 +1,9 @@
 """Validate, persist and apply operator policy as one serialized transaction."""
+import hmac
 import logging
 from contextlib import nullcontext
 from pathlib import Path
+from secrets import token_bytes
 
 from fastapi import HTTPException
 from pydantic_settings import SecretsSettingsSource
@@ -13,15 +15,16 @@ from app.operator_settings import (
 )
 
 logger = logging.getLogger("app.operator.settings")
+_REVISION_KEY = token_bytes(32)
 
 
-def _public_values(settings):
-    result = {name: getattr(settings, name) for name in CATEGORIES if name != SECRET}
-    token = settings.telegram_bot_token.strip()
-    result["has_telegram_bot_token"] = bool(token)
-    if not valid_telegram_chat(result["telegram_chat_id"]) or (token and token in result["telegram_chat_id"]):
-        result["telegram_chat_id"] = ""
-    return result
+def _opaque_revision(byte_digest):
+    # Exposing an unkeyed digest would verify guesses at file contents, including secrets.
+    return hmac.digest(_REVISION_KEY, bytes.fromhex(byte_digest), "sha256").hex()
+
+
+def _public_chat(chat, *tokens):
+    return chat if valid_telegram_chat(chat) and not any(token and token in chat for token in tokens) else None
 
 
 class SettingsService:
@@ -59,9 +62,17 @@ class SettingsService:
                 for name in CATEGORIES}
 
     def _snapshot(self, stored, version, running, disk, disk_sources, running_sources):
+        tokens = running.telegram_bot_token.strip(), disk.telegram_bot_token.strip()
+        values = {name: getattr(running, name) for name in CATEGORIES if name != SECRET}
+        values["has_telegram_bot_token"] = bool(tokens[0])
+        disk_values = {name: getattr(disk, name) for name in CATEGORIES
+                       if name != SECRET and getattr(running, name) != getattr(disk, name)}
+        values["telegram_chat_id"] = _public_chat(values["telegram_chat_id"], *tokens) or ""
+        if "telegram_chat_id" in disk_values:
+            disk_values["telegram_chat_id"] = _public_chat(disk_values["telegram_chat_id"], *tokens)
         return {
-            "version": version, "values": _public_values(running),
-            "disk_drift": any(getattr(running, key) != getattr(disk, key) for key in CATEGORIES),
+            "version": _opaque_revision(version), "values": values, "disk_values": disk_values,
+            "disk_drift": bool(disk_values) or running.telegram_bot_token != disk.telegram_bot_token,
             "fields": {name: {
                 "category": category, "read_only": name not in EDITABLE,
                 "constraints": self.constraints[name], "locked": disk_sources[name] == "environment",
@@ -77,7 +88,7 @@ class SettingsService:
                 raise HTTPException(503, "OPERATOR_SETTINGS_READ_FAILED") from None
             disk = self._effective(values)
             result = self._snapshot(values, version, self.active, disk, self._sources(values), self._running_sources)
-            result["telegram_delivery_chat_id"] = self._telegram_destination()
+            result.update(self._telegram_destination(disk.telegram_bot_token))
             return result
 
     def save(self, expected_version, values, reset_keys):
@@ -108,7 +119,7 @@ class SettingsService:
             except OverrideError as exc:
                 status = 503 if "READ_FAILED" in str(exc) else 409
                 raise HTTPException(status, "OPERATOR_SETTINGS_EXTERNAL_CHANGE") from None
-            if version != expected_version:
+            if _opaque_revision(version) != expected_version:
                 raise HTTPException(409, "OPERATOR_SETTINGS_CONFLICT")
             merged = {key: value for key, value in stored.items() if key not in reset_keys}
             merged.update(changes)
@@ -126,7 +137,7 @@ class SettingsService:
             prepare = self.runtime.prepare(candidate, updates) if self.runtime and updates else nullcontext()
             with prepare:
                 try:
-                    result["version"] = replace_document(self.path, merged, version, Settings)
+                    result["version"] = _opaque_revision(replace_document(self.path, merged, version, Settings))
                 except OverrideError as exc:
                     code = str(exc)
                     raise HTTPException(409 if code == "OPERATOR_SETTINGS_CONFLICT" else 503, code) from None
@@ -135,23 +146,30 @@ class SettingsService:
                     # attached. Publish the whole validated field set at once.
                     object.__setattr__(self.active, "__dict__", vars(candidate))
                 self._running_sources = sources
-            result["telegram_delivery_chat_id"] = self._telegram_destination()
+            result.update(self._telegram_destination(effective.telegram_bot_token))
             logger.info("OPERATOR_SETTINGS_SAVED")
             return result
 
-    def _telegram_destination(self):
+    def _telegram_destination(self, disk_token):
         notifier = self.runtime.state.telegram if self.runtime else None
-        chat = notifier.chat_id if notifier is not None else ""
-        token = self.active.telegram_bot_token.strip()
-        return chat if chat and valid_telegram_chat(chat) and (not token or token not in chat) else ""
+        chat, version = notifier.delivery_route() if notifier is not None else ("", None)
+        return {
+            "telegram_delivery_chat_id": _public_chat(chat, self.active.telegram_bot_token.strip(), disk_token.strip()) or "",
+            "telegram_route_version": version,
+        }
 
-    def test_telegram(self):
+    def test_telegram(self, expected_route_version):
         with WRITE_LOCK:
-            if not self.active.telegram_enabled:
-                return {"ok": False, "code": "TELEGRAM_DISABLED"}
-            if not self.active.telegram_bot_token.strip():
-                return {"ok": False, "code": "TELEGRAM_TOKEN_REQUIRED"}
             notifier = self.runtime.state.telegram if self.runtime else None
-        if notifier is None:
-            return {"ok": False, "code": "TELEGRAM_UNAVAILABLE"}
-        return notifier.test_message()
+            if notifier is None:
+                if expected_route_version is not None:
+                    raise HTTPException(409, "TELEGRAM_CONFIGURATION_CHANGED")
+                if not self.active.telegram_enabled:
+                    return {"ok": False, "code": "TELEGRAM_DISABLED"}
+                if not self.active.telegram_bot_token.strip():
+                    return {"ok": False, "code": "TELEGRAM_TOKEN_REQUIRED"}
+                return {"ok": False, "code": "TELEGRAM_UNAVAILABLE"}
+        result = notifier.test_message(expected_route_version)
+        if result is None:
+            raise HTTPException(409, "TELEGRAM_CONFIGURATION_CHANGED")
+        return result

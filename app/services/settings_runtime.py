@@ -8,7 +8,8 @@ from app.ai.face_recognition import EmbeddingStore
 from app.ai.worker import build_ai_worker, build_enroll_engine, loaded_providers
 from app.services.telegram_service import TelegramNotifier
 
-_TELEGRAM_POLICY = {"telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence"}
+_TELEGRAM_CONNECTION = {"telegram_enabled", "telegram_bot_token", "telegram_chat_id"}
+_TELEGRAM_POLICY = _TELEGRAM_CONNECTION | {"telegram_notify_presence"}
 _FACE_POLICY = {"min_recognition_confidence", "live_face_min_size"}
 _STORAGE_POLICY = {"recording_retention_days", "recording_max_bytes"}
 
@@ -106,12 +107,12 @@ class SettingsRuntime:
             if state.recordings is not None and not _STORAGE_POLICY.isdisjoint(updates):
                 state.recordings.storage.configure_limits(candidate.recording_retention_days, candidate.recording_max_bytes)
             if replace_telegram:
-                if state.telegram is not None:
-                    state.telegram.stop()
+                old_chat = state.telegram.stop() if state.telegram is not None else ""
                 state.presence.configure_notifications(notifier, candidate.telegram_notify_presence)
                 state.telegram = notifier
                 if notifier is not None:
-                    notifier.activate()
+                    inherited_chat = old_chat if _TELEGRAM_CONNECTION.isdisjoint(updates) else ""
+                    notifier.activate(inherited_chat=inherited_chat)
             staged.pop_all()
 
     def _prepare_models(self, candidate, staged):
