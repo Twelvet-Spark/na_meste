@@ -1,6 +1,6 @@
 # Camera monitoring: operational runbook
 
-Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-camera presence segments and work-time reports. Same-day OSNet appearance can carry face-confirmed identity across cameras. Video recording is **manual**, not always-on.
+Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-camera presence segments and work-time reports. Video recording is **manual**, not always-on.
 
 **No application authentication.** Use localhost or a firewall-restricted trusted LAN/VPN only; never expose the app publicly. An operator name or `X-Operator-Request: 1` is not a verified identity.
 
@@ -37,7 +37,7 @@ Models are separate assets, not included in Git or setup transfer:
 | `person` | Full D-FINE-S COCO detector. Missing/invalid component is a visible analysis outage. |
 | `face_detection` / `face_recognition` | YuNet / AuraFace. Unavailable models or gallery do not suppress anonymous person tracking. |
 | Runtime face-session failure | `FACE_MODEL_UNAVAILABLE`: real person observations and generation-bound journal visits continue anonymously. Stale face votes/confirmations are cleared; retries keep the existing face cadence and recovery requires new evidence. No attendance credit is granted from failed face work. A person-detector failure still resets analysis continuity and uses the existing outage backoff. |
-| `body` / `scene` | Independent optional appearance linking / CPU-only outline assistance. |
+| `scene` | Optional CPU-only outline assistance. A `body` (OSNet) entry in an already installed bundle is ignored: it is not hashed or loaded. |
 
 The model preparer pins sources and hashes, retains notices, checks graphs and real inference, and publishes only after validation. Upstream license grants do not independently guarantee training-data rights. Run **one server process**, no reload/multiple uvicorn workers: readers, tracks and queues are process-local. `AI_ENABLED=false` disables live inference, not the separate enrollment engine. No runtime path downloads models.
 
@@ -89,23 +89,21 @@ Workplaces are optional labels, not schedules, time zones, geofences or attendan
 
 Continuous employee sightings no more than 60 seconds apart form a per-camera segment. Today's **LIVE** calculation bridges gaps up to `ATTENDANCE_LIVE_GAP_MINUTES` (default 35); a finished local day's **FINAL** calculation bridges up to `ATTENDANCE_DAY_GAP_MINUTES` (default 120). Longer absences are subtracted. A nearby exit/entry pair removes its door gap even when short. Reports use `ATTENDANCE_UTC_OFFSET_MINUTES` (default **UTC+05:00**), not browser/server local time; midnight splits time.
 
-Faces and reviewed person crops can establish identity. Automatic body matching requires two confident observations and an anchor captured on the same organizational day. Older/undated examples are available for suggestions, and competing identities can block automatic attribution. Similar clothing remains a risk; review the timeline. Add manual presence or exclude a wrong automatic span with an operator name and reason. Corrections are at most 24 hours, cannot end in the future, and can be revoked without deletion. JSON/CSV reports share one calculation and allow up to 366 inclusive dates.
+Only faces establish employee identity; clothing and body appearance do not. Add manual presence or exclude a wrong automatic span with an operator name and reason. Corrections are at most 24 hours, cannot end in the future, and can be revoked without deletion. JSON/CSV reports share one calculation and allow up to 366 inclusive dates.
 
 **Upgrade warning:** attendance-v1/v2 → v3 deletes old events, sessions, evidence, review/coverage history and `presence_sessions` after a verified `data/backups/pre-attendance-<UTC>.db` backup. Employees/photos/cameras/gates remain. Operator-v6 initializes `time_tracking = ai_enabled` for existing profiles. New history starts with new observations. Setup-transfer-v4 includes this switch; v3 imports inherit AI, v1/v2 imports enable it.
 
 `PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Pending door crossings are bounded at 1000; overflow drops the oldest and increments `dropped_crossings`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 
-**Human journal** at `/global` remains separate: generation-bound visits, including people without usable faces/body crops. UUID detail pages are `/global/visits/{uuid}`; links appear only after durable acknowledgement. The journal's probabilistic cross-camera archive is not work-time authority. Restart closes open visits at their last real observation and starts an empty live appearance gallery; new global IDs are allocated by SQLite.
+**Human journal** at `/global` remains separate: generation-bound visits, including people without usable faces. UUID detail pages are `/global/visits/{uuid}`; links appear only after durable acknowledgement. The journal is not work-time authority. Restart closes open visits at their last real observation.
 
 `JOURNAL_DEGRADED`/`JOURNAL_GAP` mean completeness is not established. Accepted work is retried in order; saturated generations close at the admitted cutoff before continuity resets. Shutdown reports unresolved work honestly. Disable cameras with history or pending journal generations instead of deleting them. `JOURNAL_IMAGE_KEEP_DAYS` defaults to30, range1–365, applied on next startup. Hourly purge removes visit images, never visit/event metadata, employee samples or the legacy archive; maintenance runs even with live AI disabled.
 
-On a visit, **Обучить по человеку** uses the previewed single-person crop, including when no face qualifies. Use the original capture time for a dated upload, or leave it blank to allow suggestions only. Explicit accept/reject changes future comparisons, not past hours; an upload is independent of the visit label. Use retained feedback history to audit or revoke a decision. **Образец лица** still requires a qualified face sample and obeys the 15-sample limit. Exact inputs and digests are rechecked; retry an unclear response unchanged. Model outage does not disable identity correction, history, or undo.
+A visit shows its details, saved person image, aligned face and events. The employee name comes only from face recognition and cannot be edited there.
 
 **Scene calibration** on the camera page uses a frozen native frame: at most 2 installation-wide, TTL 300s. Floor/object outlines and measured four-corner planar references are separate from the finite entrance gate and the camera's time-tracking switch. CPU MobileSAM suggestions require explicit operator prompts, acceptance into the draft and a separate save. Disconnected/holed masks can yield no candidate; manual editing remains available. No physical store dimensions or hidden floor are inferred. Grid/rectification are approximate, lens distortion is not silently corrected, and hidden/clipped feet have no metric label without removing the person.
 
 Source replacement/disable invalidates snapshots/jobs and leaves saved geometry STALE. Freeze again and explicitly reconcile the preserved draft. Snapshot expiry blocks editing-token save/AI use, not a previously CURRENT saved calibration on the unchanged camera. Physical movement with an unchanged source/stream is not automatically detectable. `GLOBAL_GALLERY_TTL` expires only live appearance identities; legacy archive history is not automatically age-purged.
-
-Topology is **opt-in**: adapt `topology.json.example` using app camera IDs, set `TOPOLOGY_CONFIG`, restart. Only explicitly listed directed transitions restrict their min/max time; **unlisted edges remain allowed**, and reverse edges are separate. The file's existence does not enable it, and topology does not define attendance roles or hours.
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 
@@ -146,7 +144,7 @@ GET /api/recordings/status
 
 The support export contains allowlisted diagnostic/settings projections, not a DB backup or raw log/file viewer. The in-memory ring retains up to 200 current-run coded events, without original exceptions, secrets, stream URLs or process arguments.
 
-**Telegram:** explicitly enable `TELEGRAM_ENABLED`, configure a BotFather bot, add it to the intended group and preferably set `TELEGRAM_CHAT_ID`. Otherwise `/start` discovery caches a chat in `data/telegram_chat_id.txt`, which can also be a private chat. Blank token or `TELEGRAM_ENABLED=false` disables notifications; settings changes need restart. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. Optional global-transition notifications can include photos. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
+**Telegram:** explicitly enable `TELEGRAM_ENABLED`, configure a BotFather bot, add it to the intended group and preferably set `TELEGRAM_CHAT_ID`. Otherwise `/start` discovery caches a chat in `data/telegram_chat_id.txt`, which can also be a private chat. Blank token or `TELEGRAM_ENABLED=false` disables notifications; settings changes need restart. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
 
 ## 7. API safety and troubleshooting
 
@@ -172,9 +170,9 @@ Use current bodies/revisions/UUID request IDs from `/docs` and [reference exampl
 
 Stop **all application processes** (including `run_server_task.bat`) before a filesystem backup/restore. A lone copy of a live SQLite `.db` is unsafe: committed changes may still be in `-wal`. Use a consistent SQLite backup procedure or, after stopping, retain the database and any remaining `-wal`/`-shm` as one set. Never delete WAL manually.
 
-Back up the actual `DATABASE_URL` location, `data/`, `.env`, the operator-settings file (including an external override path), `models/` and the topology in use. For a restore including video, also copy the complete `RECORDING_ROOT`, even if outside `data/`; a DB/index cannot recreate missing media. Schema-migration snapshots are not a full installation backup. Verify restoration on a separate installation.
+Back up the actual `DATABASE_URL` location, `data/`, `.env`, the operator-settings file (including an external override path), and `models/`. For a restore including video, also copy the complete `RECORDING_ROOT`, even if outside `data/`; a DB/index cannot recreate missing media. Schema-migration snapshots are not a full installation backup. Verify restoration on a separate installation.
 
-SQLite contains camera credentials, face embeddings/thumbnails, attendance history, human visits, learning examples, legacy/global observations and recording metadata. Raw video/cache live under the media root. Protect all of them and backups with OS access controls. Employee/camera history or pending journal work prevents deletion (409): deactivate/disable instead. Workplace archiving preserves assignments. Video and visit-image retention are separate policies; the legacy/global archive is not automatically purged by age.
+SQLite contains camera credentials, face embeddings/thumbnails, attendance history, human visits, retired learning/global tables kept for history, and recording metadata. Raw video/cache live under the media root. Protect all of them and backups with OS access controls. Employee/camera history or pending journal work prevents deletion (409): deactivate/disable instead. Workplace archiving preserves assignments. Video and visit-image retention are separate policies; the legacy/global archive is not automatically purged by age.
 
 ## 9. Encrypted setup transfer — local only, no video
 
@@ -190,13 +188,13 @@ Use the same application/dependency version (`cryptography>=46` is retained) and
 
 Included: camera credentials/live/archive setup, disabled door-calibration geometry, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance, plus descriptive scene geometry/reference dimensions. Imported scenes have source revision zero and require explicit review/resave; visits, history, video and frozen/assistance images remain excluded.
 
-Excluded: video, recording metadata/cache, attendance/observation history and evidence, operator learning history (including rejected decisions and reference crops), app/operator settings, `.env`/Telegram, topology, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v6; imports v1–v5 remain supported.
+Excluded: video, recording metadata/cache, attendance/observation history and evidence, operator learning history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v6; imports v1–v5 remain supported.
 
 ## 10. Private offline evaluation
 
 Use `tools/evaluate_cctv.py`, not the server entry point, for local clip evaluation. Its manifest lists local clip/annotation/enrollment paths; it must not contain camera credentials or recorder URLs. Relative paths resolve against the manifest. Keep clips, anonymous labels, thumbnails and reports under ignored `data/evaluation/`, never in Git.
 
-The runner establishes `NA_MESTE_EVALUATION_ROOT` before importing application modules. This internal bootstrap requires an existing absolute temporary directory and bypasses deployment JSON, `.env`, ambient application settings and secret sources. SQLite/media/topology are redirected there and Telegram is disabled. Do not set this variable for the production server.
+The runner establishes `NA_MESTE_EVALUATION_ROOT` before importing application modules. This internal bootstrap requires an existing absolute temporary directory and bypasses deployment JSON, `.env`, ambient application settings and secret sources. SQLite/media are redirected there and Telegram is disabled. Do not set this variable for the production server.
 
 Decode throughput, analyzed throughput and preview throughput are different measurements. Replicated copies of one view measure load, not multi-store accuracy. Without operator-confirmed enrollment-to-video labels, employee recognition is `NOT_EVALUATED`. Record the actual GPU; an RTX 4070 result cannot certify an RTX 5060 Ti.
 
@@ -204,9 +202,7 @@ Manifest v1 `identity_labels` must be operator-confirmed, time/visit-held-out en
 
 Recognition acceptance requires >=90% recall on eligible-known visits, zero wrong employee confirmations across known/unknown visits, and complete attributable confirmation evidence. Every published confirmed identity needs unambiguous labeled ground truth within 0.125s; an intervening unscored confirmation remains incomplete even if corrected later. Supply denser timestamps in the existing annotation format where needed; the runner never interpolates identities. Missing/partial labels, missing unknown coverage, or unattributable confirmations cannot certify acceptance. These are evaluation criteria, not an application startup or attendance-admission switch.
 
-The runner now exercises the actual `AIWorker`, deadline scheduler, durable journal/acknowledged body links, one production preview cache and separate live/enrollment face owners. Use explicit reviewed local scene prompts via `--scene-prompts`; no eligible enrollment-quality face means concurrent enrollment is `NOT_EVALUATED`, not a fabricated workload. Prompt format: `{version:1,prompts:[{clip_path,source_camera_key,time_seconds,kind,positive_points,negative_points,box}]}`, with local clip paths relative to that file, normalized points and `kind` floor/object.
-
-Optional appearance work is budgeted against estimated native cost and remaining live-deadline slack. Native inference uses one person crop per call to avoid CUDA batch-shape changes; queued work can still be grouped for scheduling. Conservative timing estimates may defer appearance linking after a latency spike; person tracking and durable local visits do not depend on it.
+The runner now exercises the actual `AIWorker`, deadline scheduler, durable journal, one production preview cache and separate live/enrollment face owners. Use explicit reviewed local scene prompts via `--scene-prompts`; no eligible enrollment-quality face means concurrent enrollment is `NOT_EVALUATED`, not a fabricated workload. Prompt format: `{version:1,prompts:[{clip_path,source_camera_key,time_seconds,kind,positive_points,negative_points,box}]}`, with local clip paths relative to that file, normalized points and `kind` floor/object.
 
 Run it with the application's interpreter (`.venv\Scripts\python.exe`). The evaluation inputs below are private operator-supplied files, not assets shipped with the repository.
 
@@ -235,4 +231,4 @@ The corrected 900s/10-camera replay used revision `e7b3bf1267bf145a5083ef4b612cd
 
 **Not deployment accepted.** All camera FPS and anonymous quality gates failed; 30 cameras were not attempted. No OOM/runtime errors, persistent journal growth, gaps, orphan/duplicate/missing visits or unresolved shutdown work were observed. Seated/occluded/distant recall was 23.35%/23.19%/1.21%; sparse analysis left 6,424 annotated opportunities without nearby inference. Journaling every observed track does not mean every visible person was detected.
 
-Remaining measured stage costs include per-camera person p95 about 37–38ms, combined face p95 109–130ms, and optional appearance chunk p95 373–399ms. Cost-aware deferral reduced optional work to 1,342 body crops/51 acknowledged links; it did not establish minimum throughput. The run returned 11,705 preview responses and 71 usable object suggestions, but zero usable floor suggestions. Employee identity accuracy, eligible concurrent enrollment, attendance crossing/commissioning, and target-GPU capacity remain unverified. Manual calibration remains available; it is not an AI-floor acceptance pass.
+Remaining measured stage costs include per-camera person p95 about 37–38ms, combined face p95 109–130ms. Throughput was not established. The run returned 11,705 preview responses and 71 usable object suggestions, but zero usable floor suggestions. Employee identity accuracy, eligible concurrent enrollment, attendance crossing/commissioning, and target-GPU capacity remain unverified. Manual calibration remains available; it is not an AI-floor acceptance pass.
