@@ -12,7 +12,7 @@
 .settings-workspace .settings-save { margin-top: 24px; }
 .settings-workplaces { list-style: none; padding: 0; margin-block: 20px; }
 .settings-workplaces li { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-block: 16px; border-bottom: 1px solid var(--md-outline-variant); }
-.settings-workplaces li > span { flex: 1; min-width: 0; }
+.settings-workplaces li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .settings-workspace dialog { background: var(--md-surface); max-width: calc(100% - 32px); }
 
 @media (max-width: 650px) {

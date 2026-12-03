@@ -6,7 +6,9 @@ const source = readFileSync(new URL('../../static/js/ui.js', import.meta.url), '
 function setup() {
   const events = new Map();
   const boxes = ['a', 'b', 'c', 'd', 'e'].map((value) => ({
-    value, checked: false, disabled: false, visible: true, closest() { return this; },
+    value, checked: false, disabled: false, ancestorDisabled: false, visible: true,
+    closest() { return this; },
+    matches(selector) { return selector === ':disabled' && (this.disabled || this.ancestorDisabled); },
     getClientRects() { return this.visible ? [{}] : []; },
   }));
   const count = { textContent: '' };
@@ -41,6 +43,19 @@ test('shift range follows visible order without changing disabled or filtered ro
   assert.deepEqual(selection.values(), []);
 });
 
+test('shift select and deselect leave fieldset-disabled rows unchanged', () => {
+  const f = setup();
+  const [a, b, c, , e] = f.boxes;
+  b.ancestorDisabled = c.ancestorDisabled = true;
+  c.checked = true;
+  const selection = f.selection(f.root, { panel: f.panel });
+  f.click(a);
+  f.click(e, true);
+  assert.deepEqual(selection.values(), ['a', 'c', 'd', 'e']);
+  f.click(a, true);
+  assert.deepEqual(selection.values(), ['c']);
+});
+
 test('bulk controls count the current selection and hide after clearing it', () => {
   const f = setup();
   const selection = f.selection(f.root, { panel: f.panel });
@@ -69,3 +84,46 @@ test('transport failure is persistent until an HTTP response; domain errors stay
   await assert.rejects(f.api('/api/cameras'), { name: 'AbortError' });
   assert.equal(f.indicator.textContent, '');
 });
+
+test('a broken response body after 200 is a connection failure', async () => {
+  const f = setup();
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{'));
+      controller.error(new TypeError('Connection terminated'));
+    },
+  });
+  f.respond(async () => new Response(body, { status: 200 }));
+  await assert.rejects(f.api('/api/cameras'), { connection: true });
+  assert.match(f.indicator.textContent, /сервер/i);
+});
+
+test('invalid JSON is not a transport failure and an aborted body is silent', async () => {
+  const f = setup();
+  f.respond(async () => { throw new TypeError('Failed to fetch'); });
+  await assert.rejects(f.api('/api/cameras'));
+  const prior = f.indicator.textContent;
+  const body = new ReadableStream({
+    start(controller) { controller.error(new DOMException('Aborted', 'AbortError')); },
+  });
+  f.respond(async () => new Response(body, { status: 200 }));
+  await assert.rejects(f.api('/api/cameras'), { name: 'AbortError' });
+  assert.equal(f.indicator.textContent, prior);
+  f.respond(async () => new Response('{', { status: 200 }));
+  await assert.rejects(f.api('/api/cameras'), (error) => error.status === 200 && !error.connection);
+  assert.equal(f.indicator.textContent, '');
+});
+
+for (const status of [502, 503, 504]) {
+  test(`gateway ${status} without app detail is a connection failure`, async () => {
+    const f = setup();
+    f.respond(async () => Response.json({ error: 'Gateway unavailable' }, { status }));
+    await assert.rejects(f.api('/api/cameras'), { status, connection: true });
+    assert.match(f.indicator.textContent, /сервер/i);
+    const detail = { code: 'CAMERA_OFFLINE' };
+    f.respond(async () => Response.json({ detail }, { status: 503 }));
+    await assert.rejects(f.api('/api/cameras'), (error) => error.status === 503
+      && error.detail.code === 'CAMERA_OFFLINE' && !error.connection);
+    assert.equal(f.indicator.textContent, '');
+  });
+}

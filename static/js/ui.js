@@ -21,29 +21,29 @@
   async function api(url, options = {}) {
     const headers = new Headers(options.headers);
     if (options.method && !['GET', 'HEAD'].includes(options.method.toUpperCase())) headers.set('X-Operator-Request', '1');
-    let response;
+    let response, text;
     try {
       response = await fetch(url, { ...options, headers });
+      if (response.status !== 204) text = await response.text();
     } catch (error) {
-      if (options.signal?.aborted || error.name === 'AbortError') throw error;
+      if (options.signal?.aborted || error?.name === 'AbortError') throw error;
       reportConnection(true);
       const unavailable = new Error(connectionError, { cause: error });
       unavailable.connection = true;
       throw unavailable;
     }
     let data = null;
-    if (response.status !== 204) {
-      try { data = await response.json(); }
-      catch (error) {
-        if (options.signal?.aborted || error.name === 'AbortError') throw error;
-        // A reverse proxy may return HTML instead of JSON.
-      }
+    if (text !== undefined) {
+      // Reading the body can fail after headers arrived. Only parsing belongs here.
+      try { data = JSON.parse(text); }
+      catch { /* An HTTP error from a reverse proxy need not be JSON. */ }
     }
-    const gatewayFailure = data === null && [502, 503, 504].includes(response.status);
+    const detail = data?.detail;
+    const gatewayFailure = detail == null && [502, 503, 504].includes(response.status);
     reportConnection(gatewayFailure);
     if (!response.ok || (response.status !== 204 && data === null)) {
-      const error = new Error(gatewayFailure ? connectionError : errorText(data?.detail));
-      error.status = response.status; error.detail = data?.detail;
+      const error = new Error(gatewayFailure ? connectionError : errorText(detail));
+      error.status = response.status; error.detail = detail;
       if (gatewayFailure) error.connection = true;
       throw error;
     }
@@ -175,7 +175,7 @@
   function selection(root, { panel } = {}) {
     const selector = 'input[type="checkbox"][data-select-item]';
     const boxes = () => root.querySelectorAll(selector);
-    const usable = (box) => !box.disabled && box.getClientRects().length > 0;
+    const usable = (box) => !box.matches(':disabled') && box.getClientRects().length > 0;
     let anchor;
     function refresh() {
       if (!panel) return;
@@ -185,7 +185,7 @@
     }
     root.addEventListener('click', (event) => {
       const target = event.target.closest(selector);
-      if (!target || target.disabled) return;
+      if (!target || target.matches(':disabled')) return;
       if (event.shiftKey && anchor && root.contains(anchor) && usable(anchor)) {
         const visible = Array.from(boxes()).filter(usable);
         const start = visible.indexOf(anchor);

@@ -301,9 +301,17 @@ input, select, textarea { caret-color: var(--md-primary); accent-color: var(--md
 
 @media (max-width: 960px) {
   :root { --page-gutter: var(--space-4); }
-  .topbar-inner { flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); }
+  .topbar-inner {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto; grid-auto-rows: minmax(0, 1fr);
+    align-items: center; gap: var(--space-2); max-block-size: calc(100dvh - 1px);
+  }
   .topbar .nav-toggle:not([hidden]) { display: inline-flex; }
-  .nav { flex: 1 0 100%; padding-block-start: var(--space-1); border-top: 1px solid var(--md-outline-variant); }
+  .nav {
+    grid-column: 1 / -1; align-self: stretch; align-content: start; min-block-size: 0;
+    overflow: auto; overscroll-behavior: contain; padding: var(--space-1);
+    border-top: 1px solid var(--md-outline-variant);
+  }
   .nav-toggle:not([hidden])[aria-expanded="false"] + .nav { display: none; }
   .nav-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 }
