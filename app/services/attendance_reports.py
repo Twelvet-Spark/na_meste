@@ -7,6 +7,7 @@ import io
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from itertools import islice
 from typing import Literal
 
 from fastapi import HTTPException
@@ -15,7 +16,7 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.orm import Session
 
 from app.config import attendance_gaps, settings
@@ -54,6 +55,34 @@ def _ms(value: timedelta) -> int:
     return value // _MILLISECOND
 
 
+def _earlier_presence(db: Session, anchors, bridge: timedelta):
+    segment = PresenceSegment
+    owners = iter(anchors.items())
+    # Keep the bound parameters below SQLite's older 999-variable limit.
+    while batch := list(islice(owners, 250)):
+        probes = [select(literal(owner).label("owner"), literal(start).label("anchor"),
+                         literal(start - _DAY - bridge).label("oldest_end")) for owner, start in batch]
+        windows = probes[0].union_all(*probes[1:]).cte() if len(probes) > 1 else probes[0].cte()
+        query = select(segment.employee_id, segment.started_at, segment.last_seen_at).join(
+            windows, segment.employee_id == windows.c.owner).where(
+                segment.face_seen.is_(True), segment.started_at < windows.c.anchor,
+                segment.last_seen_at >= windows.c.oldest_end
+            ).order_by(segment.last_seen_at.desc()).execution_options(yield_per=256)
+        yield from db.execute(query)
+
+
+def _extend_live_starts(db: Session, starts, bridge: timedelta) -> None:
+    """Walk only connected windows, batching employees who need older observations."""
+    anchors = starts.copy()
+    while anchors:
+        # With end times descending, no later row can connect after the first gap
+        # for an owner. Long overlapping segments remain eligible regardless of start.
+        for owner, start, end in _earlier_presence(db, anchors, bridge):
+            if end >= starts[owner] - bridge and start < starts[owner]:
+                starts[owner] = start
+        anchors = {owner: starts[owner] for owner, anchor in anchors.items() if starts[owner] < anchor - _DAY}
+
+
 def active_view(db: Session, as_of: datetime) -> dict:
     """Live, face-confirmed observations for employees who still participate in recognition."""
     lower, upper = day_bounds(local_date(as_of))
@@ -68,6 +97,7 @@ def active_view(db: Session, as_of: datetime) -> dict:
     for owner, camera_id, start, end in db.execute(query):
         inputs[owner].append(Mark(start, min(end, as_of), camera_id))
     live = {}
+    starts_before_boundary = {}
     camera_ids = set()
     for owner, segments in inputs.items():
         if not any(mark.end >= threshold for mark in segments):
@@ -81,10 +111,15 @@ def active_view(db: Session, as_of: datetime) -> dict:
         today = (compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
                  if earliest < lower else result)
         camera_ids.add(camera_id)
+        if session.start < lower:
+            starts_before_boundary[owner] = session.start
         live[owner] = {
             "since": attendance_iso(session.start), "last_seen_at": attendance_iso(session.end),
             "last_camera_id": camera_id, "today_ms": _ms(today.worked), "source": "FACE",
         }
+    _extend_live_starts(db, starts_before_boundary, bridge)
+    for owner, start in starts_before_boundary.items():
+        live[owner]["since"] = attendance_iso(start)
     items = []
     if live:
         cameras = dict(db.execute(select(Camera.id, Camera.name).where(Camera.id.in_(camera_ids))).tuples().all())

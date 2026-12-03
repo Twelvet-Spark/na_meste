@@ -230,6 +230,35 @@ def active_keeps_the_last_camera_across_local_midnight_without_adding_today_hour
         assert anna["since"] == "2026-03-09T23:50:00+05:00"
         assert anna["last_camera_name"] == "Вход" and anna["today_ms"] == 60_000
 
+@test
+def active_follows_the_whole_connected_chain_before_midnight():
+    with api(local(0, 3)) as (client, engine):
+        seed(engine, 1, 1, local(-3), local(-3, 10))       # does not join the live session
+        seed(engine, 1, 1, local(-2, 50), local(-1, 20))   # 22:50–23:20
+        seed(engine, 1, 2, local(-1, 30), local(-1, 58))   # 23:30–23:58
+        seed(engine, 1, 2, local(-4), local(-2, 50), face=False)
+        anna, = get(client, "/api/attendance/active")["items"]
+        assert (anna["since"], anna["last_seen_at"], anna["last_camera_name"], anna["today_ms"]) == (
+            "2026-03-09T22:50:00+05:00", "2026-03-09T23:58:00+05:00", "Зал", 0)
+
+
+@test
+def active_follows_long_overlapping_camera_segments_across_lookback_windows():
+    with api(local(0, 3)) as (client, engine):
+        seed(engine, 1, 1, local(-75), local(-74))          # 34 min before the next overlap
+        seed(engine, 1, 2, local(-74, 34), local(-24, 10))
+        seed(engine, 1, 1, local(-26), local(-25))           # shorter overlap must not stop the search
+        seed(engine, 1, 1, local(-24, 30), local(-1, 41))
+        seed(engine, 1, 2, local(-1, 55), local(0, 1))
+        seed(engine, 1, 1, local(-82), local(-79))          # too far from the start of the live session
+        seed(engine, 2, 1, local(-2), local(-1, 40))
+        seed(engine, 2, 2, local(-1, 30), local(-1, 58))
+        anna, boris = get(client, "/api/attendance/active")["items"]
+        assert boris["since"] == "2026-03-09T22:00:00+05:00" and boris["today_ms"] == 0
+        assert (anna["since"], anna["last_seen_at"], anna["last_camera_name"], anna["today_ms"]) == (
+            "2026-03-06T21:00:00+05:00", "2026-03-10T00:01:00+05:00", "Зал", 60_000)
+
+
 
 @test
 def active_clips_segments_crossing_as_of_without_counting_a_future_only_segment():

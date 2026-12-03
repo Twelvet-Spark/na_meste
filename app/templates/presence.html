@@ -29,32 +29,35 @@
         <span id="report-zone" class="muted small"></span>
       </div>
       <form id="report-filter">
-        <fieldset class="plain-fieldset report-periods">
-          <legend class="sr-only">Период</legend>
-          <div class="segmented">
-            <label><input type="radio" name="period" value="week">Неделя</label>
-            <label><input type="radio" name="period" value="month" checked>Месяц</label>
-            <label><input type="radio" name="period" value="quarter">Квартал</label>
-            <label><input type="radio" name="period" value="year">Год</label>
-            <label><input type="radio" name="period" value="custom">Свой период</label>
+        <fieldset id="report-controls" class="plain-fieldset" disabled>
+          <legend class="sr-only">Фильтры отчёта</legend>
+          <fieldset class="plain-fieldset report-periods">
+            <legend class="sr-only">Период</legend>
+            <div class="segmented">
+              <label><input type="radio" name="period" value="week">Неделя</label>
+              <label><input type="radio" name="period" value="month" checked>Месяц</label>
+              <label><input type="radio" name="period" value="quarter">Квартал</label>
+              <label><input type="radio" name="period" value="year">Год</label>
+              <label><input type="radio" name="period" value="custom">Свой период</label>
+            </div>
+          </fieldset>
+          <div class="filters">
+            <label class="field report-date">С даты<input type="date" name="from_date" required></label>
+            <label class="field report-date">По дату<input type="date" name="to_date" required></label>
+            <label class="field">Сотрудник<select name="employee_id" aria-label="Сотрудник"><option value="">Все сотрудники</option></select></label>
+            <label class="field">Рабочее место<select name="workplace_id" aria-label="Рабочее место"><option value="">Все рабочие места</option></select></label>
+            <label class="field">Статус<select name="employee_status"><option value="ALL">Все статусы</option><option value="ACTIVE">Активные</option><option value="INACTIVE">Неактивные</option></select></label>
+          </div>
+          <div class="report-actions">
+            <button class="btn primary" type="submit">Сформировать</button>
+            <a id="report-xlsx" class="btn" hidden>Скачать Excel</a>
+            <a id="report-csv" class="btn" hidden>Скачать CSV</a>
+            <span class="hint report-help">
+              <button class="btn icon" type="button" aria-label="Как считается время" aria-describedby="report-help-text">?</button>
+              <span id="report-help-text" class="hint-text" role="tooltip">Рабочее место отбирает сотрудников, но не ограничивает их часы. Текущий день — предварительный.</span>
+            </span>
           </div>
         </fieldset>
-        <div class="filters">
-          <label class="field report-date">С даты<input type="date" name="from_date" required></label>
-          <label class="field report-date">По дату<input type="date" name="to_date" required></label>
-          <label class="field">Сотрудник<select name="employee_id" aria-label="Сотрудник"><option value="">Все сотрудники</option></select></label>
-          <label class="field">Рабочее место<select name="workplace_id" aria-label="Рабочее место"><option value="">Все рабочие места</option></select></label>
-          <label class="field">Статус<select name="employee_status"><option value="ALL">Все статусы</option><option value="ACTIVE">Активные</option><option value="INACTIVE">Неактивные</option></select></label>
-        </div>
-        <div class="report-actions">
-          <button class="btn primary" type="submit">Сформировать</button>
-          <a id="report-xlsx" class="btn" hidden>Скачать Excel</a>
-          <a id="report-csv" class="btn" hidden>Скачать CSV</a>
-          <span class="hint report-help">
-            <button class="btn icon" type="button" aria-label="Как считается время" aria-describedby="report-help-text">?</button>
-            <span id="report-help-text" class="hint-text" role="tooltip">Рабочее место отбирает сотрудников, но не ограничивает их часы. Текущий день — предварительный.</span>
-          </span>
-        </div>
       </form>
       <p id="report-error" class="form-status" role="status"></p>
     </div>

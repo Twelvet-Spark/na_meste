@@ -5,6 +5,7 @@
   const $ = (id) => document.getElementById(id);
   const form = $('report-filter');
   const fields = form.elements;
+  const controls = $('report-controls');
   const submit = form.querySelector('[type="submit"]');
   const filterNames = ['from_date', 'to_date', 'employee_id', 'workplace_id', 'employee_status'];
   const cards = $('active-cards');
@@ -130,6 +131,7 @@
     submit.disabled = false;
   }
   async function refreshPreset(name) {
+    if (controls.disabled) return;
     cancelPreset();
     invalidate();
     const controller = presetRequest = new AbortController();
@@ -170,12 +172,14 @@
   }
   function reportZone() { $('report-zone').textContent = `Время предприятия · UTC${calendar.as_of.slice(-6)}`; }
   async function prepareReport() {
-    if (preparing) return;
+    if (preparing || !controls.disabled) return;
     preparing = true;
-    UI.setBusy(form, true);
+    form.setAttribute('aria-busy', 'true');
     $('report-loading').hidden = false;
     $('report-summary').textContent = 'Загрузка фильтров…';
-    $('report-error').replaceChildren();
+    const notice = $('report-error');
+    const restoreFocus = notice.contains(document.activeElement);
+    message(notice, '');
     try {
       const [local, people, places] = await Promise.all([
         UI.api('/api/attendance/calendar'), UI.api('/api/employees?compact=true'), UI.api('/api/workplaces'),
@@ -192,25 +196,30 @@
         const control = fields[key];
         const value = params.get(key);
         if (control.tagName === 'SELECT' && !Array.from(control.options).some((option) => option.value === value)) {
-          if (key === 'employee_status' || (value && !/^[1-9]\d*$/.test(value))) continue;
           control.add(new Option(`Нет в списке (№ ${value})`, value));
         }
         control.value = value;
       }
+      controls.disabled = false;
+      if (restoreFocus) submit.focus();
       if (form.checkValidity()) loadReport();
       else invalidate();
     } catch (error) {
       $('report-summary').textContent = '';
       $('report-loading').hidden = true;
-      const notice = $('report-error');
       message(notice, error.connection ? 'Фильтры отчёта недоступны.' : `Не удалось загрузить фильтры: ${error.message}`, 'error');
-      notice.append(' ', retry(prepareReport));
-    } finally { preparing = false; UI.setBusy(form, false); }
+      const again = retry(prepareReport);
+      notice.append(' ', again);
+      if (restoreFocus) again.focus();
+    } finally {
+      preparing = false;
+      form.setAttribute('aria-busy', 'false');
+    }
   }
 
   async function loadReport() {
     if (presetRequest) return;
-    if (!calendar) { prepareReport(); return; }
+    if (controls.disabled) { prepareReport(); return; }
     invalidate();
     const controller = reportRequest = new AbortController();
     const { signal } = controller;
@@ -368,6 +377,7 @@
 
   form.addEventListener('submit', (event) => { event.preventDefault(); loadReport(); });
   form.addEventListener('input', (event) => {
+    if (controls.disabled) return;
     const name = event.target.name;
     if (name === 'period' && fields.period.value !== 'custom') {
       refreshPreset(fields.period.value);
@@ -393,7 +403,7 @@
   UI.tabs(document.querySelector('[role="tablist"]'), { onChange(name) {
     tab = name;
     if (name === 'now') loadActive();
-    else if (!calendar) prepareReport();
+    else if (controls.disabled) prepareReport();
   } });
   setInterval(() => {
     if (tab === 'now' && document.visibilityState === 'visible') loadActive();
