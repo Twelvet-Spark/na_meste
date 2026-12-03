@@ -90,10 +90,11 @@ class FaceEngine:
         if model_source is None:
             def model_source(component):
                 return str(bundle.require(component))
-        self.detection_session = ort.InferenceSession(model_source("face_detection"),
-                                                      providers=model_providers(providers))
-        self.recognition_session = ort.InferenceSession(model_source("face_recognition"),
-                                                        providers=model_providers(providers))
+        # Validate both components before allocating either native session.
+        detection_source = model_source("face_detection")
+        recognition_source = model_source("face_recognition")
+        self.detection_session = ort.InferenceSession(detection_source, providers=model_providers(providers))
+        self.recognition_session = ort.InferenceSession(recognition_source, providers=model_providers(providers))
         detection_inputs = self.detection_session.get_inputs()
         recognition_inputs = self.recognition_session.get_inputs()
         if (len(detection_inputs) != 1
