@@ -417,11 +417,34 @@ curl -X PUT http://localhost:8000/api/workplaces/1 \
 curl http://localhost:8000/api/attendance/status
 curl http://localhost:8000/api/attendance/active
 curl "http://localhost:8000/api/attendance/report?from_date=2026-11-01&to_date=2026-11-18&employee_id=1"
+curl "http://localhost:8000/api/attendance/report?from_date=2023-11-01&to_date=2026-11-18&group=month"
 curl -o work-time.xlsx "http://localhost:8000/api/attendance/report.xlsx?from_date=2026-11-01&to_date=2026-11-18&workplace_id=1&employee_status=ACTIVE"
 
 # Журнал людей
 curl "http://localhost:8000/api/global-persons/visits?limit=50"
 ```
+
+`GET /api/attendance/report`, `/report.csv` и `/report.xlsx` принимают
+`from_date` и `to_date` (`YYYY-MM-DD`, обе даты включительно по местному времени),
+а также необязательные `employee_id`, `workplace_id` и `employee_status`
+(`ALL` по умолчанию, `ACTIVE` или `INACTIVE`). Предел — 7305 дней; обратные
+или слишком длинные диапазоны возвращают 422 с `detail.code=REPORT_RANGE_INVALID`.
+
+Для JSON параметр `group` определяет `rows`:
+
+- `day` (по умолчанию) — прежние дневные строки `date`, `worked_ms`, первое и
+  последнее появление, число сессий и метод расчёта. У `/api/attendance/timeline`
+  с параметрами `employee_id` и `date` можно запросить сессии одного дня.
+- `month` — строки по сотрудникам и местным месяцам (`month`, `YYYY-MM`),
+  с `worked_ms`, `days`, `first_seen_at` и `last_seen_at`.
+- `total` — строки по сотрудникам за весь период с теми же полями, кроме `month`.
+
+`days` — число местных дней с подтверждённым появлением, даже если
+длительность равна нулю. `totals` содержит итоги периода (в `month` и `total`
+также первое и последнее появление). `employees` включает всех выбранных
+сотрудников, но JSON и CSV не создают строки за дни без появлений.
+Для больших диапазонов запрашивайте `month` или `total`, чтобы не передавать все
+дневные строки. CSV и Excel не зависят от `group` и охватывают весь заданный период.
 
 В примерах замените ID и `expected_revision` фактическими значениями из ответа;
 для нового создания используйте новый UUID. Повтор создания с тем же UUID,

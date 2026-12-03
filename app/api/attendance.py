@@ -66,10 +66,12 @@ def attendance_active(request: Request):
 @router.get("/report")
 def attendance_report(request: Request, from_date: AttendanceDate, to_date: AttendanceDate,
                       employee_id: int | None = None, workplace_id: int | None = None,
-                      employee_status: Literal["ALL", "ACTIVE", "INACTIVE"] = "ALL"):
+                      employee_status: Literal["ALL", "ACTIVE", "INACTIVE"] = "ALL",
+                      group: reports.ReportGroup = "day"):
     as_of = _now()
     return _read(request, lambda db: reports.build_report(
-        db, from_date, to_date, employee_id, as_of, workplace_id=workplace_id, employee_status=employee_status))
+        db, from_date, to_date, employee_id, as_of, workplace_id=workplace_id, employee_status=employee_status,
+        group=group))
 
 
 @router.get("/report.csv")

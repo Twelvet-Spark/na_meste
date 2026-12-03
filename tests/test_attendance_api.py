@@ -17,8 +17,10 @@ from fastapi import FastAPI
 from sqlalchemy.orm import Session
 
 from app.api import attendance
+from app.config import settings
 from app.database.database import get_db
 from app.database.models import PresenceSegment
+from app.services import attendance_reports
 from app.services.presence_recorder import PresenceRecorder
 from operator_test_support import Client
 from test_presence_recorder import database
@@ -112,13 +114,83 @@ def report_filters_by_employee_skips_empty_days_and_future_days():
 
 
 @test
-def report_period_must_be_one_to_366_days():
+def reports_reject_reversed_and_overlong_periods_with_a_range_code():
     with api() as (client, _engine):
-        get(client, "/api/attendance/report?from_date=2026-03-10&to_date=2026-03-09", 422)
-        get(client, "/api/attendance/report?from_date=2025-01-01&to_date=2026-03-10", 422)
-        assert get(client, "/api/attendance/report?from_date=2025-03-10&to_date=2026-03-10")["rows"] == []
-        code, _h, data = client.request("GET", "/api/attendance/report?from_date=2025-01-01&to_date=2026-03-10")
-        assert data["detail"] == "Укажите период от 1 до 366 дней"
+        for range_ in ("from_date=2026-03-10&to_date=2026-03-09", "from_date=2000-01-01&to_date=2026-03-10"):
+            for endpoint in ("report?group=total&", "report.csv?", "report.xlsx?"):
+                data = get(client, f"/api/attendance/{endpoint}{range_}", 422)
+                assert data["detail"]["code"] == "REPORT_RANGE_INVALID"
+        assert get(client, "/api/attendance/report?from_date=2006-03-11&to_date=2026-03-10")["rows"] == []
+
+
+@test
+def multiyear_report_groups_preserve_face_only_totals_and_month_boundaries():
+    midnight = datetime(2026, 3, 31, 19)  # local April 1, exactly
+    first = datetime(2023, 3, 31, 19)     # local April 1, three years earlier
+    with api(midnight + timedelta(hours=18)) as (client, engine):
+        seed(engine, start=first - timedelta(hours=1), end=first + timedelta(minutes=30))
+        seed(engine, start=midnight - timedelta(hours=15), end=midnight - timedelta(hours=14))
+        seed(engine, start=midnight - timedelta(hours=13), end=midnight - timedelta(hours=12))
+        seed(engine, start=midnight - timedelta(minutes=30), end=midnight + timedelta(minutes=30))
+        seed(engine, start=midnight + timedelta(hours=9), end=midnight + timedelta(hours=10))
+        seed(engine, start=midnight + timedelta(hours=11), end=midnight + timedelta(hours=12))
+        seed(engine, start=midnight + timedelta(hours=10), end=midnight + timedelta(hours=11), face=False)
+        seed(engine, start=midnight + timedelta(days=1), end=midnight + timedelta(days=1, hours=1))
+        seed(engine, employee=2, start=midnight - timedelta(minutes=10), end=midnight)
+
+        url = "/api/attendance/report?from_date=2023-04-01&to_date=2026-04-02"
+        day = get(client, url)
+        month = get(client, url + "&group=month")
+        total = get(client, url + "&group=total")
+        assert [(r["date"], r["employee_id"], r["worked_ms"], r["method"]) for r in day["rows"]] == [
+            ("2023-04-01", 1, 1_800_000, "FINAL"),
+            ("2026-03-31", 1, 12_600_000, "FINAL"), ("2026-03-31", 2, 600_000, "FINAL"),
+            ("2026-04-01", 1, 9_000_000, "LIVE"), ("2026-04-01", 2, 0, "LIVE"),
+        ]
+        assert [(r["month"], r["employee_id"], r["worked_ms"], r["days"]) for r in month["rows"]] == [
+            ("2023-04", 1, 1_800_000, 1),
+            ("2026-03", 1, 12_600_000, 1), ("2026-03", 2, 600_000, 1),
+            ("2026-04", 1, 9_000_000, 1), ("2026-04", 2, 0, 1),
+        ]
+        assert month["rows"][-1]["first_seen_at"] == month["rows"][-1]["last_seen_at"] == "2026-04-01T00:00:00+05:00"
+        assert total["rows"] == [
+            {**day["totals"][0], "first_seen_at": "2023-04-01T00:00:00+05:00",
+             "last_seen_at": "2026-04-01T12:00:00+05:00"},
+            {**day["totals"][1], "first_seen_at": "2026-03-31T23:50:00+05:00",
+             "last_seen_at": "2026-04-01T00:00:00+05:00"},
+        ]
+        for employee_id, minutes in ((1, 390), (2, 10)):
+            assert sum(r["worked_ms"] for r in day["rows"] if r["employee_id"] == employee_id) == minutes * 60_000
+            assert sum(r["worked_ms"] for r in month["rows"] if r["employee_id"] == employee_id) == minutes * 60_000
+            assert next(r["worked_ms"] for r in total["rows"] if r["employee_id"] == employee_id) == minutes * 60_000
+        get(client, url + "&group=invalid", 422)
+
+
+@test
+def a_report_uses_one_gap_policy_even_if_operator_settings_change_during_calculation():
+    with api(EVENING) as (client, engine):
+        for start, end in ((local(-15), local(-14)), (local(-13, 50), local(-12, 50)),
+                           (local(9), local(10)), (local(11), local(12))):
+            seed(engine, start=start, end=end)
+        original = attendance_reports.compute_day
+
+        def publish_changed_gaps(**kwargs):
+            object.__setattr__(settings, "__dict__", {
+                **vars(settings), "attendance_live_gap_minutes": 90, "attendance_day_gap_minutes": 90,
+            })
+            return original(**kwargs)
+
+        original_values = vars(settings)
+        object.__setattr__(settings, "__dict__", {
+            **original_values, "attendance_live_gap_minutes": 35, "attendance_day_gap_minutes": 120,
+        })
+        try:
+            with patch.object(attendance_reports, "compute_day", side_effect=publish_changed_gaps):
+                report = get(client, "/api/attendance/report?from_date=2026-03-09&to_date=2026-03-10")
+        finally:
+            object.__setattr__(settings, "__dict__", original_values)
+        assert [r["worked_ms"] for r in report["rows"]] == [230 * 60_000, 120 * 60_000]
+        assert (report["live_gap_minutes"], report["day_gap_minutes"]) == (35, 120)
 
 
 @test
