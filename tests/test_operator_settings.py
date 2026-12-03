@@ -530,6 +530,7 @@ def live_settings(*, overrides=None):
         from app.services.settings_runtime import SettingsRuntime
         state = f.app.state
         state.model_bundle = state.ai_worker = state.face_engine = state.setup_transfer = None
+        state.embedding_store = None
         state.enrollment_lock = threading.BoundedSemaphore(1)
         state.telegram = None
         state.presence = PresenceRecorder(f.engine)
@@ -612,65 +613,241 @@ def test_default_fps_releases_only_inherited_camera_deadlines_and_updates_next_b
 
 @test
 def test_device_switch_replaces_live_and_enrollment_models_and_rolls_back_on_failure():
+    import time
+    from datetime import timedelta
+    import numpy as np
     from app.ai import worker as inference
-    from attendance_test_support import model_bundle_fixture
+    from app.ai.model_bundle import ModelBundle
+    from app.database.models import CameraProfile, Employee, EmployeeFace, FaceModelMetadata, HumanVisit, PresenceSegment
+    from app.time_utils import utcnow
+    from attendance_test_support import Readers
+    from test_attendance_recognition import face, vector, FRAME
+    from test_model_bundle import BundleFixture
 
     class Engine:
         def __init__(self, bundle, providers, **_kwargs):
             self.model_id = bundle.face_model_id
-            self._providers = providers
+            self.alignment_id = bundle.alignment_id
+            self.detection_session = self.recognition_session = SimpleNamespace(
+                get_providers=lambda: providers, disable_fallback=lambda: None)
 
         def providers(self):
-            return {"detection": self._providers, "recognition": self._providers}
+            return {"detection": self.detection_session.get_providers(),
+                    "recognition": self.recognition_session.get_providers()}
+
+        def detect_faces(self, frame, **_kwargs):
+            return [face(model_id=self.model_id)]
+
+        def embed_aligned(self, frames):
+            return np.repeat(vector()[None], len(frames), axis=0)
 
     class Detector:
-        def __init__(self, _bundle, providers, _confidence):
-            self.session = SimpleNamespace(get_providers=lambda: providers)
+        def __init__(self, _bundle, providers, _confidence, **_kwargs):
+            self.session = SimpleNamespace(get_providers=lambda: providers, disable_fallback=lambda: None)
+
+        def detect_batch(self, frames):
+            return [[(np.array([100., 0., 300., 500.]), .99)] for _ in frames]
+
+    def wait_for_frame(worker, seq):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            result = worker.state.camera(1)
+            if result and result["frame_seq"] == seq:
+                return result
+            time.sleep(.005)
+        raise AssertionError(f"Frame {seq} not published")
 
     with (
-        live_settings(overrides={"ai_device": "cpu", "ai_enabled": True}) as f,
+        live_settings(overrides={"ai_device": "cpu", "ai_enabled": True, "ai_fps": 30,
+                                 "min_confirmations": 1, "face_recognition_retry_interval": .001}) as f,
+        patch.object(inference, "settings", f.active),
         patch.object(inference, "setup_cuda_dlls"),
         patch.object(inference, "resolve_providers", side_effect=lambda device: [
-            "CPUExecutionProvider" if device == "cpu" else "CUDAExecutionProvider"]),
+            "CUDAExecutionProvider" if device == "auto" else "CPUExecutionProvider"]),
         patch.object(inference, "FaceEngine", Engine),
         patch("app.ai.detector.PersonDetector", Detector),
     ):
         state = f.app.state
-        state.manager = SimpleNamespace(reader_ids=lambda: [])
-        state.model_bundle = model_bundle_fixture()
+        state.manager = Readers()
+        state.model_bundle = ModelBundle.load(BundleFixture(f.root).path)
         state.embedding_store = None
         state.setup_transfer = SimpleNamespace(face_engine=None)
+        with Session(f.engine) as db:
+            db.add_all([Employee(id=1, name="fixture"),
+                        Camera(id=1, name="fixture", nvr_host="127.0.0.1", username="u",
+                               password="p", channel=1, enabled=True)])
+            db.flush()
+            db.add(CameraProfile(camera_id=1, source_revision=2, ai_enabled=True, time_tracking=True))
+            sample = EmployeeFace(employee_id=1, embedding=vector().tobytes())
+            db.add(sample)
+            db.flush()
+            db.add(FaceModelMetadata(face_id=sample.id, model_id="e" * 64,
+                                     alignment_id=state.model_bundle.alignment_id))
+            db.commit()
+        before = f.path.read_bytes()
+        blocked = save(f, {"ai_device": "auto"}, status=503)
+        assert blocked["detail"] == "OPERATOR_SETTINGS_GALLERY_UNAVAILABLE"
+        assert f.path.read_bytes() == before and state.ai_worker is None
+        with Session(f.engine) as db:
+            db.query(FaceModelMetadata).one().model_id = state.model_bundle.face_model_id
+            db.commit()
+        at = utcnow()
+        reader = state.manager.get(1)
+        journal, presence, recordings = state.human_journal, state.presence, state.recordings
+
+        def publish(worker, seq):
+            reader.buffer.put(FRAME, stream_id="fixture", source_revision=2,
+                              received_at=at + timedelta(milliseconds=seq * 100),
+                              received_mono=time.monotonic())
+            return wait_for_frame(worker, seq)
+
         initial = save(f, {"ai_device": "auto"})
         worker = state.ai_worker
         assert initial["applied_keys"] == ["ai_device"] and worker.is_alive()
         assert state.face_engine is state.setup_transfer.face_engine
         assert worker.service.faces.providers()["detection"] == ["CUDAExecutionProvider"]
+        assert state.embedding_store.match(vector()).employee_id == 1
+        publish(worker, 1)
+        old = publish(worker, 2)
+        assert old["tracks"][0]["employee_id"] == 1
         before = f.path.read_bytes()
-        with patch.object(inference, "FaceEngine", side_effect=RuntimeError(TOKEN)):
+        with patch.object(Engine, "embed_aligned", side_effect=RuntimeError(TOKEN)):
             no_secrets(save(f, {"ai_device": "cpu", "live_face_min_size": 96}, status=503))
+        assert state.ai_worker is worker and worker.is_alive()
+        failure = save(f, {"ai_device": "cuda"}, status=503)
+        assert failure["detail"] == "OPERATOR_SETTINGS_CUDA_UNAVAILABLE"
+        assert f.path.read_bytes() == before and f.active.live_face_min_size == 48
+        publish(worker, 3)
         with patch("os.replace", side_effect=OSError(TOKEN)):
             no_secrets(save(f, {"ai_device": "cpu"}, status=503))
-        assert state.ai_worker is worker and worker.is_alive()
-        assert f.path.read_bytes() == before and f.active.live_face_min_size == 48
-        save(f, {"ai_device": "cpu", "live_face_min_size": 96, "min_recognition_confidence": .85})
-        assert not worker.is_alive() and state.ai_worker.is_alive()
-        assert state.ai_worker.service.live_face_min_size == 96
-        assert state.ai_worker.service.min_confidence == .85
+        assert f.path.read_bytes() == before and state.ai_worker is worker
+        successor_polled = threading.Event()
+        reader_ids = state.manager.reader_ids
+
+        def track_successor_poll():
+            if threading.current_thread().name == "ai-worker" and threading.current_thread() is not worker:
+                successor_polled.set()
+            return reader_ids()
+
+        with patch.object(state.manager, "reader_ids", side_effect=track_successor_poll):
+            save(f, {"ai_device": "cpu", "live_face_min_size": 55, "min_recognition_confidence": .85})
+            successor = state.ai_worker
+            assert not worker.is_alive() and successor.is_alive()
+            assert successor_polled.wait(2)
+            with successor.batch_boundary:
+                assert successor.state.camera(1) is None  # old buffer content was not replayed
+        assert successor.service.live_face_min_size == 55 and successor.service.min_confidence == .85
         assert state.face_engine.providers()["recognition"] == ["CPUExecutionProvider"]
+        assert (state.human_journal, state.presence, state.recordings) == (journal, presence, recordings)
+        assert state.manager.get(1) is reader
+        fresh = publish(successor, 4)
+        newest = publish(successor, 5)
+        assert fresh["tracking_generation"] != old["tracking_generation"]
+        assert newest["tracks"][0]["employee_id"] == 1
+        successor.stop()
+        assert journal.close().drained
+        presence.flush()
+        with Session(f.engine) as db:
+            visits = db.query(HumanVisit).order_by(HumanVisit.started_at).all()
+            assert len(visits) == 2 and visits[0].end_reason == "AI_DEVICE_CHANGED"
+            assert visits[0].last_seen_at < visits[1].started_at
+            counted = db.query(PresenceSegment).one()
+            assert counted.employee_id == 1 and counted.last_seen_at > counted.started_at
+
+
+@test
+def test_explicit_cuda_without_verified_session_does_not_save():
+    with live_settings() as f:
+        before = f.path.read_bytes()
+        result = save(f, {"ai_device": "cuda"}, status=503)
+        assert result["detail"] == "OPERATOR_SETTINGS_CUDA_UNAVAILABLE"
+        assert f.path.read_bytes() == before and f.active.ai_device == "auto"
+
+
+@test
+def test_cpu_warmup_runs_real_onnx_and_rejects_changed_valid_artifact():
+    import hashlib
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+    from app.ai.model_bundle import ModelBundle
+    from test_model_bundle import BundleFixture
+
+    native_session = ort.InferenceSession
+
+    def local_session(source, **kwargs):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = options.inter_op_num_threads = 1
+        return native_session(source, sess_options=options, **kwargs)
+
+    with live_settings() as f, patch.object(ort, "InferenceSession", side_effect=local_session):
+        fixture = BundleFixture(f.root)
+        state = f.app.state
+
+        def save_artifact(component, model):
+            model.ir_version = 10
+            data = model.SerializeToString()
+            fixture.asset(component).write_bytes(data)
+            file = fixture.file(component)
+            file["sha256"] = hashlib.sha256(data).hexdigest()
+            if file["exporter_revision"].startswith("native:"):
+                file["source_sha256"] = file["sha256"]
+
+        detection = onnx.load(fixture.asset("face_detection"))
+        for index, output in enumerate(detection.graph.output):
+            stride = int(output.name.rsplit("_", 1)[-1])
+            detection.graph.node[index * 2].attribute[0].t.int64_data[1] = (640 // stride) ** 2
+        save_artifact("face_detection", detection)
+        recognition = onnx.load(fixture.asset("face_recognition"))
+        save_artifact("face_recognition", recognition)
+        fixture.save()
+        state.model_bundle = ModelBundle.load(fixture.path)
+        before = f.path.read_bytes()
+        # Valid graph and IO, but the recognition session emits all-zero embeddings.
+        failure = save(f, {"ai_device": "cpu"}, status=503)
+        assert failure["detail"] == "OPERATOR_SETTINGS_AI_UNAVAILABLE"
+        assert f.path.read_bytes() == before and f.active.ai_device == "auto"
+        recognition.graph.node[1].attribute[0].t.CopyFrom(
+            helper.make_tensor("unit", TensorProto.FLOAT, [1], [1.]))
+        save_artifact("face_recognition", recognition)
+        fixture.save()
+        state.model_bundle = ModelBundle.load(fixture.path)
+        assert save(f, {"ai_device": "cpu"})["applied_keys"] == ["ai_device"]
+        assert state.face_engine.model_id == state.model_bundle.face_model_id
+        assert state.ai_providers["enroll_face_recognition"] == ["CPUExecutionProvider"]
+
+        before, incumbent = f.path.read_bytes(), state.face_engine
+        recognition.doc_string = "Different authenticated bytes, identical executable behavior"
+        save_artifact("face_recognition", recognition)
+        fixture.save()
+        no_secrets(save(f, {"ai_device": "auto"}, status=503))
+        assert state.face_engine is incumbent and f.path.read_bytes() == before
 
 
 @test
 def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from queue import Queue
+    from app.database.models import Employee
+    from app.time_utils import utcnow
     from app.services import telegram_service
 
     requests = Queue()
+    first_http_entered, release_first_http = threading.Event(), threading.Event()
 
     class Telegram(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.put((self.path, payload))
+            if payload["text"] == "first queued":
+                first_http_entered.set()
+                assert release_first_http.wait(5)
+            if payload["chat_id"] == "-3":
+                self.send_response(200)
+                self.send_header("Content-Length", "300")
+                self.end_headers()
+                self.wfile.write(self.path.encode())
+                return
             ok = payload["chat_id"] != "-2"
             self.send_response(200 if ok else 403)
             self.end_headers()
@@ -692,23 +869,64 @@ def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
                 assert f.client.json("POST", url)["ok"] is False
                 f.client.json("POST", url, operator=False, status=403)
                 f.client.json("POST", url, headers={"origin": "http://evil.test"}, status=403)
-                save(f, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "telegram_chat_id": "-1"})
-                assert state.telegram is state.presence.notifier
-                state.presence.notifier.send_text("fixture notification")
-                assert requests.get(timeout=2) == (f"/bot{TOKEN}/sendMessage",
-                                                     {"chat_id": "-1", "text": "fixture notification"})
+                save(f, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "telegram_chat_id": "-1",
+                         "telegram_notify_presence": False})
+                save_version = get(f)["version"]
+                document(f.path, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "ai_enabled": False,
+                                  "telegram_chat_id": "-2", "telegram_notify_presence": False})
+                drift = get(f)
+                assert drift["telegram_delivery_chat_id"] == "-1"
+                assert drift["version"] != save_version and drift["disk_drift"]
+                assert drift["values"]["telegram_chat_id"] == "-1"
+                save(f, {"ai_fps": 6}, version=save_version, status=409)
+                assert save(f, {"ai_fps": 6})["values"]["telegram_chat_id"] == "-1"
+                assert json.loads(f.path.read_text())["values"]["telegram_chat_id"] == "-2"
                 assert f.client.json("POST", url)["ok"] is True
                 path, payload = requests.get(timeout=2)
                 assert path == f"/bot{TOKEN}/sendMessage" and payload["chat_id"] == "-1"
-                save(f, {"telegram_bot_token": OTHER_TOKEN, "telegram_chat_id": "-2"})
+                with Session(f.engine) as db:
+                    db.add_all([Employee(id=1, name="fixture"),
+                                Camera(id=1, name="fixture", nvr_host="127.0.0.1", username="u",
+                                       password="p", channel=1)])
+                    db.commit()
+                old = state.telegram
+                old.send_text("first queued")
+                assert first_http_entered.wait(2)
+                assert requests.get(timeout=2)[1]["text"] == "first queued"
+                old.send_text("do not deliver")
+                state.presence.observe(1, 1, "FACE", utcnow())
+                stop = old.stop
+
+                def flush_during_handoff():
+                    assert old._queue.qsize() == 1
+                    state.presence.flush()
+                    assert old._queue.qsize() == 1  # new policy cannot route this presence to the old chat
+                    stop()
+
+                with patch.object(old, "stop", side_effect=flush_during_handoff):
+                    save(f, {"telegram_bot_token": OTHER_TOKEN, "telegram_chat_id": "-2",
+                             "telegram_notify_presence": True})
+                release_first_http.set()
+                old._sender.join(2)
+                assert not old._sender.is_alive() and requests.empty() and old._queue.empty()
                 failure = f.client.json("POST", url)
                 assert failure == {"ok": False, "code": "TELEGRAM_HTTP_403"}
                 no_secrets(failure)
                 assert requests.get(timeout=2)[0] == f"/bot{OTHER_TOKEN}/sendMessage"
+                save(f, {"telegram_chat_id": "-3"})
+                partial = f.client.json("POST", url)
+                assert partial == {"ok": False, "code": "TELEGRAM_REQUEST_FAILED"}
+                no_secrets(partial)
+                assert requests.get(timeout=2)[1]["chat_id"] == "-3"
                 save(f, {"telegram_enabled": False})
-                assert state.telegram is state.presence.notifier is None
+                assert state.telegram is None
                 assert f.client.json("POST", url)["ok"] is False and requests.empty()
+                cache = f.root / "telegram_chat_id.txt"
+                cache.write_text("-777\n", encoding="utf-8")
+                assert telegram_service.TelegramNotifier(OTHER_TOKEN).chat_id == ""
+                assert cache.read_text(encoding="utf-8") == "-777\n"
         finally:
+            release_first_http.set()
             server.shutdown()
             server_thread.join()
 

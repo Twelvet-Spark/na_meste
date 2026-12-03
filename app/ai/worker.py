@@ -584,13 +584,13 @@ class AIWorker(threading.Thread):
 
 # ------------------------------------------------------------- инициализация
 
-def build_enroll_engine(bundle: ModelBundle | None, *, config=settings) -> Optional[FaceEngine]:
+def build_enroll_engine(bundle: ModelBundle | None, *, config=settings, model_source=None) -> Optional[FaceEngine]:
     """One shared enrollment owner; missing face components never load a fallback."""
     if bundle is None:
         return None
     setup_cuda_dlls()
     try:
-        return FaceEngine(bundle, resolve_providers(config.ai_device), det_size=640)
+        return FaceEngine(bundle, resolve_providers(config.ai_device), det_size=640, model_source=model_source)
     except Exception as exc:
         logger.error("Enrollment face model unavailable: %s", getattr(exc, "code", type(exc).__name__))
         return None
@@ -598,7 +598,7 @@ def build_enroll_engine(bundle: ModelBundle | None, *, config=settings) -> Optio
 
 def build_ai_worker(
     manager: ReaderManager, presence, store: EmbeddingStore | None,
-    *, bundle: ModelBundle | None, session_factory, journal, config=settings, require_faces=False,
+    *, bundle: ModelBundle | None, session_factory, journal, config=settings, require_faces=False, model_source=None,
 ) -> Optional[AIWorker]:
     """Require people and journal storage, not face/gallery availability."""
     if bundle is None or session_factory is None:
@@ -612,14 +612,14 @@ def build_ai_worker(
             if preflight(db.connection()) != VERSION:
                 raise RuntimeError("Journal schema unavailable")
         from app.ai.detector import PersonDetector
-        detector = PersonDetector(bundle, providers, config.person_confidence)
+        detector = PersonDetector(bundle, providers, config.person_confidence, model_source=model_source)
     except Exception as exc:
         logger.error("Person inference unavailable: %s", getattr(exc, "code", type(exc).__name__))
         return None
 
     face_engine = None
     try:
-        face_engine = FaceEngine(bundle, providers, det_size=640)
+        face_engine = FaceEngine(bundle, providers, det_size=640, model_source=model_source)
     except Exception as exc:
         logger.error("Live face model unavailable: %s", getattr(exc, "code", type(exc).__name__))
         if require_faces:

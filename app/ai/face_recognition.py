@@ -86,7 +86,7 @@ class EmbeddingStore:
         with self._lock:
             return employee_id in self._active_ids
 
-    def refresh(self, session: Session) -> int:
+    def refresh(self, session: Session, *, require_compatible=False) -> int:
         """Publish one explicit SQLite snapshot, never mixing revision and faces.
 
         Refreshes serialize so an older reader cannot overwrite a newer gallery.
@@ -99,18 +99,28 @@ class EmbeddingStore:
                 with Session(bind=connection) as reader:
                     revision = reader.query(AttendanceRuntime.gallery_revision).filter_by(id=1).one()[0]
                     employees = reader.query(Employee.id, Employee.name, Employee.active).all()
-                    rows = reader.query(EmployeeFace.employee_id, EmployeeFace.embedding).join(
+                    query = reader.query(EmployeeFace.employee_id, EmployeeFace.embedding).join(
                         Employee, EmployeeFace.employee_id == Employee.id,
-                    ).join(FaceModelMetadata, FaceModelMetadata.face_id == EmployeeFace.id).filter(
-                        Employee.active.is_(True), FaceModelMetadata.model_id == self.model_id,
-                        FaceModelMetadata.alignment_id == ALIGNMENT_ID,
-                    ).order_by(EmployeeFace.employee_id, EmployeeFace.id).all()
+                    ).filter(Employee.active.is_(True))
+                    if require_compatible:
+                        query = query.outerjoin(FaceModelMetadata, FaceModelMetadata.face_id == EmployeeFace.id)
+                        incompatible = query.filter(
+                            (FaceModelMetadata.model_id.is_(None)) | (FaceModelMetadata.model_id != self.model_id)
+                            | (FaceModelMetadata.alignment_id != ALIGNMENT_ID)).with_entities(EmployeeFace.id).first()
+                        if incompatible is not None:
+                            raise ValueError("Incompatible gallery sample")
+                    else:
+                        query = query.join(FaceModelMetadata, FaceModelMetadata.face_id == EmployeeFace.id).filter(
+                            FaceModelMetadata.model_id == self.model_id, FaceModelMetadata.alignment_id == ALIGNMENT_ID)
+                    rows = query.order_by(EmployeeFace.employee_id, EmployeeFace.id).all()
                 connection.rollback()
 
             vectors, owners, starts, employee_ids = [], [], [], []
             for employee_id, blob in rows:
                 vector = stored_embedding(blob)
                 if vector is None:
+                    if require_compatible:
+                        raise ValueError("Invalid gallery embedding")
                     continue
                 if not owners or owners[-1] != employee_id:
                     starts.append(len(owners))

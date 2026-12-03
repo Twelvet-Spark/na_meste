@@ -41,14 +41,22 @@ class _Segment:
 
 
 class PresenceRecorder:
-    def __init__(self, engine, notifier=None, *, now=utcnow):
-        self.engine, self.notifier, self._now = engine, notifier, now
+    def __init__(self, engine, notifier=None, *, notify_presence=None, now=utcnow):
+        self.engine, self._now = engine, now
+        if notify_presence is None:
+            notify_presence = settings.telegram_notify_presence
+        self.configure_notifications(notifier, notify_presence)
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._open: dict[tuple[int, int], _Segment] = {}
         self._closing: list[_Segment] = []
         self._last_flush_at = None
         self._last_error: str | None = None
+
+    def configure_notifications(self, notifier, enabled):
+        # Publish destination and presence policy as one reference; never combine
+        # a new flag with the previous notifier during a concurrent flush.
+        self._notification_route = notifier if enabled else None
 
     # -- worker thread: memory only ------------------------------------------------------------
 
@@ -159,14 +167,13 @@ class PresenceRecorder:
                           if key[0] not in gone_employees and key[1] not in gone_cameras}
             self._last_flush_at = now
             self._last_error = None
-        if notifications and settings.telegram_notify_presence:
-            notifier = self.notifier
-            if notifier is not None:
-                for text in notifications:
-                    try:
-                        notifier.send_text(text)
-                    except Exception:
-                        logger.warning("Presence notification failed after committed observation")
+        notifier = self._notification_route
+        if notifier is not None:
+            for text in notifications:
+                try:
+                    notifier.send_text(text)
+                except Exception:
+                    logger.warning("Presence notification failed after committed observation")
 
 
 class PresenceFlusher(threading.Thread):

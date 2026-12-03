@@ -14,12 +14,12 @@ _SIZE = 640
 
 
 class PersonDetector:
-    def __init__(self, bundle: ModelBundle, providers: list, confidence: float = .1):
+    def __init__(self, bundle: ModelBundle, providers: list, confidence: float = .1, *, model_source=None):
         if not np.isfinite(confidence) or not 0 <= confidence <= 1:
             raise ValueError("Person confidence must be finite and in 0..1")
         self.confidence = confidence
-        self.session = ort.InferenceSession(
-            str(bundle.require("person")), providers=model_providers(providers))
+        source = str(bundle.require("person")) if model_source is None else model_source("person")
+        self.session = ort.InferenceSession(source, providers=model_providers(providers))
         if ({value.name for value in self.session.get_inputs()} != {"images", "orig_target_sizes"}
                 or {value.name for value in self.session.get_outputs()} != {"labels", "boxes", "scores"}):
             raise ModelBundleError("MODEL_CONTRACT_INVALID", "person", "D-FINE IO names")

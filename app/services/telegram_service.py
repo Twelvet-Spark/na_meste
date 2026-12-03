@@ -4,6 +4,7 @@
 запомнить чат для этого бота. Фоновая отправка не блокирует учёт присутствия.
 """
 import hashlib
+import http.client
 import json
 import logging
 import queue
@@ -24,10 +25,10 @@ _STATE_FILE = BASE_DIR / "data" / "telegram_chat_id.txt"
 
 
 class TelegramNotifier:
-    def __init__(self, token: str, chat_id: str = "", *, allow_legacy_chat=False):
+    def __init__(self, token: str, chat_id: str = ""):
         self.token = token.strip()
         self._bot_id = hashlib.sha256(self.token.encode()).hexdigest()
-        self.chat_id = chat_id.strip() or self._load_state(allow_legacy_chat)
+        self.chat_id = chat_id.strip() or self._load_state()
         self._state_lock = threading.Lock()
         self._ready = threading.Event()
         self._queue: queue.Queue = queue.Queue(maxsize=200)
@@ -69,7 +70,7 @@ class TelegramNotifier:
             }, timeout=5)
         except urllib.error.HTTPError as exc:
             return {"ok": False, "code": f"TELEGRAM_HTTP_{exc.code}"}
-        except (OSError, ValueError):
+        except (http.client.HTTPException, OSError, ValueError):
             return {"ok": False, "code": "TELEGRAM_REQUEST_FAILED"}
         if not isinstance(response, dict) or response.get("ok") is not True:
             return {"ok": False, "code": "TELEGRAM_API_ERROR"}
@@ -79,6 +80,11 @@ class TelegramNotifier:
         with self._state_lock:
             self._stop.set()
             self._ready.set()
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
 
     # ------------------------------------------------------------- отправка
 
@@ -107,17 +113,19 @@ class TelegramNotifier:
             except queue.Empty:
                 continue
             for attempt in range(3):
-                if self._stop.is_set():
-                    return
+                with self._state_lock:
+                    if self._stop.is_set():
+                        return
+                    chat_id = self.chat_id
                 try:
-                    if not self.chat_id or not valid_telegram_chat(self.chat_id):
+                    if not chat_id or not valid_telegram_chat(chat_id):
                         raise ValueError("TELEGRAM_CHAT_INVALID")
                     if item["kind"] == "text":
                         self._api("sendMessage", {
-                            "chat_id": self.chat_id, "text": item["text"],
+                            "chat_id": chat_id, "text": item["text"],
                         })
                     else:
-                        self._api_photo(item["jpeg"], item["caption"])
+                        self._api_photo(chat_id, item["jpeg"], item["caption"])
                     break
                 except Exception:
                     if attempt == 2:
@@ -141,10 +149,10 @@ class TelegramNotifier:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             return json.loads(resp.read())
 
-    def _api_photo(self, jpeg: bytes, caption: str) -> None:
+    def _api_photo(self, chat_id: str, jpeg: bytes, caption: str) -> None:
         boundary = "----monitor7351"
         parts = []
-        for name, value in (("chat_id", self.chat_id), ("caption", caption)):
+        for name, value in (("chat_id", chat_id), ("caption", caption)):
             parts.append(
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
                 f'\r\n\r\n{value}\r\n'.encode("utf-8")
@@ -209,15 +217,11 @@ class TelegramNotifier:
         except OSError:
             logger.warning("Telegram: chat_id не сохранён")
 
-    def _load_state(self, allow_legacy: bool) -> str:
+    def _load_state(self) -> str:
         try:
             fields = _STATE_FILE.read_text(encoding="utf-8").splitlines()
             if len(fields) == 2 and fields[0] == self._bot_id:
                 return fields[1].strip()
-            if allow_legacy and len(fields) == 1 and re.fullmatch(r"-?[0-9]+", fields[0].strip()):
-                chat_id = fields[0].strip()
-                self._cache_chat(chat_id)
-                return chat_id
         except (OSError, UnicodeError):
             pass
         return ""

@@ -29,6 +29,7 @@
     OPERATOR_SETTINGS_READ_FAILED: 'Файл настроек недоступен или повреждён. Обратитесь к администратору; черновик остаётся в этой вкладке.',
     OPERATOR_SETTINGS_AI_BUSY: 'AI занят. Настройки не изменены; попробуйте ещё раз.',
     OPERATOR_SETTINGS_AI_UNAVAILABLE: 'Не удалось загрузить модели AI. Предыдущие настройки сохранены.',
+    OPERATOR_SETTINGS_GALLERY_UNAVAILABLE: 'Не удалось загрузить совместимую галерею лиц. Предыдущие настройки сохранены.',
     OPERATOR_SETTINGS_CUDA_UNAVAILABLE: 'CUDA недоступна. Выберите CPU или автоматический режим.',
     OPERATOR_SETTINGS_TELEGRAM_UNAVAILABLE: 'Не удалось запустить уведомления. Предыдущие настройки сохранены.',
     OPERATOR_SETTINGS_TELEGRAM_CHAT_INVALID: 'Введите числовой ID чата или имя канала с @.',
@@ -112,7 +113,7 @@
     for (const [key, row] of controls) {
       const info = baseline.fields[key];
       row.input.disabled = busy || info.locked || resets.has(key);
-      row.reset.disabled = busy || info.locked || (!info.overridden && !resets.has(key));
+      row.reset.disabled = busy || info.locked || (!info.overridden && info.source !== 'operator' && !resets.has(key));
     }
     $('settings-clear-token').disabled = busy || baseline.fields.telegram_bot_token.locked || resets.has('telegram_bot_token');
     $('settings-test-telegram').disabled = busy || testingTelegram;
@@ -132,6 +133,10 @@
     if (baseline && baseline.version !== view.version) message($('settings-telegram-message'), '');
     baseline = view; latest = view; syncDisabled();
     $('settings-token-state').textContent = view.values.has_telegram_bot_token ? 'Токен задан.' : 'Токен не задан.';
+    const chat = view.telegram_delivery_chat_id;
+    $('settings-telegram-help').textContent = chat
+      ? `Тест отправит сообщение в чат ${chat}. Черновик не используется.`
+      : 'Тест использует применённые настройки, не черновик.';
     const offset = view.values.attendance_utc_offset_minutes;
     const minutes = Math.abs(offset);
     const hhmm = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
@@ -139,7 +144,9 @@
   }
   function connectivity(offline = false) {
     $('settings-connection').textContent = offline ? `Нет связи с сервером. ${lastUpdated ? `Последнее обновление: ${lastUpdated.toLocaleTimeString('ru-RU')}. Данные устарели.` : 'Настройки ещё не загружены.'}` :
-      `Обновлено ${lastUpdated.toLocaleTimeString('ru-RU')}. Проверка каждые 5 секунд; черновик не заменяется.`;
+      `Обновлено ${lastUpdated.toLocaleTimeString('ru-RU')}. ${latest.disk_drift
+        ? 'Внешние изменения не применены. Показаны действующие настройки.'
+        : 'Черновик не заменяется при обновлении.'}`;
   }
   async function refresh() {
     if (busy || loading) return;

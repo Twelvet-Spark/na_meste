@@ -111,8 +111,8 @@ async def lifespan(app: FastAPI):
     # --- Telegram-уведомления ---
     app.state.telegram = None
     notifier = None
-    if settings.telegram_enabled and settings.telegram_bot_token:
-        notifier = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id, allow_legacy_chat=True)
+    if settings.telegram_enabled and settings.telegram_bot_token.strip():
+        notifier = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
         notifier.start()
         app.state.telegram = notifier
     else:
@@ -124,7 +124,8 @@ async def lifespan(app: FastAPI):
     app.state.embedding_store = None
     app.state.ai_worker = None
     app.state.detection_state = None
-    app.state.presence = PresenceRecorder(engine, notifier=notifier)
+    app.state.presence = PresenceRecorder(engine, notifier=notifier,
+                                          notify_presence=settings.telegram_notify_presence)
     app.state.human_journal = HumanJournal(
         engine, lost_timeout=settings.track_lost_timeout,
         image_keep_days=settings.journal_image_keep_days)

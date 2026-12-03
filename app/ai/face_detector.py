@@ -77,20 +77,23 @@ class FaceInfo:
 class FaceEngine:
     """One owner per live/enrollment engine; request serialization is external."""
 
-    def __init__(self, bundle: ModelBundle, providers: list, *, det_size: int = 640):
+    def __init__(self, bundle: ModelBundle, providers: list, *, det_size: int = 640, model_source=None):
         import onnxruntime as ort
 
         if type(det_size) is not int or det_size < 32:
             raise ValueError("det_size must be an integer >= 32")
-        detection_path = bundle.require("face_detection")
-        recognition_path = bundle.require("face_recognition")
         self.model_id = bundle.face_model_id
         self.alignment_id = bundle.alignment_id
         if self.alignment_id != ALIGNMENT_ID:
             raise ModelBundleError("MODEL_CONTRACT_INVALID", "face_recognition", "Unknown alignment")
         self.det_size = det_size
-        self.detection_session = ort.InferenceSession(str(detection_path), providers=model_providers(providers))
-        self.recognition_session = ort.InferenceSession(str(recognition_path), providers=model_providers(providers))
+        if model_source is None:
+            def model_source(component):
+                return str(bundle.require(component))
+        self.detection_session = ort.InferenceSession(model_source("face_detection"),
+                                                      providers=model_providers(providers))
+        self.recognition_session = ort.InferenceSession(model_source("face_recognition"),
+                                                        providers=model_providers(providers))
         detection_inputs = self.detection_session.get_inputs()
         recognition_inputs = self.recognition_session.get_inputs()
         if (len(detection_inputs) != 1

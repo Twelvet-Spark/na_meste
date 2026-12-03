@@ -34,6 +34,12 @@ class SettingsService:
                                  if name in {"type", "minimum", "maximum", "exclusiveMinimum",
                                              "exclusiveMaximum", "enum", "minLength", "maxLength"}}
                             for key in CATEGORIES}
+        with WRITE_LOCK:
+            try:
+                stored, _version = read_document(self.path, Settings)
+            except OverrideError:
+                stored = {}
+            self._running_sources = self._sources(stored)
 
     def _effective(self, values):
         try:
@@ -41,21 +47,25 @@ class SettingsService:
         except Exception:
             raise HTTPException(422, "OPERATOR_SETTINGS_INVALID_EFFECTIVE_CONFIG") from None
 
-    def _snapshot(self, values, version, effective):
+    def _sources(self, values):
         try:
             environment = environment_fields(Settings)
             dotenv = dotenv_fields(Settings, self.env_file)
             secrets = source_fields(SecretsSettingsSource(Settings), Settings)
         except Exception:
             raise HTTPException(503, "OPERATOR_SETTINGS_SOURCES_UNAVAILABLE") from None
+        return {name: ("environment" if name in environment else "operator" if name in values
+                       else "dotenv" if name in dotenv else "file_secret" if name in secrets else "default")
+                for name in CATEGORIES}
+
+    def _snapshot(self, stored, version, running, disk, disk_sources, running_sources):
         return {
-            "version": version, "values": _public_values(effective),
+            "version": version, "values": _public_values(running),
+            "disk_drift": any(getattr(running, key) != getattr(disk, key) for key in CATEGORIES),
             "fields": {name: {
                 "category": category, "read_only": name not in EDITABLE,
-                "constraints": self.constraints[name], "locked": name in environment,
-                "source": ("environment" if name in environment else "operator" if name in values
-                           else "dotenv" if name in dotenv else "file_secret" if name in secrets else "default"),
-                "overridden": name in values,
+                "constraints": self.constraints[name], "locked": disk_sources[name] == "environment",
+                "source": running_sources[name], "overridden": name in stored,
             } for name, category in CATEGORIES.items()},
         }
 
@@ -65,9 +75,10 @@ class SettingsService:
                 values, version = read_document(self.path, Settings)
             except OverrideError:
                 raise HTTPException(503, "OPERATOR_SETTINGS_READ_FAILED") from None
-            effective = self._effective(values)
-            effective.attendance_utc_offset_minutes = self.active.attendance_utc_offset_minutes
-            return self._snapshot(values, version, effective)
+            disk = self._effective(values)
+            result = self._snapshot(values, version, self.active, disk, self._sources(values), self._running_sources)
+            result["telegram_delivery_chat_id"] = self._telegram_destination()
+            return result
 
     def save(self, expected_version, values, reset_keys):
         # API and direct callers share validation; no token-bearing ValidationError escapes.
@@ -102,12 +113,15 @@ class SettingsService:
             merged = {key: value for key, value in stored.items() if key not in reset_keys}
             merged.update(changes)
             effective = self._effective(merged)
-            # Only operator keys can hot-apply. Deployment resources may still
-            # own their startup values even if .env was edited on disk.
-            updates = {key: getattr(effective, key) for key in EDITABLE
-                       if getattr(effective, key) != getattr(self.active, key)}
+            affected = set(changes) | set(reset_keys)
+            updates = {key: getattr(effective, key) for key in EDITABLE if key in affected
+                       and getattr(effective, key) != getattr(self.active, key)}
             candidate = self.active.model_copy(update=updates) if updates else self.active
-            result = self._snapshot(merged, version, candidate)
+            if candidate.attendance_day_gap_minutes < candidate.attendance_live_gap_minutes:
+                raise HTTPException(422, "OPERATOR_SETTINGS_INVALID_EFFECTIVE_CONFIG")
+            disk_sources = self._sources(merged)
+            sources = self._running_sources | {key: disk_sources[key] for key in affected}
+            result = self._snapshot(merged, version, candidate, effective, disk_sources, sources)
             result["applied_keys"] = list(updates)
             prepare = self.runtime.prepare(candidate, updates) if self.runtime and updates else nullcontext()
             with prepare:
@@ -120,8 +134,16 @@ class SettingsService:
                     # Keep existing `from app.config import settings` users
                     # attached. Publish the whole validated field set at once.
                     object.__setattr__(self.active, "__dict__", vars(candidate))
+                self._running_sources = sources
+            result["telegram_delivery_chat_id"] = self._telegram_destination()
             logger.info("OPERATOR_SETTINGS_SAVED")
             return result
+
+    def _telegram_destination(self):
+        notifier = self.runtime.state.telegram if self.runtime else None
+        chat = notifier.chat_id if notifier is not None else ""
+        token = self.active.telegram_bot_token.strip()
+        return chat if chat and valid_telegram_chat(chat) and (not token or token not in chat) else ""
 
     def test_telegram(self):
         with WRITE_LOCK:

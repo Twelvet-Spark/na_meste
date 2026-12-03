@@ -426,3 +426,17 @@ class ModelBundle:
         if component in self._errors:
             raise self._errors[component]
         return self.component_paths[component]
+
+    def verified_bytes(self, component: str) -> bytes:
+        """Reopen a READY graph and return only bytes matching its incumbent identity."""
+        path = self.require(component)
+        if path.resolve(strict=True) != path or not stat.S_ISREG(path.stat().st_mode):
+            raise _invalid("Validated artifact path has changed", component)
+        with path.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise _invalid("Asset is not a regular file", component)
+            data = stream.read()
+        expected = self.metadata["components"][component]["files"][0]["sha256"]
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ModelBundleError("MODEL_HASH_MISMATCH", component)
+        return data
