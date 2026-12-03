@@ -355,6 +355,58 @@ def refused_without_mutation(engine):
 
 
 @test
+def test_v6_migration_preserves_visits_images_and_attendance_with_backup():
+    from datetime import timedelta
+    from uuid import UUID
+    from app.database import operator_schema as op
+    from app.database.models import Camera, Employee, HumanVisit, PresenceSegment
+    from app.time_utils import utcnow
+    photo = b"\xff\xd8saved-person\xff\xd9"
+    with database() as (engine, root):
+        with engine.begin() as connection:
+            op.create_legacy_employees(connection)
+            for addition in op.EMPLOYEE_ADDITIONS:
+                connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
+            Base.metadata.create_all(connection, tables=[t for t in Base.metadata.sorted_tables
+                                                         if t.name in BASE_TABLES])
+            for ddl in (*op.SCHEMAS[6].values(), *op.INDEXES[6].values()):
+                connection.exec_driver_sql(ddl)
+            tables, indexes = schema._expected(3, engine.dialect)
+            for ddl in (*tables.values(), *indexes.values(), schema._ROLE_TRIGGER):
+                connection.exec_driver_sql(ddl)
+            connection.exec_driver_sql("INSERT INTO operator_schema VALUES (1,6,?)", (utcnow().isoformat(sep=" "),))
+            schema._seed(connection)
+        identifier = str(UUID(int=1))
+        with Session(engine) as db:
+            db.add(Employee(id=7, name="Existing employee"))
+            db.add(Camera(id=1, name="Existing camera", nvr_host="unused",
+                          username="unused", password="unused", channel=1))
+            db.flush()
+            db.add(PresenceSegment(employee_id=7, camera_id=1, started_at=utcnow() - timedelta(hours=1),
+                                   last_seen_at=utcnow(), face_seen=True))
+            db.add(HumanVisit(
+                id=identifier, camera_id=1, tracking_generation=str(UUID(int=100)), track_id=1,
+                source_revision=1, stream_id=str(UUID(int=200)), started_at=utcnow() - timedelta(seconds=7),
+                last_seen_at=utcnow(), status="PROVISIONAL", employee_id=7, identity_state="FACE_CONFIRMED",
+                last_bbox=[.1, .2, .4, .9], max_person_score=.85, snapshot=photo,
+                face_thumbnail=b"\xff\xd8saved-face\xff\xd9", image_expires_at=utcnow() + timedelta(days=2)))
+            db.commit()
+        before = dump(engine)
+        schema.initialize_attendance_schema(engine)
+        with Session(engine) as db:
+            assert db.get(HumanVisit, identifier).snapshot == photo
+            assert db.get(HumanVisit, identifier).employee_id == 7
+            assert db.query(PresenceSegment).count() == 1
+        backups = list((root / "backups").glob("*.db"))
+        assert len(backups) == 1
+        with closing(sqlite3.connect(backups[0])) as backup:
+            assert tuple(backup.iterdump()) == before
+        installed = dump(engine)
+        schema.initialize_attendance_schema(engine)
+        assert dump(engine) == installed
+
+
+@test
 def test_populated_legacy_upgrade_backs_up_once_and_preserves_ids_and_names():
     with database() as (engine, root):
         legacy(engine)

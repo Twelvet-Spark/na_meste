@@ -103,7 +103,7 @@ A visit shows its details, saved person image, aligned face and events. The empl
 
 **Scene calibration** on the camera page uses a frozen native frame: at most 2 installation-wide, TTL 300s. Floor/object outlines and measured four-corner planar references are separate from the finite entrance gate and the camera's time-tracking switch. CPU MobileSAM suggestions require explicit operator prompts, acceptance into the draft and a separate save. Disconnected/holed masks can yield no candidate; manual editing remains available. No physical store dimensions or hidden floor are inferred. Grid/rectification are approximate, lens distortion is not silently corrected, and hidden/clipped feet have no metric label without removing the person.
 
-Source replacement/disable invalidates snapshots/jobs and leaves saved geometry STALE. Freeze again and explicitly reconcile the preserved draft. Snapshot expiry blocks editing-token save/AI use, not a previously CURRENT saved calibration on the unchanged camera. Physical movement with an unchanged source/stream is not automatically detectable. `GLOBAL_GALLERY_TTL` expires only live appearance identities; legacy archive history is not automatically age-purged.
+Source replacement/disable invalidates snapshots/jobs and leaves saved geometry STALE. Freeze again and explicitly reconcile the preserved draft. Snapshot expiry blocks editing-token save/AI use, not a previously CURRENT saved calibration on the unchanged camera. Physical movement with an unchanged source/stream is not automatically detectable.
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 

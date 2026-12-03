@@ -258,7 +258,6 @@ def declared_scene_detector_rejects_wrong_output_shapes():
         isolated(fixture.load(), "scene_detector", "MODEL_CONTRACT_INVALID")
 
 
-
 @test
 def absent_assets_remain_declared_and_isolated():
     with tempfile.TemporaryDirectory() as temporary:
@@ -434,6 +433,97 @@ def duplicate_keys_bad_json_and_missing_manifest_fail_globally():
         text = json.dumps(fixture.document).replace('"version": 1', '"version": 1, "version": 1', 1)
         path.write_text(text, encoding="utf-8")
         expect_error(lambda: ModelBundle.load(path))
+
+
+@test
+def invalid_graph_and_graph_declaration_mismatch_are_isolated():
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = BundleFixture(Path(temporary))
+        original = fixture.asset("person").read_bytes()
+        fixture.asset("person").write_bytes(b"not an ONNX model")
+        fixture.file("person")["sha256"] = hashlib.sha256(b"not an ONNX model").hexdigest()
+        isolated(fixture.load(), "person", "MODEL_CONTRACT_INVALID")
+        fixture.asset("person").write_bytes(original)
+        fixture.file("person")["sha256"] = hashlib.sha256(original).hexdigest()
+        fixture.file("person")["outputs"][0]["name"] = "not_the_actual_output"
+        isolated(fixture.load(), "person", "MODEL_CONTRACT_INVALID")
+
+
+@test
+def onnx_checker_rejects_invalid_node_even_with_valid_io_and_hash():
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = BundleFixture(Path(temporary))
+        model = onnx.load_model(fixture.asset("person"))
+        model.graph.node[0].op_type = "NotAnOnnxOperator"
+        data = model.SerializeToString()
+        fixture.asset("person").write_bytes(data)
+        fixture.file("person")["sha256"] = hashlib.sha256(data).hexdigest()
+        isolated(fixture.load(), "person", "MODEL_CONTRACT_INVALID")
+
+
+@test
+def symbolic_dimension_names_need_not_match_manifest_text():
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = BundleFixture(Path(temporary))
+        fixture.file("face_recognition")["inputs"][0]["shape"][0] = "declared_batch"
+        fixture.file("face_recognition")["outputs"][0]["shape"][0] = "declared_rows"
+        assert fixture.load().component_status["face_recognition"] == "READY"
+
+
+@test
+def filesystem_read_error_is_component_isolated():
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = BundleFixture(Path(temporary))
+        blocked = fixture.asset("face_recognition").resolve()
+        original_open = Path.open
+
+        def denied(path, *args, **kwargs):
+            if path == blocked:
+                raise PermissionError("isolated asset permission failure")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", denied):
+            isolated(fixture.load(), "face_recognition", "MODEL_CONTRACT_INVALID")
+
+
+@test
+def file_and_directory_symlinks_cannot_escape_manifest_root():
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        for directory_link in (False, True):
+            fixture_root = root / str(directory_link)
+            fixture_root.mkdir()
+            fixture = BundleFixture(fixture_root)
+            outside = root / f"outside-{directory_link}"
+            outside.mkdir()
+            destination = outside / "face_recognition.onnx"
+            destination.write_bytes(fixture.asset("face_recognition").read_bytes())
+            link = fixture_root / "escape"
+            try:
+                link.symlink_to(outside if directory_link else destination,
+                                target_is_directory=directory_link)
+            except OSError as exc:
+                raise SkipTest(f"OS disallows symlink creation: {exc}")
+            fixture.file("face_recognition")["path"] = "escape/face_recognition.onnx" if directory_link else "escape"
+            isolated(fixture.load(), "face_recognition", "MODEL_CONTRACT_INVALID")
+
+
+@test
+def unverified_external_tensor_files_are_never_loaded():
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = BundleFixture(Path(temporary))
+        model = onnx.load_model(fixture.asset("person"))
+        external = TensorProto()
+        external.name = "unverified_external"
+        external.data_type = TensorProto.FLOAT
+        external.dims.append(1)
+        external.data_location = TensorProto.EXTERNAL
+        external.external_data.add(key="location", value="../../must-not-read.bin")
+        model.graph.initializer.append(external)
+        data = model.SerializeToString()
+        fixture.asset("person").write_bytes(data)
+        fixture.file("person")["sha256"] = hashlib.sha256(data).hexdigest()
+        isolated(fixture.load(), "person", "MODEL_CONTRACT_INVALID")
 
 
 @test

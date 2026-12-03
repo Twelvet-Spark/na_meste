@@ -162,6 +162,32 @@ def test_unused_camera_and_employee_remain_deletable_with_global_archive():
             assert db.get(Camera, 14) is None and db.get(Employee, 2) is None
 
 
+@test
+def test_employee_referenced_only_by_a_visit_identity_revision_cannot_be_deleted():
+    from app.database.database import immediate_session
+    from app.database.models import HumanVisit, HumanVisitIdentityRevision
+    from uuid import UUID
+
+    with archived_database() as (engine, service):
+        identifier = str(UUID(int=1))
+        now = utcnow()
+        with immediate_session(engine) as db:
+            db.add(HumanVisit(
+                id=identifier, camera_id=11, tracking_generation=str(UUID(int=100)), track_id=1,
+                source_revision=1, stream_id=str(UUID(int=200)), started_at=now, last_seen_at=now,
+                status="CLOSED", ended_at=now, end_reason="TRACK_EXPIRED", employee_id=None,
+                identity_state="UNKNOWN", last_bbox=[.1, .1, .5, .9], max_person_score=.9,
+                image_expires_at=now - timedelta(days=1)))
+            db.flush()
+            db.add(HumanVisitIdentityRevision(
+                visit_id=identifier, revision=1, mode="EMPLOYEE", employee_id=2, actor="Operator",
+                reason="Historical correction", created_at=now, request_id=str(UUID(int=7))))
+        client = archive_client(engine, service)
+        client.json("DELETE", "/api/employees/2", status=409)
+        with Session(engine) as db:
+            assert db.get(Employee, 2) is not None
+
+
 def main() -> int:
     print("Защита истории при удалении камеры и сотрудника")
     failures = 0
