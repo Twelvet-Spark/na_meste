@@ -100,7 +100,7 @@ def test_v3_upgrade_preserves_unconvertible_samples_before_target_publication():
             store = EmbeddingStore(MODEL)
             assert store.refresh(db) == 1 and store.match(vector(2)).employee_id == 41
         with engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT version FROM operator_schema").scalar_one() == 8
+            assert connection.exec_driver_sql("SELECT version FROM operator_schema").scalar_one() == 9
             assert connection.exec_driver_sql(
                 "SELECT count(*) FROM sqlite_master WHERE name='presence_sessions'").scalar_one() == 0
 
@@ -187,7 +187,7 @@ def test_rebuild_keeps_valid_without_thumbnail_reencodes_only_needed_and_is_idem
             assert db.get(FaceModelMetadata, missing) is None
             assert db.get(FaceModelMetadata, malformed).model_id == OTHER_MODEL
             assert db.get(AttendanceRuntime, 1).gallery_revision == 1
-            assert db.get(AttendanceRuntime, 1).schema_version == 3
+            assert db.get(AttendanceRuntime, 1).schema_version == 4
             assert dict(db.query(Employee.id, Employee.revision).all()) == {
                 1: 0, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0,
             }

@@ -2,9 +2,7 @@
 import base64
 import binascii
 import json
-import math
 import os
-from uuid import UUID
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -14,7 +12,6 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.rtsp.dahua import normalize_host
-from app.scene_geometry import validate_door_quad, validate_geometry
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_BODY_BYTES = MAX_FILE_BYTES + 16 * 1024
@@ -24,9 +21,8 @@ ID = Annotated[int, Field(strict=True, ge=1, le=2**53-1)]
 Port = Annotated[int, Field(strict=True, ge=1, le=65535)]
 FaceModelID = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 ALIGNMENT_ID = "arcface-5pt-112-v1"
-Coordinate = Annotated[float, Field(ge=0, le=1)]
-Point = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
-Polygon = Annotated[list[Point], Field(min_length=3, max_length=128)]
+TRANSFER_VERSION = 7
+MAX_RECORDING_INTERVALS = 100000
 
 
 class TransferError(Exception):
@@ -69,68 +65,6 @@ class CameraRecord(DatedRecord):
     def host(cls, value):
         normalize_host(value)  # Validate, never silently rewrite the stored address.
         return value
-
-
-class ArchiveRecord(Record):
-    camera_id: ID
-    http_scheme: Literal["http", "https"]
-    http_port: Port
-    utc_offset_minutes: int = Field(ge=-720, le=840)
-
-
-def _validate_legacy_threshold(line_start, line_end, inside_point):
-    # Preserve validation of saved calibrations without importing live AI.
-    ax, ay = line_start
-    bx, by = line_end
-    length = math.hypot(bx - ax, by - ay)
-    if length < .05 - 1e-12:
-        raise ValueError("Gate endpoints must be at least .05 apart")
-    nx, ny = -(by - ay) / length, (bx - ax) / length
-    distance = (inside_point[0] - ax) * nx + (inside_point[1] - ay) * ny
-    if abs(distance) < .05 - 1e-12:
-        raise ValueError("Interior must be at least .05 from the gate")
-
-
-class LegacyCalibrationRecord(Record):
-    camera_id: ID
-    role: Literal["ENTRY", "EXIT"] | None
-    line_start: Point | None
-    line_end: Point | None
-    inside_point: Point | None
-    reference_width: int | None = Field(gt=0)
-    reference_height: int | None = Field(gt=0)
-
-    @model_validator(mode="after")
-    def geometry(self):
-        values = (self.line_start, self.line_end, self.inside_point, self.reference_width, self.reference_height)
-        if any(v is not None for v in values):
-            if any(v is None for v in values):
-                raise ValueError("incomplete geometry")
-            _validate_legacy_threshold(self.line_start, self.line_end, self.inside_point)
-        return self
-
-
-class CalibrationRecord(Record):
-    camera_id: ID
-    role: Literal["ENTRY", "EXIT", "BOTH"] | None
-    line_start: Point | None
-    line_end: Point | None
-    inside_point: Point | None
-    door_kind: Literal["DOOR", "PASSAGE"] | None
-    door_top: Annotated[list[Point], Field(min_length=2, max_length=2)] | None
-    reference_width: int | None = Field(gt=0)
-    reference_height: int | None = Field(gt=0)
-
-    @model_validator(mode="after")
-    def geometry(self):
-        values = (self.line_start, self.line_end, self.inside_point, self.door_kind, self.door_top,
-                  self.reference_width, self.reference_height)
-        if any(v is not None for v in values):
-            if any(v is None for v in values):
-                raise ValueError("incomplete geometry")
-            _validate_legacy_threshold(self.line_start, self.line_end, self.inside_point)
-            validate_door_quad([self.line_start, self.line_end, self.door_top[1], self.door_top[0]], "Door")
-        return self
 
 
 class WorkplaceRecord(Record):
@@ -197,97 +131,47 @@ class FaceRecord(LegacyFaceRecord):
         return self
 
 
-class SceneObjectRecord(Record):
-    id: str = Field(min_length=36, max_length=36)
-    label: str = Field(min_length=1, max_length=80)
-    polygon: Polygon
+class CameraGroupRecord(DatedRecord):
+    id: ID
+    name: str = Field(min_length=1, max_length=80)
+    sort_order: int = Field(ge=-(2**63), le=2**63-1)
+    updated_at: str
+    _updated = field_validator("updated_at")(_date)
 
-    @field_validator("id")
+    @field_validator("name")
     @classmethod
-    def object_id(cls, value):
-        if str(UUID(value)) != value:
-            raise ValueError("invalid object identifier")
+    def group_name(cls, value):
+        if "\0" in value or not value.strip(" \t\n\v\f\r"):
+            raise ValueError("invalid camera group name")
         return value
 
 
-class SceneMetricRecord(Record):
-    corners: list[Point] = Field(min_length=4, max_length=4)
-    width_m: float = Field(gt=0, le=1000)
-    depth_m: float = Field(gt=0, le=1000)
-
-    @field_validator("corners")
-    @classmethod
-    def distinct_corners(cls, value):
-        if len({tuple(point) for point in value}) != 4:
-            raise ValueError("duplicate metric corner")
-        return value
-
-
-class LegacySceneGeometry(Record):
-    """Version 1 scenes, accepted from v1/v2 documents and upgraded on import."""
-    version: Annotated[int, Field(strict=True, ge=1, le=1)]
-    floor: Polygon | None
-    objects: list[SceneObjectRecord] = Field(max_length=32)
-    metric: SceneMetricRecord | None
+class RecordingIntervalRecord(Record):
+    camera_id: ID
+    weekday: int = Field(ge=0, le=6)
+    start_minute: int = Field(ge=0, lt=1440)
+    end_minute: int = Field(gt=0, le=1440)
 
     @model_validator(mode="after")
-    def structure(self):
-        validate_geometry({**self.model_dump(), "version": 2, "doors": []})
+    def ordered_minutes(self):
+        if self.end_minute <= self.start_minute:
+            raise ValueError("recording interval must end after it starts on the same day")
         return self
 
 
-class SceneDoorRecord(Record):
-    id: str = Field(min_length=36, max_length=36)
-    label: str = Field(min_length=1, max_length=80)
-    kind: Literal["DOOR", "PASSAGE"]
-    quad: list[Point] = Field(min_length=4, max_length=4)
-
-    @field_validator("id")
-    @classmethod
-    def door_id(cls, value):
-        if str(UUID(value)) != value:
-            raise ValueError("invalid door identifier")
-        return value
-
-
-class TransferSceneGeometry(Record):
-    """Transfer's bounded wire contract; geometric authority is app.scene_geometry."""
-    version: Annotated[int, Field(strict=True, ge=2, le=2)]
-    floor: Polygon | None
-    objects: list[SceneObjectRecord] = Field(max_length=32)
-    doors: list[SceneDoorRecord] = Field(max_length=8)
-    metric: SceneMetricRecord | None
-
-    @model_validator(mode="after")
-    def structure(self):
-        validate_geometry(self.model_dump())
-        return self
-
-
-class LegacySceneRecord(Record):
-    camera_id: ID
-    reference_width: int = Field(gt=0)
-    reference_height: int = Field(gt=0)
-    geometry: LegacySceneGeometry
-
-
-class SceneRecord(Record):
-    camera_id: ID
-    reference_width: int = Field(gt=0)
-    reference_height: int = Field(gt=0)
-    geometry: TransferSceneGeometry
-
-
-class LegacyCameraProfileRecord(Record):
-    """Version 3 profile: time tracking did not exist yet."""
+class _ProfileRecord(Record):
     camera_id: ID
     workplace_id: ID | None
-    zone: Literal["INTERIOR", "ENTRANCE"]
     ai_enabled: bool
     ai_fps: float | None = Field(gt=0, le=30)
 
 
-class CameraProfileRecord(LegacyCameraProfileRecord):
+class LegacyCameraProfileRecord(_ProfileRecord):
+    """Version 3 profile: time tracking did not exist yet; the zone is ignored."""
+    zone: object = None
+
+
+class _TrackingProfileRecord(_ProfileRecord):
     time_tracking: bool
 
     @model_validator(mode="after")
@@ -295,6 +179,16 @@ class CameraProfileRecord(LegacyCameraProfileRecord):
         if self.time_tracking and not self.ai_enabled:
             raise ValueError("time tracking requires AI")
         return self
+
+
+class LegacyTrackingProfileRecord(_TrackingProfileRecord):
+    zone: object = None
+
+
+class CameraProfileRecord(_TrackingProfileRecord):
+    group_id: ID | None
+    hidden: bool
+    continuous_recording: bool
 
 
 class AssignmentRecord(Record):
@@ -308,17 +202,15 @@ class TransferCounts(Record):
     employees: int
     faces: int
     assignments: int
-    scenes: int
+    camera_groups: int
+    recording_intervals: int
     profiles: int
 
 
 class _SetupRecords(Record):
     exported_at: str
-    attendance_schema_version: Literal[1]
     embedding_encoding: Literal["float32-le-512"]
     cameras: list[CameraRecord] = Field(max_length=10000)
-    archives: list[ArchiveRecord] = Field(max_length=10000)
-    calibrations: list[LegacyCalibrationRecord] = Field(max_length=10000)
     workplaces: list[WorkplaceRecord] = Field(max_length=10000)
     employees: list[EmployeeRecord] = Field(max_length=10000)
     faces: list[LegacyFaceRecord] = Field(max_length=150000, repr=False)
@@ -336,11 +228,10 @@ class _SetupRecords(Record):
         employees = unique(self.employees, "id")
         workplaces = unique(self.workplaces, "id")
         unique(self.faces, "id")
-        for rows in (self.archives, self.calibrations, getattr(self, "scenes", []), getattr(self, "profiles", [])):
-            if not unique(rows, "camera_id") <= cameras:
-                raise ValueError("missing camera")
-        if any(r.workplace_id is not None and r.workplace_id not in workplaces
-               for r in getattr(self, "profiles", [])):
+        profiles = getattr(self, "profiles", [])
+        if not unique(profiles, "camera_id") <= cameras:
+            raise ValueError("missing camera")
+        if any(r.workplace_id is not None and r.workplace_id not in workplaces for r in profiles):
             raise ValueError("missing workplace")
         if any(r.employee_id not in employees for r in self.faces):
             raise ValueError("missing employee")
@@ -355,43 +246,46 @@ class _SetupRecords(Record):
         return TransferCounts(**{key: len(getattr(self, key, [])) for key in TransferCounts.model_fields})
 
 
-class LegacySetupDocument(_SetupRecords):
+class _LegacySetupRecords(_SetupRecords):
+    attendance_schema_version: Literal[1]
+    # These sections are accepted in authenticated old files but their records
+    # are neither interpreted nor written to the new database.
+    archives: list[object] = Field(default_factory=list, max_length=10000)
+    calibrations: list[object] = Field(default_factory=list, max_length=10000)
+    scenes: list[object] = Field(default_factory=list, max_length=10000)
+
+
+class LegacySetupDocument(_LegacySetupRecords):
     """Authenticated v1 data only; its package name never selects a runtime model."""
     transfer_version: Literal[1]
     operator_schema_version: Literal[3]
     embedding_model: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
-class SetupDocumentV2(_SetupRecords):
-    """Authenticated v2 data: one gate per role, scene geometry without doors."""
+class SetupDocumentV2(_LegacySetupRecords):
     transfer_version: Literal[2]
     operator_schema_version: Literal[4]
     face_model_id: FaceModelID
     faces: list[FaceRecord] = Field(max_length=150000, repr=False)
-    scenes: list[LegacySceneRecord] = Field(max_length=10000)
 
 
-class SetupDocumentV3(_SetupRecords):
+class SetupDocumentV3(_LegacySetupRecords):
     """Authenticated v3 data: profiles without time tracking."""
     transfer_version: Literal[3]
     attendance_schema_version: Literal[2]
     operator_schema_version: Literal[5]
     face_model_id: FaceModelID
     faces: list[FaceRecord] = Field(max_length=150000, repr=False)
-    calibrations: list[CalibrationRecord] = Field(max_length=10000)
-    scenes: list[SceneRecord] = Field(max_length=10000)
     profiles: list[LegacyCameraProfileRecord] = Field(max_length=10000)
 
 
-class SetupDocumentV4(_SetupRecords):
+class SetupDocumentV4(_LegacySetupRecords):
     transfer_version: Literal[4]
     attendance_schema_version: Literal[3]
     operator_schema_version: Literal[6]
     face_model_id: FaceModelID
     faces: list[FaceRecord] = Field(max_length=150000, repr=False)
-    calibrations: list[CalibrationRecord] = Field(max_length=10000)
-    scenes: list[SceneRecord] = Field(max_length=10000)
-    profiles: list[CameraProfileRecord] = Field(max_length=10000)
+    profiles: list[LegacyTrackingProfileRecord] = Field(max_length=10000)
 
 
 class SetupDocumentV5(SetupDocumentV4):
@@ -399,13 +293,40 @@ class SetupDocumentV5(SetupDocumentV4):
     operator_schema_version: Literal[7]
 
 
-class SetupDocument(SetupDocumentV5):
+class SetupDocumentV6(SetupDocumentV5):
     transfer_version: Literal[6]
     operator_schema_version: Literal[8]
 
 
-TransferDocument = (SetupDocument | SetupDocumentV5 | SetupDocumentV4 | SetupDocumentV3 | SetupDocumentV2
-                    | LegacySetupDocument)
+class SetupDocument(_SetupRecords):
+    transfer_version: Literal[7]
+    attendance_schema_version: Literal[4]
+    operator_schema_version: Literal[9]
+    face_model_id: FaceModelID
+    faces: list[FaceRecord] = Field(max_length=150000, repr=False)
+    profiles: list[CameraProfileRecord] = Field(max_length=10000)
+    camera_groups: list[CameraGroupRecord] = Field(max_length=10000)
+    recording_intervals: list[RecordingIntervalRecord] = Field(max_length=MAX_RECORDING_INTERVALS)
+
+    @model_validator(mode="after")
+    def recording_settings(self):
+        groups = {row.id for row in self.camera_groups}
+        if len(groups) != len(self.camera_groups) or len({r.name.casefold() for r in self.camera_groups}) != len(groups):
+            raise ValueError("duplicate camera group")
+        if any(row.group_id is not None and row.group_id not in groups for row in self.profiles):
+            raise ValueError("missing camera group")
+        profiles = {row.camera_id for row in self.profiles}
+        last_day, last_end = None, 0
+        for row in sorted(self.recording_intervals, key=lambda r: (r.camera_id, r.weekday, r.start_minute)):
+            day = row.camera_id, row.weekday
+            if row.camera_id not in profiles or (day == last_day and row.start_minute < last_end):
+                raise ValueError("missing camera profile or overlapping recording intervals")
+            last_day, last_end = day, row.end_minute
+        return self
+
+
+TransferDocument = (SetupDocument | SetupDocumentV6 | SetupDocumentV5 | SetupDocumentV4 | SetupDocumentV3
+                    | SetupDocumentV2 | LegacySetupDocument)
 
 
 def decode_binary(value: str) -> bytes:
@@ -432,7 +353,8 @@ def _bounded_json(payload: bytes):
     # the syntax/UTF-8 authority, including escapes and duplicate keys.
     limits = {"cameras": 10000, "archives": 10000, "calibrations": 10000,
               "workplaces": 10000, "employees": 10000, "faces": 150000,
-              "assignments": 100000, "scenes": 10000}
+              "assignments": 100000, "scenes": 10000, "profiles": 10000, "camera_groups": 10000,
+              "recording_intervals": MAX_RECORDING_INTERVALS}
     stack = []  # kind, item/member count, awaiting array item, maximum
     quoted = escaped = False
     start = 0
@@ -491,13 +413,13 @@ def validate_document(payload: bytes, *, expected_face_model_id: str | None = No
             raise TransferError("TRANSFER_INVALID")
         version = raw.get("transfer_version")
         schemas = {1: (3, 1), 2: (4, 1), 3: (5, 2), 4: (6, 3), 5: (7, 3),
-                   6: (8, 3)}.get(version) if type(version) is int else None
+                   6: (8, 3), 7: (9, 4)}.get(version) if type(version) is int else None
         if schemas is None or any(type(raw.get(k)) is not type(v) or raw.get(k) != v for k, v in (
             ("operator_schema_version", schemas[0]), ("attendance_schema_version", schemas[1]),
             ("embedding_encoding", "float32-le-512"))):
             raise TransferError("TRANSFER_INCOMPATIBLE")
         model = {1: LegacySetupDocument, 2: SetupDocumentV2, 3: SetupDocumentV3,
-                 4: SetupDocumentV4, 5: SetupDocumentV5, 6: SetupDocument}[version]
+                 4: SetupDocumentV4, 5: SetupDocumentV5, 6: SetupDocumentV6, 7: SetupDocument}[version]
         result = model.model_validate(raw)
         if version >= 2 and expected_face_model_id is not None:
             if result.face_model_id != expected_face_model_id or any(

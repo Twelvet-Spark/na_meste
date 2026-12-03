@@ -1,5 +1,6 @@
 """SQLAlchemy engine + сессии для SQLite (data/app.db)."""
 import logging
+import sqlite3
 from contextlib import contextmanager, nullcontext
 from typing import Callable, TypeVar
 from pathlib import Path
@@ -21,6 +22,21 @@ _publication_locks_mutex = Lock()
 
 class Base(DeclarativeBase):
     pass
+
+
+def _unicode_nocase(left: str, right: str) -> int:
+    left, right = left.casefold(), right.casefold()
+    return (left > right) - (left < right)
+
+
+def register_sqlite_collations(connection: sqlite3.Connection) -> None:
+    connection.create_collation("UNICODE_NOCASE", _unicode_nocase)
+
+
+@event.listens_for(Engine, "connect")
+def _register_sqlite_collations(connection, _record):
+    if isinstance(connection, sqlite3.Connection):
+        register_sqlite_collations(connection)
 
 
 def _resolve_url(url: str) -> str:

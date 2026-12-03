@@ -88,15 +88,11 @@ def seed(engine):
         db.add(Employee(**{**data.employees[0].model_dump(exclude={"created_at", "updated_at"}), "created_at": STAMP, "updated_at": STAMP, "revision": 9}))
         db.add(Workplace(id=9, name="Москва", name_key="москва", active=False))
         db.flush()
-        db.add(CameraArchive(**data.archives[0].model_dump(), revision=8))
-        db.add(CameraProfile(**data.profiles[0].model_dump(), revision=3))
-        db.add(AttendanceCamera(**data.calibrations[0].model_dump(), enabled=True, revision=9, source_revision=8))
+        db.add(CameraProfile(**data.profiles[0].model_dump(exclude={"zone"}), revision=3, source_revision=8))
         db.add(EmployeeFace(id=12, employee_id=4, embedding=decode_binary(data.faces[0].embedding), thumbnail=decode_binary(data.faces[0].thumbnail), created_at=STAMP))
         db.flush()
         db.add(FaceModelMetadata(face_id=12, model_id=MODEL_ID, alignment_id=ALIGNMENT_ID))
-        db.add(CameraScene(**data.scenes[0].model_dump(), revision=8, source_revision=8))
         db.add(EmployeeWorkplace(employee_id=4, workplace_id=9))
-        db.add(GlobalPerson(id=22, employee_id=4))
         db.add(HumanVisit(id=str(uuid4()), camera_id=7, tracking_generation=str(uuid4()), track_id=1,
                           source_revision=8, stream_id=str(uuid4()), started_at=STAMP, last_seen_at=STAMP,
                           last_bbox=[0.1, 0.2, 0.3, 0.8], max_person_score=.9, image_expires_at=STAMP,
@@ -142,32 +138,21 @@ def roundtrip_preserves_setup_not_history_and_gallery_works():
         request_id = uuid4()
         preview = target.preview(blob, PASSWORD)
         assert preview["faces_reencoded"] == 0 and preview["faces_need_reenrollment"] == 0
-        assert preview["scenes_need_review"] == 1
         result, replay = target.import_setup(blob, PASSWORD, request_id=request_id, expected_sha256=hashlib.sha256(blob).hexdigest())
         assert result["committed"] and result["restart_required"] and not replay
         with Session(dest) as db:
             assert db.get(Camera, 7).password == "sentinel-device-password"
             assert db.get(Employee, 4).revision == 1
-            assert db.get(CameraArchive, 7).revision == 0
-            assert not db.get(AttendanceCamera, 7).enabled
-            assert db.get(AttendanceCamera, 7).source_revision == 1
-            gate = db.get(AttendanceCamera, 7)
-            assert gate.role == "BOTH" and gate.door_kind == "DOOR" and gate.door_top == [[0.2, 0.1], [0.8, 0.1]]
             profile = db.get(CameraProfile, 7)
-            assert (profile.zone, profile.workplace_id, profile.ai_enabled, profile.ai_fps, profile.time_tracking,
-                    profile.revision) == ("ENTRANCE", 9, True, 2.5, True, 0)
+            assert (profile.workplace_id, profile.ai_enabled, profile.ai_fps, profile.time_tracking,
+                    profile.revision, profile.source_revision) == (9, True, 2.5, True, 0, 1)
             assert not db.get(Workplace, 9).active
             assert db.get(EmployeeWorkplace, (4,9)) is not None
-            assert db.query(GlobalPerson).count() == 0
             assert db.query(RecordingSession).count() == 0
-            assert db.query(PresenceSegment).count() == db.query(DoorCrossing).count() == 0
+            assert db.query(PresenceSegment).count() == 0
             assert db.get(EmployeeFace, 12).embedding == decode_binary(document()["faces"][0]["embedding"])
             metadata = db.get(FaceModelMetadata, 12)
             assert metadata.model_id == MODEL_ID and metadata.alignment_id == ALIGNMENT_ID
-            scene = db.get(CameraScene, 7)
-            assert scene.source_revision == 0 and scene.revision == 1
-            assert scene.reference_width == 1920 and scene.reference_height == 1080
-            assert scene.geometry == document()["scenes"][0]["geometry"]
             assert db.query(HumanVisit).count() == 0 and db.query(HumanJournalGap).count() == 0
             gallery = EmbeddingStore(MODEL_ID)
             gallery.refresh(db)
@@ -179,20 +164,21 @@ def roundtrip_preserves_setup_not_history_and_gallery_works():
         refused(lambda: target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest()), "TRANSFER_DESTINATION_NOT_EMPTY")
         refused(lambda: target.import_setup(blob, PASSWORD, request_id=request_id, expected_sha256="0"*64), "TRANSFER_DIGEST_MISMATCH")
         with Session(source) as db:
-            assert db.get(Employee, 4).revision == 9 and db.query(GlobalPerson).count() == 1
+            assert db.get(Employee, 4).revision == 9 and db.query(HumanVisit).count() == 1
 
 
 @test
 def emptiness_ignores_only_runtime_and_markers():
     with database() as db:
         with Session(db) as session, session.begin():
-            session.get(AttendanceRuntime, 1).heartbeat_at = STAMP
+            session.get(AttendanceRuntime, 1).gallery_revision = 7
         assert service(db).status()["destination_empty"]
         with db.begin() as conn:
             conn.exec_driver_sql("CREATE TABLE user_custom (x INTEGER)")
             conn.exec_driver_sql("INSERT INTO user_custom VALUES (1)")
         assert not service(db).status()["destination_empty"]
     for cls, values in [(Workplace, {"name":"Place","name_key":"place"}),
+                        (CameraGroup, {"name":"Камеры"}),
                         (OperatorRequest, {"id":str(uuid4()),"operation":"old","payload_sha256":"0"*64,"result":{}})]:
         with database() as db:
             with Session(db) as session, session.begin():
@@ -201,36 +187,14 @@ def emptiness_ignores_only_runtime_and_markers():
 
 
 @test
-def learning_runtime_seed_alone_is_empty_and_other_learning_state_is_not():
-    with database() as db:
-        assert service(db).status()["destination_empty"]
-        for statement in ("UPDATE operator_learning_runtime SET revision=1",
-                          "DELETE FROM operator_learning_runtime"):
-            with db.begin() as conn:
-                conn.exec_driver_sql("DELETE FROM operator_learning_runtime")
-                conn.exec_driver_sql("INSERT INTO operator_learning_runtime (id, revision) VALUES (1, 0)")
-                conn.exec_driver_sql(statement)
-            assert not service(db).status()["destination_empty"], statement
-    with database() as db:
-        with db.begin() as conn:
-            conn.exec_driver_sql("DROP TABLE operator_learning_runtime")
-        refused(service(db).status, "TRANSFER_INCOMPATIBLE")
-    with database() as db:
-        with db.begin() as conn:
-            conn.exec_driver_sql("DROP TABLE operator_learning_runtime")
-            conn.exec_driver_sql("CREATE TABLE operator_learning_runtime (x INTEGER)")
-            conn.exec_driver_sql("INSERT INTO operator_learning_runtime VALUES (1)")
-        refused(service(db).status, "TRANSFER_INCOMPATIBLE")
-
-
-@test
-def export_is_v6_and_preview_warns_that_learning_history_is_local():
-    with database() as source, database() as dest:
+def export_is_v7_and_excludes_retired_settings():
+    with database() as source:
         seed(source)
         blob = service(source).export(PASSWORD)
-        assert decode_transfer(blob, PASSWORD, expected_face_model_id=MODEL_ID).transfer_version == 6
-        preview = service(dest).preview(blob, PASSWORD)
-        assert "TRANSFER_NO_LEARNING_HISTORY" in preview["warnings"]
+        document = decode_transfer(blob, PASSWORD, expected_face_model_id=MODEL_ID)
+        assert document.transfer_version == 7
+        assert not {"archives", "calibrations", "scenes"} & document.model_fields_set
+        assert "zone" not in document.profiles[0].model_fields_set
 
 
 @test
@@ -429,10 +393,20 @@ def application_entrypoint_registers_transfer_service_and_routes():
         code = """
 import asyncio
 import main
+from app.database.models import Camera, CameraProfile
 from operator_test_support import Client
 main.build_enroll_engine = lambda *args, **kwargs: None
+main.init_db()
+with main.SessionLocal.begin() as db:
+    db.add(Camera(id=1, name='Synthetic startup', nvr_host='unused.invalid', username='x',
+                  password='x', channel=1, enabled=True))
+    db.flush()
+    db.add(CameraProfile(camera_id=1, source_revision=17, ai_enabled=True, time_tracking=False))
+started = []
+main.ReaderManager.start = lambda self, source: started.append((source.id, source.source_revision))
 async def check():
     async with main.lifespan(main.app):
+        assert started == [(1, 17)], started
         status, _, data = await Client(main.app).arequest('GET', '/api/setup-transfer/status',
                                                          headers={'host':'localhost'})
         assert status == 503, (status, data)
@@ -460,7 +434,6 @@ def legacy_and_null_faces_share_target_space_preparation_and_keep_bad_thumbnails
             target = service(dest, face_engine=engine, enrollment_semaphore=threading.BoundedSemaphore(1))
             preview = target.preview(blob, PASSWORD)
             assert preview["faces_reencoded"] == 1 and preview["faces_need_reenrollment"] == 2
-            assert preview["scenes_need_review"] == (1 if data["transfer_version"] >= 2 else 0)
             assert target.status()["destination_empty"]
             result, replay = target.import_setup(blob, PASSWORD, request_id=uuid4(),
                                                  expected_sha256=hashlib.sha256(blob).hexdigest())
@@ -657,46 +630,28 @@ def import_prepares_again_after_preview_and_does_not_reuse_stale_vectors():
 
 
 @test
-def imported_scene_review_marker_survives_schema_restart():
-    blob = transfer_blob(document())
-    with database() as dest:
-        service(dest).import_setup(blob, PASSWORD, request_id=uuid4(),
-                                   expected_sha256=hashlib.sha256(blob).hexdigest())
-        initialize_attendance_schema(dest)
-        with Session(dest) as db:
-            scene = db.get(CameraScene, 7)
-            assert scene.source_revision == 0 and scene.revision == 1
-            assert scene.geometry == document()["scenes"][0]["geometry"]
-            assert db.get(AttendanceCamera, 7).enabled is False
-
-
-@test
-def v2_documents_import_with_default_profiles_door_frames_and_upgraded_scenes():
-    data = v2_document()
-    blob = transfer_blob(data)
-    with database() as dest:
-        service(dest).import_setup(blob, PASSWORD, request_id=uuid4(),
-                                   expected_sha256=hashlib.sha256(blob).hexdigest())
-        with Session(dest) as db:
-            gate = db.get(AttendanceCamera, 7)
-            assert gate.role == "ENTRY" and gate.door_kind == "DOOR" and not gate.enabled
-            # 0.6 * 640 = 384 px threshold at y = 0.3 * 480: the 1.8x door reaches the frame top.
-            assert gate.door_top == [[0.2, 0.0], [0.8, 0.0]]
-            profile = db.get(CameraProfile, 7)
-            assert (profile.zone, profile.ai_enabled, profile.ai_fps, profile.workplace_id, profile.time_tracking,
-                    profile.revision) == ("ENTRANCE", True, None, None, True, 0)
-            geometry = db.get(CameraScene, 7).geometry
-            assert geometry["version"] == 2 and geometry["doors"] == []
-            assert geometry["floor"] == data["scenes"][0]["geometry"]["floor"]
-    # A gate on the first pixel row has no room for a door frame: the geometry is dropped, the role stays.
-    data["calibrations"][0].update(line_start=[0.2, 0.0], line_end=[0.8, 0.0])
-    blob = transfer_blob(data)
-    with database() as dest:
-        service(dest).import_setup(blob, PASSWORD, request_id=uuid4(),
-                                   expected_sha256=hashlib.sha256(blob).hexdigest())
-        with Session(dest) as db:
-            gate = db.get(AttendanceCamera, 7)
-            assert gate.role == "ENTRY" and gate.line_start is None and gate.door_top is None
+def v1_through_v6_ignore_retired_sections_and_keep_default_or_saved_profiles():
+    v4 = document()
+    for data in (legacy_document(), v2_document(), v3_document(), v4,
+                 {**v4, "transfer_version": 5, "operator_schema_version": 7},
+                 {**v4, "transfer_version": 6, "operator_schema_version": 8}):
+        # These are inert even if legacy references and geometry are unusable.
+        for name in ("archives", "calibrations", "scenes"):
+            data = {**data, name: [*data.get(name, []), {"camera_id": 999}]}
+        blob = transfer_blob(data)
+        with database() as dest:
+            target = service(dest, face_engine=AlignedEngine())
+            digest = hashlib.sha256(blob).hexdigest()
+            target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=digest)
+            initialize_attendance_schema(dest)
+            with Session(dest) as db:
+                profile = db.get(CameraProfile, 7)
+                assert profile.ai_enabled and profile.time_tracking and profile.source_revision == 1
+                assert profile.workplace_id == (9 if "profiles" in data else None)
+                assert profile.group_id is None and not profile.hidden and not profile.continuous_recording
+                assert db.query(CameraRecordingInterval).count() == 0
+            assert not {"archives", "calibrations", "scenes"} & decode_transfer(
+                target.export(PASSWORD), PASSWORD).model_fields_set
 
 
 @test
@@ -755,6 +710,30 @@ def compatible_gallery_norm_tolerance_does_not_erase_provenance_without_a_thumbn
         with Session(dest) as db:
             assert db.get(EmployeeFace, 12).embedding == original
             assert db.get(FaceModelMetadata, 12).model_id == MODEL_ID
+
+
+@test
+def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
+    data = document()
+    data.update(transfer_version=7, operator_schema_version=9, attendance_schema_version=4,
+                camera_groups=[dict(id=8, name="Въезд Ё", sort_order=3, created_at=STAMP.isoformat() + "+00:00",
+                                    updated_at=STAMP.isoformat() + "+00:00")],
+                recording_intervals=[dict(camera_id=7, weekday=6, start_minute=1320, end_minute=1440),
+                                     dict(camera_id=7, weekday=0, start_minute=0, end_minute=120)])
+    for key in ("archives", "calibrations", "scenes"):
+        del data[key]
+    data["profiles"][0].pop("zone")
+    data["profiles"][0].update(group_id=8, hidden=True, continuous_recording=True)
+    blob = transfer_blob(data)
+    with database() as dest:
+        target = service(dest)
+        target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest())
+        result = decode_transfer(target.export(PASSWORD), PASSWORD).model_dump()
+        assert result["transfer_version"] == 7
+        assert result["camera_groups"] == data["camera_groups"]
+        assert result["profiles"] == data["profiles"]
+        assert sorted(result["recording_intervals"], key=lambda row: row["weekday"]) == data["recording_intervals"][::-1]
+        assert not {"archives", "calibrations", "scenes"} & result.keys()
 
 
 if __name__ == "__main__":

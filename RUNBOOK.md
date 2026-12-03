@@ -90,7 +90,7 @@ Continuous employee sightings no more than 60 seconds apart form a per-camera se
 
 Work time uses only face-confirmed presence segments. Legacy appearance-only segments remain in the database but do not count, including when past days are recalculated. JSON, CSV and Excel share that calculation and allow up to 366 inclusive dates.
 
-**Upgrade warning:** attendance-v1/v2 → v3 deletes old events, sessions, evidence, review/coverage history and `presence_sessions` after a verified `data/backups/pre-attendance-<UTC>.db` backup. Employees, photos, cameras and stored geometry remain. Operator-v6 initializes `time_tracking = ai_enabled` for existing profiles. New history starts with new observations. Setup-transfer-v4 includes this switch; v3 imports inherit AI, v1/v2 imports enable it.
+**Upgrade warning:** attendance-v4 / operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
 
 `PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 
@@ -181,9 +181,9 @@ Use the same application/dependency version (`cryptography>=46` is retained) and
 4. If the response is lost, retry confirmation using the unchanged form/file/password; do not clear it and invent a different request.
 5. Restart normally. Enabled camera readers restore, recording does not. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
 
-Included: camera connections and credentials, camera profiles (including AI/time-tracking switches in current exports), workplaces/assignments, employee records, saved face thumbnails/embeddings and paired model/alignment provenance. Visits, history and video remain excluded.
+Included: camera connections and credentials, camera profiles (AI, time tracking, visibility and 24/7 recording settings), camera groups and weekly recording intervals, workplaces/assignments, employee records and saved face thumbnails/embeddings with model/alignment provenance.
 
-Excluded: video, recording metadata/cache, attendance/observation history and evidence, operator learning history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v6; imports v1–v5 remain supported.
+Excluded: video, recording metadata/cache, attendance and journal history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v7; imports v1–v6 remain supported, ignoring retired archive, calibration, scene and camera-zone settings.
 
 ## 10. Private offline evaluation
 

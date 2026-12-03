@@ -11,31 +11,28 @@ from uuid import UUID
 
 import numpy as np
 from sqlalchemy import select, update
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.ai.face_recognition import is_normalized_embedding
 
 from app.database import attendance_schema, operator_schema
 from app.database.database import immediate_session
-from app.database.models import (AttendanceCamera, AttendanceRuntime, Camera, CameraArchive, CameraProfile,
-                                 CameraScene, Employee, EmployeeFace, EmployeeWorkplace, FaceModelMetadata,
+from app.database.models import (AttendanceRuntime, Camera, CameraGroup, CameraProfile, CameraRecordingInterval,
+                                 Employee, EmployeeFace, EmployeeWorkplace, FaceModelMetadata,
                                  OperatorRequest, Workplace)
-from app.scene_geometry import extruded_door_top
 from app.services.gallery_migration import reembed_aligned_thumbnails
-from app.setup_transfer import (ALIGNMENT_ID, MAX_FILE_BYTES, TransferError, decode_binary,
-                                decode_transfer, encode_transfer, validate_document)
+from app.setup_transfer import (ALIGNMENT_ID, MAX_FILE_BYTES, MAX_RECORDING_INTERVALS, TRANSFER_VERSION,
+                                TransferError, decode_binary, decode_transfer, encode_transfer, validate_document)
 
 # Explicit projection: adding a database column cannot silently expand the export.
 PROJECTIONS = {
     "cameras": (Camera, ("id", "name", "nvr_host", "rtsp_port", "username", "password", "channel", "stream_type", "enabled", "created_at", "updated_at"), 10000),
-    "archives": (CameraArchive, ("camera_id", "http_scheme", "http_port", "utc_offset_minutes"), 10000),
-    "calibrations": (AttendanceCamera, ("camera_id", "role", "line_start", "line_end", "inside_point", "door_kind", "door_top", "reference_width", "reference_height"), 10000),
+    "camera_groups": (CameraGroup, ("id", "name", "sort_order", "created_at", "updated_at"), 10000),
     "workplaces": (Workplace, ("id", "name", "active"), 10000),
     "employees": (Employee, ("id", "name", "first_name", "last_name", "external_id", "active", "created_at", "updated_at"), 10000),
     "faces": (EmployeeFace, ("id", "employee_id", "embedding", "thumbnail", "created_at", "face_model_id", "alignment_id"), 150000),
     "assignments": (EmployeeWorkplace, ("employee_id", "workplace_id"), 100000),
-    "scenes": (CameraScene, ("camera_id", "reference_width", "reference_height", "geometry"), 10000),
-    "profiles": (CameraProfile, ("camera_id", "workplace_id", "zone", "ai_enabled", "ai_fps", "time_tracking"), 10000),
+    "profiles": (CameraProfile, ("camera_id", "workplace_id", "ai_enabled", "ai_fps", "time_tracking", "group_id", "hidden", "continuous_recording"), 10000),
+    "recording_intervals": (CameraRecordingInterval, ("camera_id", "weekday", "start_minute", "end_minute"), MAX_RECORDING_INTERVALS),
 }
 
 
@@ -55,17 +52,6 @@ def _dates(record):
     return values
 
 
-def _upgraded_calibration(values, camera):
-    """A v1/v2 gate becomes a DOOR; with no room above its threshold it must be redrawn."""
-    if values.get("line_start") is not None:
-        top = extruded_door_top(values["line_start"], values["line_end"],
-                                values["reference_width"], values["reference_height"], "DOOR")
-        if top is None:
-            return {"camera_id": camera.id, "role": values["role"]}
-        values = {**values, "door_kind": "DOOR", "door_top": top}
-    return values
-
-
 def _schema(connection):
     try:
         if (attendance_schema._preflight(connection) != attendance_schema.SCHEMA_VERSION
@@ -78,29 +64,17 @@ def _schema(connection):
 
 
 def _empty(connection):
-    learning_seed = False
-    # Do not use _catalog's LIKE filter: '_' also matches non-system names.
     for (name,) in connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'"):
         if name.startswith("sqlite_") or name in {"operator_schema", "attendance_runtime"}:
             continue
         quoted = connection.dialect.identifier_preparer.quote_identifier(name)
-        if name == "operator_learning_runtime":
-            # Only the pristine seed is a system marker; anything else is operator data or damage.
-            try:
-                rows = connection.exec_driver_sql(f"SELECT id, revision FROM {quoted} LIMIT 2").all()
-            except SQLAlchemyError:
-                return False
-            if len(rows) == 1 and type(rows[0][0]) is int and type(rows[0][1]) is int and tuple(rows[0]) == (1, 0):
-                learning_seed = True
-                continue
-            return False
         if connection.exec_driver_sql(f"SELECT 1 FROM {quoted} LIMIT 1").first() is not None:
             return False
-    return learning_seed
+    return True
 
 
 def _warnings(document, preparation):
-    warnings = ["TRANSFER_NO_HISTORY_OR_VIDEO", "TRANSFER_NO_LEARNING_HISTORY"]
+    warnings = ["TRANSFER_NO_HISTORY_OR_VIDEO"]
     counts = {}
     for face in document.faces:
         counts[face.employee_id] = counts.get(face.employee_id, 0) + 1
@@ -110,8 +84,6 @@ def _warnings(document, preparation):
         warnings.append("TRANSFER_MISSING_THUMBNAILS")
     if preparation["faces_need_reenrollment"]:
         warnings.append("TRANSFER_FACES_NEED_REENROLLMENT")
-    if preparation["scenes_need_review"]:
-        warnings.append("TRANSFER_SCENES_NEED_REVIEW")
     return warnings
 
 
@@ -195,8 +167,7 @@ class SetupTransferService:
                         reencoded += 1
                 except Exception:
                     raise TransferError("TRANSFER_MODEL_UNAVAILABLE", 503) from None
-        return prepared, {"faces_reencoded": reencoded, "faces_need_reenrollment": len(needing) - reencoded,
-                          "scenes_need_review": len(getattr(document, "scenes", []))}
+        return prepared, {"faces_reencoded": reencoded, "faces_need_reenrollment": len(needing) - reencoded}
 
     def status(self) -> dict:
         try:
@@ -213,7 +184,7 @@ class SetupTransferService:
 
     def export(self, password: str) -> bytes:
         try:
-            payload = {"transfer_version": 6, "exported_at": datetime.now(timezone.utc).isoformat(),
+            payload = {"transfer_version": TRANSFER_VERSION, "exported_at": datetime.now(timezone.utc).isoformat(),
                        "attendance_schema_version": attendance_schema.SCHEMA_VERSION,
                        "operator_schema_version": operator_schema.VERSION,
                        "face_model_id": self.face_model_id, "embedding_encoding": "float32-le-512"}
@@ -286,33 +257,23 @@ class SetupTransferService:
                     db.add(Workplace(**row.model_dump(), name_key=row.name.casefold()))
                 for row in document.employees:
                     db.add(Employee(**_dates(row), revision=1))
+                for row in getattr(document, "camera_groups", []):
+                    db.add(CameraGroup(**_dates(row)))
                 db.flush()
-                by_camera = {row.camera_id: row for row in document.calibrations}
-                for row in document.cameras:
-                    calibration = by_camera.get(row.id)
-                    values = calibration.model_dump() if calibration else {"camera_id": row.id}
-                    if document.transfer_version < 3:
-                        values = _upgraded_calibration(values, row)
-                    db.add(AttendanceCamera(**values, enabled=False, revision=0, source_revision=1))
                 profiles = {row.camera_id: row for row in getattr(document, "profiles", [])}
                 for row in document.cameras:
                     profile = profiles.get(row.id)
                     if profile is not None:
-                        values = profile.model_dump()
+                        values = profile.model_dump(exclude={"zone"})
                         # Version 3 had no time tracking: every AI camera starts tracking time.
                         values.setdefault("time_tracking", values["ai_enabled"])
                     else:
-                        values = dict(
-                            camera_id=row.id, workplace_id=None, ai_fps=None, ai_enabled=True, time_tracking=True,
-                            zone="ENTRANCE" if by_camera.get(row.id) and by_camera[row.id].role else "INTERIOR")
+                        values = dict(camera_id=row.id, workplace_id=None, ai_fps=None,
+                                      ai_enabled=True, time_tracking=True)
                     db.add(CameraProfile(**values, revision=0))
-                for row in document.archives:
-                    db.add(CameraArchive(**row.model_dump(), revision=0))
-                for row in getattr(document, "scenes", []):
-                    values = row.model_dump()
-                    values["geometry"] = {**values["geometry"], "version": 2,
-                                          "doors": values["geometry"].get("doors", [])}
-                    db.add(CameraScene(**values, source_revision=0, revision=1))
+                db.flush()
+                for row in getattr(document, "recording_intervals", []):
+                    db.add(CameraRecordingInterval(**row.model_dump()))
                 for row, face in zip(document.faces, faces):
                     values = _dates(row)
                     values.pop("face_model_id", None)

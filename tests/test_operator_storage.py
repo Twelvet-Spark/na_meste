@@ -1,4 +1,4 @@
-"""Additive operator-v1..v8 storage contracts; isolated databases only.
+"""Versioned operator storage contracts; isolated databases only.
 
 Run: .venv/Scripts/python.exe tests/test_operator_storage.py
 All databases and backups are temporary. Legacy employees use pinned old DDL,
@@ -36,10 +36,27 @@ LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
     updated_at DATETIME NOT NULL,
     PRIMARY KEY (id)
 )"""
-# ORM tables the pre-operator database already had; presence_sessions is pinned separately below.
-BASE_TABLES = frozenset({
-    "cameras", "employee_faces", "global_persons", "global_observations", "global_events",
-})
+BASE_TABLES = {"cameras", "employee_faces"}
+GLOBAL_DDL = (
+    """CREATE TABLE global_persons (
+        id INTEGER PRIMARY KEY, employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
+        status VARCHAR(20) NOT NULL, last_camera_id INTEGER REFERENCES cameras(id) ON DELETE SET NULL,
+        last_track_id INTEGER, created_at DATETIME NOT NULL, last_seen_at DATETIME NOT NULL
+    )""",
+    """CREATE TABLE global_observations (
+        id INTEGER PRIMARY KEY, global_id INTEGER NOT NULL REFERENCES global_persons(id) ON DELETE CASCADE,
+        camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE, track_id INTEGER NOT NULL,
+        embedding BLOB NOT NULL, snapshot BLOB, created_at DATETIME NOT NULL
+    )""",
+    """CREATE TABLE global_events (
+        id INTEGER PRIMARY KEY, global_id INTEGER NOT NULL REFERENCES global_persons(id) ON DELETE CASCADE,
+        event_type VARCHAR(30) NOT NULL, camera_id INTEGER, track_id INTEGER, payload VARCHAR(2000),
+        created_at DATETIME NOT NULL
+    )""",
+    "CREATE INDEX ix_global_events_global_id ON global_events (global_id)",
+    "CREATE INDEX ix_global_observations_camera_id ON global_observations (camera_id)",
+    "CREATE INDEX ix_global_observations_global_id ON global_observations (global_id)",
+)
 LEGACY_PRESENCE_DDL = (
     """CREATE TABLE presence_sessions (
     id INTEGER NOT NULL,
@@ -57,11 +74,9 @@ LEGACY_PRESENCE_DDL = (
     "CREATE INDEX ix_presence_sessions_employee_id ON presence_sessions (employee_id)",
     "CREATE INDEX ix_presence_sessions_camera_id ON presence_sessions (camera_id)",
 )
-# The CURRENT (v3) attendance tables. test_recordings snapshots exactly these.
-ATTENDANCE_TABLES = frozenset({
-    "attendance_cameras", "attendance_runtime", "attendance_presence_segments",
-    "attendance_door_crossings", "attendance_manual_intervals", "attendance_exclusions",
-})
+ATTENDANCE_TABLES = {"attendance_runtime", "attendance_presence_segments"}
+REMOVED_ATTENDANCE = {"attendance_cameras", "attendance_door_crossings", "attendance_manual_intervals",
+                      "attendance_exclusions"}
 # History the v1/v2 -> v3 upgrade deletes (pinned independently of the implementation).
 DROPPED_TABLES = frozenset({
     "presence_sessions", "attendance_events", "attendance_evidence", "attendance_decisions",
@@ -77,8 +92,10 @@ V4_TABLES = {"face_model_metadata", "camera_scenes", "human_visits",
              "human_visit_events", "human_journal_gaps"}
 V8_TABLES = {"operator_learning_runtime", "human_visit_photo_metadata", "recognition_feedback",
              "recognition_examples"}
-OPERATOR_TABLES = (OPERATOR_V2_TABLES | MEDIA_TABLES | V4_TABLES | V8_TABLES
-                   | {"camera_profiles", "human_visit_identity_revisions"})
+RETIRED = (REMOVED_ATTENDANCE | V8_TABLES | {"camera_archives", "camera_scenes", "human_visit_identity_revisions",
+                                           "global_persons", "global_observations", "global_events"})
+NEW_TABLES = {"camera_groups", "camera_recording_intervals"}
+OPERATOR_TABLES = (OPERATOR_V1_TABLES | MEDIA_TABLES | V4_TABLES | NEW_TABLES | {"camera_profiles"}) - RETIRED
 STAMP = datetime(2026, 11, 11, 4, 5, 6, 123456)
 
 # Genuine committed-v1 fixtures are pinned independently of the implementation
@@ -191,11 +208,10 @@ def legacy(engine, *, attendance=False, populated=True, attendance_version=1):
         connection.exec_driver_sql("CREATE INDEX ix_employees_external_id ON employees (external_id)")
         Base.metadata.create_all(connection, tables=[table for table in Base.metadata.sorted_tables
                                                      if table.name in BASE_TABLES])
-        for ddl in LEGACY_PRESENCE_DDL:
+        for ddl in (*GLOBAL_DDL, *LEGACY_PRESENCE_DDL):
             connection.exec_driver_sql(ddl)
         if attendance:
-            tables, indexes = ((frozen.V1_TABLES, frozen.V1_INDEXES) if attendance_version == 1
-                               else (frozen.V2_TABLES, frozen.V2_INDEXES))
+            tables, indexes = frozen.SCHEMAS[attendance_version]
             for ddl in (*tables.values(), *indexes.values(), schema._ROLE_TRIGGER):
                 connection.exec_driver_sql(ddl)
             connection.exec_driver_sql(
@@ -212,7 +228,7 @@ def legacy(engine, *, attendance=False, populated=True, attendance_version=1):
             connection.exec_driver_sql(
                 "INSERT INTO presence_sessions (id,employee_id,camera_id,started_at,last_seen_at) "
                 "VALUES (19,41,12,?,?)", (STAMP, STAMP))
-            if attendance:
+            if attendance and attendance_version < 3:
                 old_history(connection)
 
 
@@ -329,11 +345,11 @@ def assert_operator_current(engine):
     tables = set(inspect(engine).get_table_names())
     assert OPERATOR_TABLES <= tables, f"Missing additive operator tables: {OPERATOR_TABLES - tables}"
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 8)]
-        assert connection.exec_driver_sql("SELECT id,revision FROM operator_learning_runtime").all() == [(1, 0)]
-        assert connection.exec_driver_sql("SELECT schema_version FROM attendance_runtime").scalar_one() == 3
+        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 9)]
+        assert connection.exec_driver_sql("SELECT schema_version FROM attendance_runtime").scalar_one() == 4
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     assert ATTENDANCE_TABLES <= tables, f"Missing attendance tables: {ATTENDANCE_TABLES - tables}"
-    assert not DROPPED_TABLES & tables, f"Old history tables survived: {DROPPED_TABLES & tables}"
+    assert not (DROPPED_TABLES | RETIRED) & tables
     columns = {column["name"]: column for column in inspect(engine).get_columns("employees")}
     assert {"first_name", "last_name", "revision"} <= columns.keys()
     assert columns["first_name"]["nullable"] and columns["last_name"]["nullable"]
@@ -369,13 +385,14 @@ def test_v6_migration_preserves_visits_images_and_attendance_with_backup():
                 connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
             Base.metadata.create_all(connection, tables=[t for t in Base.metadata.sorted_tables
                                                          if t.name in BASE_TABLES])
+            for ddl in GLOBAL_DDL:
+                connection.exec_driver_sql(ddl)
             for ddl in (*op.SCHEMAS[6].values(), *op.INDEXES[6].values()):
                 connection.exec_driver_sql(ddl)
-            tables, indexes = schema._expected(3, engine.dialect)
-            for ddl in (*tables.values(), *indexes.values(), schema._ROLE_TRIGGER):
+            for ddl in (*frozen.V3_TABLES.values(), *frozen.V3_INDEXES.values(), schema._ROLE_TRIGGER):
                 connection.exec_driver_sql(ddl)
             connection.exec_driver_sql("INSERT INTO operator_schema VALUES (1,6,?)", (utcnow().isoformat(sep=" "),))
-            schema._seed(connection)
+            connection.exec_driver_sql("INSERT INTO attendance_runtime (id, gallery_revision) VALUES (1,0)")
         identifier = str(UUID(int=1))
         with Session(engine) as db:
             db.add(Employee(id=7, name="Existing employee"))
@@ -424,7 +441,7 @@ def test_populated_legacy_upgrade_backs_up_once_and_preserves_ids_and_names():
                 "SELECT id,name,external_id,first_name,last_name,revision FROM employees").all() == [
                     (41, "Не разбивать старое имя", "old-id", None, None, 0)]
             assert connection.exec_driver_sql(
-                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 3, 0)]
+                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 4, 0)]
         installed = dump(engine)
         schema.initialize_attendance_schema(engine)
         assert dump(engine) == installed
@@ -440,7 +457,7 @@ def test_attendance_v1_upgrade_drops_history_keeps_gallery_and_leaves_it_only_in
         assert_operator_current(engine)
         with engine.connect() as connection:
             assert connection.exec_driver_sql(
-                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 3, 7)]
+                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 4, 7)]
         assert [column["name"] for column in inspect(engine).get_columns("attendance_runtime")] == [
             "id", "schema_version", "gallery_revision"], "Commission/monitor columns must not survive"
         backups = list((root / "backups").glob("*.db"))
@@ -628,7 +645,6 @@ def test_genuine_committed_v1_upgrades_only_additions_after_verified_backup():
             assert connection.exec_driver_sql("SELECT * FROM employee_workplaces").all() == [(41, 7)]
             assert connection.exec_driver_sql(
                 "SELECT id,result FROM operator_requests").all() == [("old-request", '{"id":41}')]
-            assert connection.exec_driver_sql("SELECT count(*) FROM camera_archives").scalar_one() == 0
             assert connection.exec_driver_sql("SELECT id,name FROM cameras").all() == [(12, "Old door")]
         installed = dump(engine)
         schema.initialize_attendance_schema(engine)
@@ -712,11 +728,11 @@ def test_committed_v2_upgrades_media_after_backup_without_rewriting_predecessors
     with database() as (engine, root):
         committed_v2(engine)
         before = dump(engine)
-        old_sql = catalog(engine, OPERATOR_V2_TABLES | {"employees"})
+        old_sql = catalog(engine, OPERATOR_V1_TABLES | {"employees"})
         attempted = []
 
         def observe(connection, cursor, statement, parameters, context, executemany):
-            if statement.lstrip().upper().startswith("CREATE TABLE") and "recording_" in statement:
+            if statement.lstrip().upper().startswith("CREATE TABLE") and statement.lstrip().split()[2] in MEDIA_TABLES:
                 backups = list((root / "backups").glob("*.db"))
                 assert len(backups) == 1, "Backup must precede every v3 DDL"
                 with closing(sqlite3.connect(backups[0])) as backup:
@@ -731,11 +747,11 @@ def test_committed_v2_upgrades_media_after_backup_without_rewriting_predecessors
             event.remove(engine, "before_cursor_execute", observe)
         assert_operator_current(engine)
         assert len(attempted) == 4
-        assert catalog(engine, OPERATOR_V2_TABLES | {"employees"}) == old_sql
-        with engine.connect() as connection:
-            assert connection.exec_driver_sql(
+        assert catalog(engine, OPERATOR_V1_TABLES | {"employees"}) == old_sql
+        with closing(sqlite3.connect(next((root / "backups").glob("*.db")))) as backup:
+            assert backup.execute(
                 "SELECT camera_id,http_scheme,http_port,utc_offset_minutes,revision FROM camera_archives"
-            ).all() == [(12, "https", 443, 300, 4)]
+            ).fetchall() == [(12, "https", 443, 300, 4)]
         installed = dump(engine)
         schema.initialize_attendance_schema(engine)
         assert dump(engine) == installed
@@ -817,8 +833,7 @@ def test_v3_upgrade_backs_up_before_v4_and_preserves_existing_ddl():
         committed_v3(engine)
         before = dump(engine)
         # Everything the work-time upgrade or later operator steps rebuild, drop or add.
-        changed = (V4_TABLES | ATTENDANCE_TABLES | ATTENDANCE_V2_TABLES | DROPPED_TABLES
-                   | {"camera_profiles", "human_visit_identity_revisions"} | V8_TABLES)
+        changed = V4_TABLES | ATTENDANCE_TABLES | ATTENDANCE_V2_TABLES | DROPPED_TABLES | RETIRED | NEW_TABLES | {"camera_profiles"}
         old_sql = tuple(row for row in catalog(engine) if row[2] not in changed)
         schema.initialize_attendance_schema(engine)
         assert_operator_current(engine)
@@ -859,10 +874,9 @@ def test_v4_ddl_failure_rolls_back_to_complete_v3():
 
 
 @test
-def test_v4_visit_references_and_imported_scene_zero_survive_restart():
+def test_v4_visit_references_and_face_data_survive_restart():
     from sqlalchemy.exc import IntegrityError
-    from app.database.models import (Camera, Employee, CameraScene, EmployeeFace, FaceModelMetadata,
-                                     HumanVisit, HumanVisitEvent)
+    from app.database.models import Camera, Employee, EmployeeFace, FaceModelMetadata, HumanVisit, HumanVisitEvent
     from datetime import timedelta
     with database() as (engine, _root):
         committed_v3(engine)
@@ -878,9 +892,6 @@ def test_v4_visit_references_and_imported_scene_zero_survive_restart():
             db.flush()
             db.add(FaceModelMetadata(face_id=73, model_id="a" * 64,
                                      alignment_id="arcface-5pt-112-v1"))
-            db.add(CameraScene(camera_id=12, revision=1, source_revision=0,
-                               reference_width=1920, reference_height=1080,
-                               geometry={"version": 1, "floor": None, "objects": [], "metric": None}))
             db.add(HumanVisit(id=visit_id, camera_id=13,
                               tracking_generation="6d30f65c-d051-43ed-a92e-973080160a12",
                               track_id=1, source_revision=1,
@@ -915,7 +926,7 @@ def test_v4_visit_references_and_imported_scene_zero_survive_restart():
                     raise AssertionError("Visit owner deletion was accepted")
         schema.initialize_attendance_schema(engine)
         with Session(engine) as db:
-            assert db.get(CameraScene, 12).source_revision == 0
+            assert db.get(HumanVisitEvent, "1480a1bd-0927-4d7f-92ea-a74be7760fb3").visit_id == visit_id
             assert db.get(HumanVisit, visit_id).last_seen_at == STAMP
             assert db.get(EmployeeFace, 73).embedding == b"legacy"
 
@@ -934,11 +945,10 @@ def committed_v4(engine):
 
 
 @test
-def test_v4_upgrade_turns_retired_ai_cameras_into_profiles_and_upgrades_scenes():
-    import json
+def test_v4_upgrade_turns_retired_ai_cameras_into_profiles_and_backs_up_scenes():
     import os
     for legacy_value, expected in (("12,14", {12: 1, 13: 0, 14: 1}), ("", {12: 1, 13: 1, 14: 1})):
-        with database() as (engine, _root):
+        with database() as (engine, root):
             committed_v4(engine)
             with engine.begin() as connection:
                 for ident in (13, 14):
@@ -959,19 +969,11 @@ def test_v4_upgrade_turns_retired_ai_cameras_into_profiles_and_upgrades_scenes()
             assert_operator_current(engine)
             with engine.connect() as connection:
                 rows = connection.exec_driver_sql(
-                    "SELECT camera_id, workplace_id, zone, ai_enabled, ai_fps, time_tracking, revision "
+                    "SELECT camera_id, workplace_id, ai_enabled, ai_fps, time_tracking, revision "
                     "FROM camera_profiles ORDER BY camera_id").all()
-                # Cameras that already ran AI start tracking time.
-                assert rows == [(12, None, "ENTRANCE", expected[12], None, expected[12], 0),
-                                (13, None, "INTERIOR", expected[13], None, expected[13], 0),
-                                (14, None, "INTERIOR", expected[14], None, expected[14], 0)], rows
-                assert connection.exec_driver_sql(
-                    "SELECT camera_id, role FROM attendance_cameras WHERE camera_id=12").all() == [(12, "ENTRY")]
-                geometry = connection.exec_driver_sql("SELECT geometry FROM camera_scenes").scalar_one()
-                assert json.loads(geometry) == {"version": 2, "floor": None, "objects": [], "metric": None,
-                                                "doors": []}
-                assert connection.exec_driver_sql(
-                    "SELECT revision, source_revision FROM camera_scenes").one() == (2, 1)
+                assert rows == [(cid, None, expected[cid], None, expected[cid], 0) for cid in (12, 13, 14)]
+            with closing(sqlite3.connect(next((root / "backups").glob("*.db")))) as backup:
+                assert backup.execute("SELECT revision, source_revision FROM camera_scenes").fetchone() == (2, 1)
 
 
 def committed_v5(engine, *, populated=True):
@@ -1005,7 +1007,6 @@ def test_committed_v5_upgrade_tracks_time_where_ai_ran_and_drops_history_after_v
     with database() as (engine, root):
         committed_v5(engine)
         before = dump(engine)
-        gates_sql = catalog(engine, {"attendance_cameras"})
         with engine.connect() as connection:
             gates = connection.exec_driver_sql("SELECT * FROM attendance_cameras ORDER BY camera_id").all()
         checked = []
@@ -1026,21 +1027,18 @@ def test_committed_v5_upgrade_tracks_time_where_ai_ran_and_drops_history_after_v
             event.remove(engine, "before_cursor_execute", observe)
         assert "DROP TABLE attendance_events" in checked and "DROP TABLE attendance_commissions" in checked
         assert_operator_current(engine)
-        # v2 -> v3 keeps the door gates byte for byte; only history and runtime columns change.
-        assert catalog(engine, {"attendance_cameras"}) == gates_sql
         with engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT * FROM attendance_cameras ORDER BY camera_id").all() == gates
             assert connection.exec_driver_sql(
-                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 3, 7)]
+                "SELECT id,schema_version,gallery_revision FROM attendance_runtime").all() == [(1, 4, 7)]
             assert connection.exec_driver_sql(
-                "SELECT camera_id,workplace_id,zone,ai_enabled,ai_fps,time_tracking,revision "
-                "FROM camera_profiles ORDER BY camera_id").all() == [
-                    (12, 7, "ENTRANCE", 1, 2.5, 1, 3), (13, None, "INTERIOR", 0, None, 0, 0)]
+                "SELECT camera_id,workplace_id,ai_enabled,ai_fps,time_tracking,revision,source_revision "
+                "FROM camera_profiles ORDER BY camera_id").all() == [(12, 7, 1, 2.5, 1, 3, 2), (13, None, 0, None, 0, 0, 1)]
             assert connection.exec_driver_sql(
                 "SELECT name FROM sqlite_master WHERE name='ix_camera_profiles_workplace'").all() == [
                     ("ix_camera_profiles_workplace",)]
         backups = list((root / "backups").glob("*.db"))
         with closing(sqlite3.connect(backups[0])) as backup:
+            assert backup.execute("SELECT * FROM attendance_cameras ORDER BY camera_id").fetchall() == gates
             assert backup.execute("SELECT count(*) FROM attendance_events").fetchone() == (2,)
             assert backup.execute("SELECT count(*) FROM presence_sessions").fetchone() == (1,)
         installed = dump(engine)
@@ -1092,20 +1090,29 @@ VISIT_SHA = "c" * 64
 
 
 def committed_v7(engine):
-    """Populated operator v7/attendance v3: the deployed predecessor of the learning tables.
-
-    Built from the pinned v5 fixture, upgraded, then stripped of exactly the v8 objects; the stripped
-    catalog is asserted equal to the frozen v7 DDL so the fixture cannot drift.
-    """
-    import shutil
+    """Build the committed v7/v3 catalog independently of the current initializer."""
     committed_v5(engine)
-    schema.initialize_attendance_schema(engine)
-    shutil.rmtree(schema.BACKUP_DIR, ignore_errors=True)  # only the upgrade under test may leave a backup
     with engine.begin() as connection:
-        for kind, name in V8_OBJECTS:
-            connection.exec_driver_sql(f"DROP {kind.upper()} {name}")
+        for table in ("attendance_evidence", "attendance_employee_references", "attendance_decisions",
+                      "work_sessions", "attendance_events", "attendance_requests", "attendance_coverage_gaps",
+                      "attendance_runtime", "attendance_commissions", "presence_sessions"):
+            connection.exec_driver_sql(f"DROP TABLE {table}")
+        for name, ddl in frozen.V3_TABLES.items():
+            if name != "attendance_cameras":
+                connection.exec_driver_sql(ddl)
+        for ddl in frozen.V3_INDEXES.values():
+            connection.exec_driver_sql(ddl)
+        connection.exec_driver_sql("INSERT INTO attendance_runtime (id,gallery_revision) VALUES (1,7)")
+        connection.exec_driver_sql("DROP INDEX ix_camera_profiles_workplace")
+        connection.exec_driver_sql("ALTER TABLE camera_profiles RENAME TO legacy_profiles")
+        connection.exec_driver_sql(operator_schema.V6_CAMERA_PROFILES_DDL)
+        connection.exec_driver_sql("INSERT INTO camera_profiles SELECT camera_id,workplace_id,zone,ai_enabled,"
+                                   "ai_fps,ai_enabled,revision,updated_at FROM legacy_profiles")
+        connection.exec_driver_sql("DROP TABLE legacy_profiles")
+        connection.exec_driver_sql(operator_schema.V6_INDEXES["ix_camera_profiles_workplace"])
+        connection.exec_driver_sql(operator_schema.V7_TABLES["human_visit_identity_revisions"])
+        connection.exec_driver_sql(operator_schema.V7_INDEXES["ix_visit_identity_revision"])
         connection.exec_driver_sql("UPDATE operator_schema SET version=7 WHERE id=1")
-    with engine.begin() as connection:
         assert operator_schema.preflight(connection) == 7
         connection.exec_driver_sql(
             "INSERT INTO human_visits (id,camera_id,tracking_generation,track_id,source_revision,stream_id,"
@@ -1125,24 +1132,29 @@ def committed_v7(engine):
             "VALUES (41,12,?,?,1)", (STAMP, STAMP))
 
 
-def v7_state(engine):
-    tables = ("human_visits", "human_visit_identity_revisions", "employee_faces",
-              "attendance_presence_segments", "employees", "cameras", "workplaces", "operator_requests")
+def preserved_state(engine):
+    tables = ("human_visits", "human_visit_events", "human_journal_gaps", "employee_faces", "face_model_metadata",
+              "attendance_presence_segments", "employees", "cameras", "workplaces", "employee_workplaces",
+              "operator_requests", *sorted(MEDIA_TABLES))
+    state = {}
     with engine.connect() as connection:
-        return {name: connection.exec_driver_sql(f"SELECT * FROM {name} ORDER BY 1").all() for name in tables}
+        for name in tables:
+            columns = ",".join(r[1] for r in connection.exec_driver_sql(f"PRAGMA table_info({name})") if r[1] != "global_id")
+            state[name] = connection.exec_driver_sql(f"SELECT {columns} FROM {name} ORDER BY 1").all()
+    return state
 
 
 @test
-def test_v7_populated_upgrade_adds_learning_tables_after_exact_backup_and_preserves_data():
+def test_v7_populated_upgrade_backs_up_before_learning_ddl_then_retires_it():
     with database() as (engine, root):
         committed_v7(engine)
         assert not any(name == "operator_learning_runtime" for _kind, name, *_rest in catalog(engine))
-        before, preserved = dump(engine), v7_state(engine)
-        old_catalog = catalog(engine)
+        before, preserved = dump(engine), preserved_state(engine)
         checked = []
 
         def observe(connection, cursor, statement, parameters, context, executemany):
-            if statement.lstrip().upper().startswith("CREATE TABLE"):
+            if statement.lstrip().upper().startswith("CREATE TABLE") and any(
+                    statement.lstrip().split()[2] == name for name in V8_TABLES):
                 backups = list((root / "backups").glob("*.db"))
                 assert len(backups) == 1, "Backup must precede the first v8 DDL"
                 with closing(sqlite3.connect(backups[0])) as backup:
@@ -1156,17 +1168,8 @@ def test_v7_populated_upgrade_adds_learning_tables_after_exact_backup_and_preser
             event.remove(engine, "before_cursor_execute", observe)
         assert len(checked) == 4
         assert_operator_current(engine)
-        assert v7_state(engine) == preserved
-        new_catalog = catalog(engine)
-        assert set(old_catalog) <= set(new_catalog), "Existing DDL must stay byte for byte"
-        assert {(kind, name) for kind, name, *_rest in new_catalog} - {
-            (kind, name) for kind, name, *_rest in old_catalog} == set(V8_OBJECTS), \
-            "Only the four tables and three indexes are added"
-        with engine.connect() as connection:
-            for name in ("recognition_feedback", "recognition_examples", "human_visit_photo_metadata"):
-                assert connection.exec_driver_sql(f"SELECT count(*) FROM {name}").scalar_one() == 0, \
-                    "No metadata, feedback or examples may be fabricated for pre-v8 images"
-            assert operator_schema.preflight(connection) == 8
+        assert preserved_state(engine) == preserved
+        assert not set(V8_OBJECTS) & {(kind, name) for kind, name, *_rest in catalog(engine)}
         assert len(list((root / "backups").glob("*.db"))) == 1
         installed = dump(engine)
         schema.initialize_attendance_schema(engine)
@@ -1180,9 +1183,8 @@ def test_v7_upgrade_converges_with_fresh_install_catalog():
         committed_v7(upgraded)
         schema.initialize_attendance_schema(upgraded)
         normalized = lambda engine: tuple((kind, name, table, schema._sql_key(sql or ""))
-                                          for kind, name, table, sql in catalog(engine)
-                                          if name in {n for _k, n in V8_OBJECTS} | V8_TABLES)
-        assert normalized(fresh) == normalized(upgraded) and len(normalized(fresh)) == 7
+                                          for kind, name, table, sql in catalog(engine))
+        assert normalized(fresh) == normalized(upgraded)
 
 
 @test
@@ -1235,7 +1237,7 @@ def test_v8_preflight_rejects_changed_missing_and_unexpected_learning_objects():
     )
     for statement in mutations:
         with database() as (engine, root):
-            schema.initialize_attendance_schema(engine)
+            committed_v8(engine)
             with engine.begin() as connection:
                 connection.exec_driver_sql(statement)
             before = dump(engine)
@@ -1285,6 +1287,62 @@ EXAMPLE = {"feedback_id": FEEDBACK["id"], "modality": "BODY", "polarity": "POSIT
 METADATA_COLUMNS = ("visit_id", "sha256", "captured_at", "frame_seq", "native_width", "native_height")
 METADATA = {"visit_id": "visit-1", "sha256": VISIT_SHA, "captured_at": "2026-11-11 04:05:06.250000",
             "frame_seq": 0, "native_width": 16, "native_height": 32}
+
+def committed_v8(engine, *, populated=True):
+    if populated:
+        committed_v7(engine)
+    else:
+        legacy(engine, attendance=True, populated=False, attendance_version=3)
+    with engine.begin() as connection:
+        if not populated:
+            for addition in COMMITTED_V1_ADDITIONS:
+                connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
+            for ddl in (*operator_schema.V8_TABLES.values(), *operator_schema.V8_INDEXES.values()):
+                connection.exec_driver_sql(ddl)
+            connection.exec_driver_sql("INSERT INTO operator_schema VALUES (1,8,?)", (STAMP,))
+        else:
+            for name in operator_schema.V8_TABLES.keys() - operator_schema.V7_TABLES.keys():
+                connection.exec_driver_sql(operator_schema.V8_TABLES[name])
+            for name in operator_schema.V8_INDEXES.keys() - operator_schema.V7_INDEXES.keys():
+                connection.exec_driver_sql(operator_schema.V8_INDEXES[name])
+            connection.exec_driver_sql("UPDATE operator_schema SET version=8 WHERE id=1")
+        connection.exec_driver_sql("INSERT INTO operator_learning_runtime (id) VALUES (1)")
+
+
+def populate_v8_history(connection):
+    connection.exec_driver_sql("UPDATE operator_learning_runtime SET revision=5")
+    connection.exec_driver_sql("UPDATE attendance_cameras SET source_revision=17 WHERE camera_id=12")
+    connection.exec_driver_sql("INSERT INTO global_persons VALUES (9,41,'ACTIVE',12,3,?,?)", (STAMP, STAMP))
+    connection.exec_driver_sql("UPDATE human_visits SET global_id=9 WHERE id='visit-1'")
+    connection.exec_driver_sql("INSERT INTO global_observations VALUES (1,9,12,3,x'0a',x'0b',?)", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO global_events VALUES (1,9,'person_seen',12,3,'{}',?)", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO camera_archives VALUES (12,'https',443,300,4,?)", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO camera_scenes VALUES (12,2,17,1000,500,'{}',?)", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO attendance_door_crossings VALUES (1,'old',12,41,'ENTRY',?,?)", (STAMP, STAMP))
+    for table in ("attendance_manual_intervals", "attendance_exclusions"):
+        connection.exec_driver_sql(
+            f"INSERT INTO {table} VALUES (1,'old',41,'2026-11-10 12:00','2026-11-10 13:00','a','r',?,NULL,NULL,NULL)",
+            (STAMP,))
+    insert(connection, "human_visit_photo_metadata", METADATA_COLUMNS, METADATA)
+    insert(connection, "recognition_feedback", FEEDBACK_COLUMNS, FEEDBACK)
+    insert(connection, "recognition_examples", EXAMPLE_COLUMNS, EXAMPLE)
+    connection.exec_driver_sql("INSERT INTO face_model_metadata VALUES (5,?,'arcface-5pt-112-v1',?)", ("e" * 64, STAMP))
+    connection.exec_driver_sql("INSERT INTO employee_workplaces VALUES (41,7)")
+    connection.exec_driver_sql("INSERT INTO operator_requests VALUES ('old','camera.batch',?,'{}',?)",
+                               ("a" * 64, STAMP))
+    connection.exec_driver_sql("INSERT INTO human_visit_events VALUES ('event-1','visit-1','first','FIRST_SEEN',?,'{}')", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO human_journal_gaps VALUES ('gap-1',12,'generation-1',?,NULL,'RESTART')", (STAMP,))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_sessions (id,camera_id,camera_name,source_revision,requested_at,deadline_at,status) "
+        "VALUES ('rec',12,'Old door',17,?,?,'STOPPED')", (STAMP, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_connections (id,session_id,directory,source_revision,created_at) "
+        "VALUES ('conn','rec','synthetic',17,?)", (STAMP,))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_segments (id,session_id,connection_id,camera_id,source_revision,storage_key,state) "
+        "VALUES ('segment','rec','conn',12,17,'synthetic.mkv','MISSING')")
+    connection.exec_driver_sql("INSERT INTO recording_gaps VALUES ('rec-gap','rec',?,NULL,'RESTART')", (STAMP,))
+
 
 
 def rejected(engine, table, columns, defaults, **override):
@@ -1415,27 +1473,152 @@ def assert_runtime_singleton(engine, *, seeded):
 @test
 def test_frozen_v8_learning_constraints_reject_malformed_rows():
     with database() as (engine, _root):
-        schema.initialize_attendance_schema(engine)
+        committed_v8(engine, populated=False)
         assert_runtime_singleton(engine, seeded=True)
         assert_learning_constraints(engine)
 
 
 @test
-def test_orm_created_learning_tables_enforce_the_same_constraints_without_seeding_runtime():
-    with database() as (engine, _root):
-        Base.metadata.create_all(engine)
-        assert_runtime_singleton(engine, seeded=False)
-        assert_learning_constraints(engine)
+def test_current_preflight_refuses_missing_overlap_trigger_and_retired_tables():
+    for statement in ("DROP TRIGGER camera_recording_intervals_no_overlap_update",
+                      "CREATE TABLE global_events (id INTEGER PRIMARY KEY)",
+                      "CREATE TABLE camera_archives (camera_id INTEGER PRIMARY KEY)"):
+        with database() as (engine, root):
+            schema.initialize_attendance_schema(engine)
+            with engine.begin() as connection:
+                connection.exec_driver_sql(statement)
+            refused_without_mutation(engine)
+            assert not (root / "backups").exists()
 
 
 @test
 def test_deployed_catalogs_v1_to_v7_are_still_recognized():
-    assert sorted(operator_schema.SCHEMAS) == list(range(1, 9)) == sorted(operator_schema.INDEXES)
-    assert operator_schema.VERSION == 8
+    assert sorted(operator_schema.SCHEMAS) == list(range(1, 10)) == sorted(operator_schema.INDEXES)
+    assert operator_schema.VERSION == 9
     assert set(operator_schema.V8_TABLES) - set(operator_schema.V7_TABLES) == V8_TABLES
-    assert operator_schema.TABLES == frozenset(operator_schema.V8_TABLES)
+    assert RETIRED.isdisjoint(operator_schema.V9_TABLES)
     for version in range(1, 8):
         assert not V8_TABLES & set(operator_schema.SCHEMAS[version])
+
+
+@test
+def test_v8_v3_wal_upgrade_preserves_journal_children_and_source_revision():
+    with database() as (engine, root):
+        committed_v8(engine)
+        with engine.connect() as keeper:
+            assert keeper.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+            keeper.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
+            keeper.commit()
+            with keeper.begin():
+                populate_v8_history(keeper)
+            assert (root / "operator.db-wal").stat().st_size > 32
+            before, preserved = dump(engine), preserved_state(engine)
+            assert all(preserved.values())
+            checked = []
+
+            def check_backup(_conn, _cursor, statement, _args, _context, _many):
+                if statement == "DROP TABLE recognition_examples":
+                    with closing(sqlite3.connect(next((root / "backups").glob("*.db")))) as backup:
+                        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                        assert tuple(backup.iterdump()) == before
+                        assert all(backup.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in RETIRED)
+                    checked.append(statement)
+
+            event.listen(engine, "before_cursor_execute", check_backup)
+            try:
+                schema.initialize_attendance_schema(engine)
+            finally:
+                event.remove(engine, "before_cursor_execute", check_backup)
+            assert checked
+            assert_operator_current(engine)
+            assert preserved_state(engine) == preserved
+            assert not any(table in RETIRED for _, _, table, _ in catalog(engine))
+            assert "global_id" not in {column["name"] for column in inspect(engine).get_columns("human_visits")}
+            with engine.connect() as connection:
+                assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+                assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+                assert connection.exec_driver_sql("SELECT gallery_revision FROM attendance_runtime").scalar_one() == 7
+                assert connection.exec_driver_sql(
+                    "SELECT camera_id,workplace_id,ai_enabled,ai_fps,time_tracking,revision,source_revision,"
+                    "group_id,hidden,continuous_recording FROM camera_profiles ORDER BY camera_id").all() == [
+                        (12,7,1,2.5,1,3,17,None,0,0), (13,None,0,None,0,0,1,None,0,0)]
+                assert connection.exec_driver_sql("SELECT count(*) FROM camera_groups").scalar_one() == 0
+                assert connection.exec_driver_sql("SELECT count(*) FROM camera_recording_intervals").scalar_one() == 0
+            after = dump(engine)
+            schema.initialize_attendance_schema(engine)
+            assert dump(engine) == after and len(list((root / "backups").glob("*.db"))) == 1
+
+
+@test
+def test_v8_v3_failed_backup_and_late_ddl_rollback_preserve_db_and_foreign_keys():
+    with database() as (engine, root):
+        committed_v8(engine)
+        with engine.begin() as connection:
+            populate_v8_history(connection)
+        before = dump(engine)
+        (root / "backups").write_text("not a directory", encoding="utf-8")
+        refused_without_mutation(engine)
+        (root / "backups").unlink()
+
+        def fail(_conn, _cursor, statement, parameters, _context, _many):
+            if statement == 'ALTER TABLE human_visits_v9 RENAME TO "human_visits"':
+                raise OperationalError(statement, parameters, RuntimeError("injected v9 failure"))
+
+        event.listen(engine, "before_cursor_execute", fail)
+        try:
+            try:
+                schema.initialize_attendance_schema(engine)
+            except OperationalError as exc:
+                assert "injected v9 failure" in str(exc)
+            else:
+                raise AssertionError("v9 rebuild did not reach the injected failure")
+        finally:
+            event.remove(engine, "before_cursor_execute", fail)
+        assert dump(engine) == before
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+            assert operator_schema.preflight(connection) == 8 and schema._preflight(connection) == 3
+        with closing(sqlite3.connect(next((root / "backups").glob("*.db")))) as backup:
+            assert tuple(backup.iterdump()) == before
+        schema.initialize_attendance_schema(engine)
+        assert_operator_current(engine)
+
+
+@test
+def test_group_name_uniqueness_and_schedule_constraints_are_enforced_in_sqlite():
+    from sqlalchemy.exc import IntegrityError
+
+    with database() as (engine, _root):
+        schema.initialize_attendance_schema(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO cameras (id,name,nvr_host,rtsp_port,username,password,channel,"
+                "stream_type,enabled,created_at,updated_at) VALUES (12,'Test','unused',554,'x','x',1,'main',1,?,?)",
+                (STAMP, STAMP))
+            connection.exec_driver_sql(
+                "INSERT INTO camera_groups (id,name,created_at,updated_at) VALUES (4,'Въезд Ё',?,?)", (STAMP, STAMP))
+            connection.exec_driver_sql(
+                "INSERT INTO camera_profiles (camera_id,group_id,ai_enabled,time_tracking,revision,updated_at) "
+                "VALUES (12,4,1,0,0,?)", (STAMP,))
+            connection.exec_driver_sql("INSERT INTO camera_recording_intervals VALUES (12,0,60,120),(12,0,120,1440)")
+            for sql, args in (
+                ("INSERT INTO camera_groups (name,created_at,updated_at) VALUES ('вЪЕЗД ё',?,?)", (STAMP, STAMP)),
+                ("INSERT INTO camera_recording_intervals VALUES (12,0,119,122)", ()),
+                ("INSERT INTO camera_recording_intervals VALUES (12,7,0,60)", ()),
+                ("INSERT INTO camera_recording_intervals VALUES (12,2,1380,60)", ()),
+                ("UPDATE camera_recording_intervals SET start_minute=119 WHERE end_minute=1440", ()),
+            ):
+                try:
+                    connection.exec_driver_sql(sql, args)
+                except IntegrityError:
+                    pass
+                else:
+                    raise AssertionError(sql)
+            connection.exec_driver_sql("DELETE FROM camera_groups WHERE id=4")
+            assert connection.exec_driver_sql("SELECT group_id FROM camera_profiles").scalar_one() is None
+            connection.exec_driver_sql("DELETE FROM cameras WHERE id=12")
+            assert connection.exec_driver_sql("SELECT count(*) FROM camera_recording_intervals").scalar_one() == 0
 
 
 if __name__ == "__main__":

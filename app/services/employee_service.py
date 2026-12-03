@@ -21,10 +21,8 @@ from app.ai.face_recognition import EmbeddingStore, normalized_embedding, stored
 from app.config import settings
 from app.database.database import immediate_session
 from app.database.models import (
-    AttendanceRuntime, DoorCrossing, Employee, EmployeeFace, EmployeeWorkplace, GlobalPerson,
-    ManualPresenceInterval, OperatorRequest, PresenceExclusion, PresenceSegment,
-    Workplace, HumanVisit, HumanVisitEvent, HumanVisitIdentityRevision, FaceModelMetadata,
-    RecognitionFeedback,
+    AttendanceRuntime, Employee, EmployeeFace, EmployeeWorkplace, FaceModelMetadata,
+    HumanVisit, HumanVisitEvent, OperatorRequest, PresenceSegment, Workplace,
 )
 from app.services.attendance_evidence import encode_evidence
 from app.services.workplace_service import WorkplaceOut, replace_assignments, validate_assignments
@@ -392,17 +390,11 @@ def delete_employee(db: Session, employee: Employee, *, has_pending=None):
             if has_pending is not None and has_pending(employee_id):
                 raise HTTPException(409, "У сотрудника есть история; отключите активность вместо удаления")
             history = (writer.query(PresenceSegment.id).filter_by(employee_id=employee_id).first()
-                       or writer.query(DoorCrossing.id).filter_by(employee_id=employee_id).first()
-                       or writer.query(ManualPresenceInterval.id).filter_by(employee_id=employee_id).first()
-                       or writer.query(PresenceExclusion.id).filter_by(employee_id=employee_id).first()
                        or writer.query(HumanVisit.id).filter_by(employee_id=employee_id).first()
-                       or writer.query(HumanVisitIdentityRevision.id).filter_by(employee_id=employee_id).first()
                        or writer.query(HumanVisitEvent.id).filter(
                            HumanVisitEvent.type == "IDENTIFIED",
                            func.json_extract(HumanVisitEvent.payload, "$.employee_id") == employee_id,
-                       ).first()
-                       or writer.query(RecognitionFeedback.id).filter_by(employee_id=employee_id).first()
-                       or writer.query(GlobalPerson.id).filter_by(employee_id=employee_id).first())
+                       ).first())
             if history:
                 raise HTTPException(409, "У сотрудника есть история; отключите активность вместо удаления")
             writer.query(EmployeeFace).filter_by(employee_id=employee_id).delete()

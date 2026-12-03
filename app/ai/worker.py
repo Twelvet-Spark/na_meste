@@ -26,7 +26,7 @@ from app.ai.inference_metrics import InferenceMetrics
 from app.config import settings
 from app.database.database import publication_guard, read_snapshot
 from app.database.models import (
-    AttendanceCamera, AttendanceRuntime, Camera, CameraProfile,
+    AttendanceRuntime, Camera, CameraProfile,
 )
 from app.rtsp.manager import ReaderManager
 from app.rtsp.reader import CameraStatus
@@ -480,11 +480,10 @@ class AIWorker(threading.Thread):
             runtime = db.get(AttendanceRuntime, 1)
             if runtime is None:
                 raise SQLAlchemyError("Attendance runtime unavailable")
-            for config, camera_enabled, profile in db.query(AttendanceCamera, Camera.enabled, CameraProfile).join(
-                    Camera, Camera.id == AttendanceCamera.camera_id).join(
-                    CameraProfile, CameraProfile.camera_id == AttendanceCamera.camera_id):
-                result[config.camera_id] = _CameraConfiguration(
-                    config.source_revision, camera_enabled, runtime.gallery_revision,
+            for profile, camera_enabled in db.query(CameraProfile, Camera.enabled).join(
+                    Camera, Camera.id == CameraProfile.camera_id):
+                result[profile.camera_id] = _CameraConfiguration(
+                    profile.source_revision, camera_enabled, runtime.gallery_revision,
                     profile.ai_enabled, profile.ai_fps, profile.time_tracking)
             return result
         return read_snapshot(self.presence.engine, read)

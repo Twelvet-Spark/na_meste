@@ -10,7 +10,6 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid4, uuid5
-from hashlib import sha256
 import json
 import sys
 import tempfile
@@ -24,9 +23,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 
 from app.database.database import Base, immediate_session
-from app.database.models import (AttendanceCamera, Camera, Employee, EmployeeFace,
-                                 GlobalObservation, GlobalPerson, HumanJournalGap,
-                                 HumanVisit, HumanVisitEvent)
+from app.database.models import (Camera, Employee, EmployeeFace, HumanJournalGap, HumanVisit, HumanVisitEvent)
 from app.services import human_journal as module
 
 TESTS = []
@@ -69,9 +66,6 @@ def database():
                 db.add(Camera(id=key, name=f"Fixture {key}", nvr_host="unused",
                               username="", password="", channel=key, enabled=True))
                 db.add(Employee(id=key, name=f"Anonymous fixture {key}"))
-            db.commit()
-            for key in (1, 2, 3):
-                db.add(AttendanceCamera(camera_id=key, source_revision=1, enabled=False))
             db.commit()
         try:
             yield engine
@@ -119,14 +113,6 @@ def idle(journal):
 def rows(engine, cls):
     with Session(engine) as db:
         return list(db.scalars(select(cls)))
-
-
-def photo_metadata(engine, visit_id):
-    with engine.connect() as connection:
-        return connection.exec_driver_sql(
-            "SELECT sha256, captured_at, frame_seq, native_width, native_height "
-            "FROM human_visit_photo_metadata WHERE visit_id = ?", (visit_id,),
-        ).one_or_none()
 
 
 def start(engine, clock, **kwargs):
@@ -273,33 +259,23 @@ def image_failure_does_not_rollback_metadata_and_retention_is_visit_only():
         clock = Clock()
         with immediate_session(engine) as db:
             db.add(EmployeeFace(employee_id=1, embedding=b'unchanged', thumbnail=b'enrollment'))
-            parent = GlobalPerson(status='ACTIVE')
-            db.add(parent)
-            db.flush()
-            db.add(GlobalObservation(global_id=parent.id, camera_id=1, track_id=1,
-                                     embedding=b'archive', snapshot=b'historical'))
         journal = start(engine, clock, image_keep_days=1)
         with patch.object(module.cv2, 'imencode', side_effect=cv2.error('encoding failed')):
             journal.observe(1, packet(clock, 1), outcome(person()))
         idle(journal)
         assert rows(engine, HumanVisit)[0].snapshot is None
-        assert photo_metadata(engine, rows(engine, HumanVisit)[0].id) is None
         clock.advance(5)
         journal.observe(1, packet(clock, 2), outcome(person(score=.9, evidence=face(clock, 2))))
         idle(journal)
         visit = rows(engine, HumanVisit)[0]
         assert visit.snapshot and visit.face_thumbnail
         assert visit.face_quality['sha256']
-        provenance = photo_metadata(engine, visit.id)
-        assert provenance.sha256 == sha256(visit.snapshot).hexdigest()
         clock.advance(86401)
         journal.tick(clock.now())
         idle(journal)
         visit = rows(engine, HumanVisit)[0]
         assert visit.snapshot is None and visit.face_thumbnail is None and visit.images_purged_at
-        assert photo_metadata(engine, visit.id) == provenance
         assert rows(engine, EmployeeFace)[0].thumbnail == b'enrollment'
-        assert rows(engine, GlobalObservation)[0].snapshot == b'historical'
         assert rows(engine, HumanVisitEvent)
         finish(journal)
 
@@ -427,44 +403,33 @@ def image_representative_improves_only_after_five_seconds_and_is_bounded():
         initial = visit.snapshot
         assert initial and len(initial) <= 262144
         assert max(cv2.imdecode(np.frombuffer(initial, np.uint8), cv2.IMREAD_COLOR).shape[:2]) <= 640
-        initial_metadata = photo_metadata(engine, visit.id)
-        assert initial_metadata.sha256 == sha256(initial).hexdigest()
-        assert datetime.fromisoformat(initial_metadata.captured_at) == STAMP
-        assert (initial_metadata.frame_seq, initial_metadata.native_width,
-                initial_metadata.native_height) == (1, 980, 720)
         brighter = np.full_like(first_frame, 190)
         clock.advance(4.9)
         journal.observe(1, packet(clock, 2, frame=brighter), outcome(person(score=.9)))
         idle(journal)
         assert rows(engine, HumanVisit)[0].snapshot == initial
-        assert photo_metadata(engine, visit.id) == initial_metadata
         clock.advance(.100123)
         journal.observe(1, packet(clock, 3, frame=brighter), outcome(person(score=.9)))
         idle(journal)
         improved = rows(engine, HumanVisit)[0].snapshot
         assert improved != initial
-        improved_metadata = photo_metadata(engine, visit.id)
-        assert improved_metadata.sha256 == sha256(improved).hexdigest()
-        assert datetime.fromisoformat(improved_metadata.captured_at) == STAMP + timedelta(seconds=5)
-        assert improved_metadata.frame_seq == 3
         clock.advance(5)
         journal.observe(1, packet(clock, 4, frame=first_frame),
                         outcome(person(score=.7, evidence=face(clock, 4))))
         idle(journal)
         assert rows(engine, HumanVisit)[0].snapshot == improved
         assert rows(engine, HumanVisit)[0].face_thumbnail
-        assert photo_metadata(engine, visit.id) == improved_metadata
         finish(journal)
 
 
 @test
-def expired_checkpoint_cannot_advance_person_photo_provenance():
+def expired_checkpoint_cannot_restore_person_photo():
     with database() as engine:
         clock = Clock()
         journal = start(engine, clock, image_keep_days=1)
-        admission = journal.observe(1, packet(clock, 1), outcome(person(score=.5)))[0]
+        journal.observe(1, packet(clock, 1), outcome(person(score=.5)))
         idle(journal)
-        original = rows(engine, HumanVisit)[0].snapshot
+        assert rows(engine, HumanVisit)[0].snapshot
         gate = TransactionGate()
         with patch.object(module, 'immediate_session', gate):
             clock.advance(5)
@@ -476,9 +441,6 @@ def expired_checkpoint_cannot_advance_person_photo_provenance():
             idle(journal)
         visit = rows(engine, HumanVisit)[0]
         assert visit.snapshot is None and visit.images_purged_at is not None
-        provenance = photo_metadata(engine, admission.visit_id)
-        assert provenance.sha256 == sha256(original).hexdigest()
-        assert provenance.frame_seq == 1
         finish(journal)
 
 

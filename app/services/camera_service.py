@@ -10,16 +10,14 @@ from uuid import UUID
 from typing import Literal
 
 from fastapi import HTTPException
-from sqlalchemy import case, func, or_
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, field_validator, model_validator
 from sqlalchemy.orm import Session
 
 from app.database.database import immediate_session
 from app.database.models import (
-    AttendanceCamera, Camera, CameraArchive, CameraProfile,
-    DoorCrossing, GlobalEvent, GlobalObservation, GlobalPerson, OperatorRequest, PresenceSegment,
-    HumanVisit, HumanJournalGap, Workplace,
+    Camera, CameraProfile, HumanJournalGap, HumanVisit, OperatorRequest, PresenceSegment,
+    RecordingSession, RecordingSegment, Workplace,
 )
 from app.rtsp.source import CONNECTION_FIELDS, CameraDeletion, CameraSource
 from app.rtsp.dahua import build_rtsp_url, normalize_host
@@ -259,17 +257,16 @@ def list_cameras(db: Session) -> list[Camera]:
 
 def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
     """Profile and source revision for many cameras in one query."""
-    rows = db.query(CameraProfile, Workplace.name, Workplace.active, AttendanceCamera.source_revision).outerjoin(
-        Workplace, Workplace.id == CameraProfile.workplace_id).outerjoin(
-        AttendanceCamera, AttendanceCamera.camera_id == CameraProfile.camera_id).filter(
+    rows = db.query(CameraProfile, Workplace.name, Workplace.active).outerjoin(
+        Workplace, Workplace.id == CameraProfile.workplace_id).filter(
         CameraProfile.camera_id.in_(list(ids))).all()
     return {profile.camera_id: {
         "profile": {"workplace_id": profile.workplace_id, "workplace_name": workplace_name,
-                    "workplace_active": workplace_active, "zone": profile.zone,
+                    "workplace_active": workplace_active,
                     "ai_enabled": profile.ai_enabled, "ai_fps": profile.ai_fps,
                     "time_tracking": profile.time_tracking, "revision": profile.revision},
-        "attendance": {"source_revision": source_revision}}
-        for profile, workplace_name, workplace_active, source_revision in rows}
+        "attendance": {"source_revision": profile.source_revision}}
+        for profile, workplace_name, workplace_active in rows}
 
 
 def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None = None) -> dict:
@@ -285,14 +282,13 @@ class CameraProfileUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workplace_id: StrictInt | None = Field(default=None, gt=0)
-    zone: Literal["INTERIOR", "ENTRANCE"] | None = None
     ai_enabled: StrictBool | None = None
     ai_fps: float | None = Field(default=None, gt=0, le=30, allow_inf_nan=False)
     time_tracking: StrictBool | None = None
 
     @model_validator(mode="after")
     def validate_update(self):
-        for name in ("zone", "ai_enabled", "time_tracking"):
+        for name in ("ai_enabled", "time_tracking"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} не может быть null")
         return self
@@ -343,8 +339,8 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
 
 
 def camera_snapshot(db: Session, camera_id: int) -> CameraSource | None:
-    row = db.query(Camera, AttendanceCamera.source_revision).join(
-        AttendanceCamera, AttendanceCamera.camera_id == Camera.id
+    row = db.query(Camera, CameraProfile.source_revision).join(
+        CameraProfile, CameraProfile.camera_id == Camera.id
     ).filter(Camera.id == camera_id).populate_existing().one_or_none()
     if row is None:
         return None
@@ -357,12 +353,10 @@ def _create_camera(writer: Session, data: CameraCreate) -> CameraSource:
     camera = Camera(**data.model_dump())
     writer.add(camera)
     writer.flush()
-    config = AttendanceCamera(camera_id=camera.id)
-    writer.add(config)
-    writer.add(CameraProfile(camera_id=camera.id, zone="INTERIOR", ai_enabled=True, time_tracking=False,
-                             revision=0))
+    profile = CameraProfile(camera_id=camera.id, ai_enabled=True, time_tracking=False, revision=0)
+    writer.add(profile)
     writer.flush()
-    return CameraSource.from_camera(camera, source_revision=config.source_revision,
+    return CameraSource.from_camera(camera, source_revision=profile.source_revision,
                                     publication_sequence=next(_publication_sequences),
                                     is_creation=True)
 
@@ -384,13 +378,13 @@ def _camera_batch_digest(canonical: dict) -> str:
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _legacy_batch_result(result: dict) -> dict:
+def _batch_result(result: dict) -> dict:
     cameras = []
     for row in result["cameras"]:
         camera = CameraOut.model_validate(row).model_dump(mode="json")
         profile = row.get("profile")
         camera["profile"] = ({key: profile[key] for key in (
-            "workplace_id", "workplace_name", "workplace_active", "zone",
+            "workplace_id", "workplace_name", "workplace_active",
             "ai_enabled", "ai_fps", "time_tracking", "revision",
         )} if profile is not None else None)
         attendance = row.get("attendance")
@@ -411,10 +405,10 @@ def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[Came
             if prior is not None:
                 if prior.operation == "camera.batch":
                     if digest is not None and prior.payload_sha256 == digest:
-                        return prior.result, [], True
+                        return _batch_result(prior.result), [], True
                     # A pre-T3 live-only batch serialized the removed optional field as null.
                     if prior.payload_sha256 == _camera_batch_digest(dict(canonical, archive=None)):
-                        return _legacy_batch_result(prior.result), [], True
+                        return _batch_result(prior.result), [], True
                 raise HTTPException(409, "Этот request_id уже использован с другими данными")
             if digest is None:
                 raise HTTPException(422, "Устаревший формат допустим только для повтора сохранённого запроса")
@@ -451,9 +445,9 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
             current = writer.get(Camera, camera_id)
             if current is None:
                 raise HTTPException(404, "Camera not found")
-            config = writer.get(AttendanceCamera, camera_id)
-            if config is None:
-                raise HTTPException(503, "Attendance configuration unavailable")
+            profile = writer.get(CameraProfile, camera_id)
+            if profile is None:
+                raise HTTPException(503, "Camera profile unavailable")
             changes = data.model_dump(exclude_unset=True)
             if (not data.password and changes.keys() & {"nvr_host", "rtsp_port", "username"}
                     and not rtsp_authority_matches(
@@ -468,10 +462,10 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
                     setattr(current, field, value)
                     changed.add(field)
             if changed & CONNECTION_FIELDS:
-                config.source_revision += 1
+                profile.source_revision += 1
             writer.flush()
             snapshot = CameraSource.from_camera(
-                current, source_revision=config.source_revision,
+                current, source_revision=profile.source_revision,
                 publication_sequence=next(_publication_sequences))
         db.expire_all()
         return snapshot, changed
@@ -490,45 +484,18 @@ def delete_camera(db: Session, camera: Camera | CameraSource, *, has_pending=Non
             # check inside the transaction, not around post-commit publication.
             if has_pending is not None and has_pending(camera_id):
                 raise HTTPException(409, "Camera has pending journal work; disable instead")
-            from app.database.models import RecordingSession, RecordingSegment
             current = writer.get(Camera, camera_id)
             if current is None:
                 raise HTTPException(status_code=404, detail="Camera not found")
-            config = writer.get(AttendanceCamera, camera_id)
-            # Old global events use a text JSON payload, not normalized FKs.
-            # Transition endpoints are still used to name historical cameras.
-            payload = case((func.json_valid(GlobalEvent.payload), GlobalEvent.payload), else_="{}")
             history = (
                 writer.query(PresenceSegment.id).filter_by(camera_id=camera_id).first()
                 or writer.query(HumanVisit.id).filter_by(camera_id=camera_id).first()
                 or writer.query(HumanJournalGap.id).filter_by(camera_id=camera_id).first()
                 or writer.query(RecordingSession.id).filter_by(camera_id=camera_id).first()
                 or writer.query(RecordingSegment.id).filter_by(camera_id=camera_id).first()
-                or writer.query(DoorCrossing.id).filter_by(camera_id=camera_id).first()
-                or writer.query(GlobalPerson.id).filter_by(last_camera_id=camera_id).first()
-                or writer.query(GlobalObservation.id).filter_by(camera_id=camera_id).first()
-                or writer.query(GlobalEvent.id).filter(or_(
-                    GlobalEvent.camera_id == camera_id,
-                    func.json_extract(payload, "$.from_camera") == camera_id,
-                    func.json_extract(payload, "$.to_camera") == camera_id,
-                    func.json_extract(payload, "$.last_camera") == camera_id,
-                )).first()
-                or (config is not None and config.role is not None)
             )
             if history:
                 raise HTTPException(status_code=409, detail="Camera has history; disable instead")
-            if config is not None:
-                writer.delete(config)
-                writer.flush()
-            profile = writer.get(CameraProfile, camera_id)
-            if profile is not None:
-                writer.delete(profile)
-                writer.flush()
-            # Legacy rows still restrict camera deletion until the T4 migration.
-            archive = writer.get(CameraArchive, camera_id)
-            if archive is not None:
-                writer.delete(archive)
-                writer.flush()
             writer.delete(current)
             deletion = CameraDeletion(camera_id, next(_publication_sequences))
         db.expire_all()

@@ -37,7 +37,6 @@ function renderControls() {
     }
     $('camera-workplace').replaceChildren(...options);
     $('camera-workplace').value = profile.workplace_id ?? '';
-    controls.querySelectorAll('[name="camera-zone"]').forEach(input => { input.checked = input.value === profile.zone; });
     $('camera-ai-enabled').checked = profile.ai_enabled;
     $('camera-time-tracking').checked = profile.time_tracking;
     $('camera-ai-fps').value = profile.ai_fps ?? '';
@@ -48,7 +47,6 @@ function renderControls() {
   $('camera-time-tracking').disabled = false;
   $('camera-ai-fps').disabled = false;
   $('camera-profile-save').disabled = false;
-  controls.querySelectorAll('[name="camera-zone"]').forEach(input => { input.disabled = false; });
 }
 function showCamera(cam) {
   camera = cam;
@@ -128,7 +126,6 @@ $('camera-profile-form').addEventListener('submit', async event => {
   const payload = {
     expected_revision: profileRevision,
     workplace_id: $('camera-workplace').value ? Number($('camera-workplace').value) : null,
-    zone: controls.querySelector('[name="camera-zone"]:checked').value,
     ai_enabled: $('camera-ai-enabled').checked,
     time_tracking: $('camera-time-tracking').checked,
     ai_fps: $('camera-ai-fps').value === '' ? null : Number($('camera-ai-fps').value),

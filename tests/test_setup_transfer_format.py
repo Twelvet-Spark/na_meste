@@ -125,7 +125,7 @@ def roundtrip_preserves_setup_and_hides_credentials():
     assert result.workplaces[0].active is False
     assert result.employees[0].first_name is None
     assert result.counts().model_dump() == {"cameras": 1, "workplaces": 1, "employees": 1, "faces": 1,
-                                            "assignments": 1, "scenes": 1, "profiles": 1}
+                                            "assignments": 1, "camera_groups": 0, "recording_intervals": 0, "profiles": 1}
 
 
 @test
@@ -154,7 +154,7 @@ def schema_model_and_unknown_fields_fail_closed():
 
 
 @test
-def malformed_links_geometry_and_fields_are_rejected():
+def malformed_links_and_fields_are_rejected():
     mutations = [
         lambda d: d["employees"].append(copy.deepcopy(d["employees"][0])),
         lambda d: d["faces"][0].update(employee_id=999),
@@ -162,12 +162,8 @@ def malformed_links_geometry_and_fields_are_rejected():
         lambda d: d["workplaces"].append({"id": 10, "name": "МОСКВА", "active": True}),
         lambda d: d["cameras"][0].update(id=True),
         lambda d: d["cameras"][0].update(nvr_host="http://bad/path"),
-        lambda d: d["calibrations"][0].update(line_end=[0.201, 0.3]),
-        lambda d: d["calibrations"][0].update(inside_point=[0.5, 0.301]),
-        lambda d: d["calibrations"][0].update(line_start=[float("nan"), 0]),
+        lambda d: d["cameras"][0].update(rtsp_port=float("nan")),
         lambda d: d["cameras"][0].update(channel=65),
-        lambda d: d["archives"][0].update(utc_offset_minutes=841),
-        lambda d: d["calibrations"][0].update(reference_width=0),
         lambda d: d["employees"][0].update(created_at="not-a-date"),
     ]
     for mutation in mutations:
@@ -267,59 +263,10 @@ def provenance_is_paired_and_every_populated_sample_must_match():
 
 
 @test
-def scenes_accept_only_bounded_normalized_geometry_without_runtime_state():
-    mutations = [
-        lambda g: g.update(version=1),
-        lambda g: g.update(version=True),
-        lambda g: g.update(snapshot_id="secret"),
-        lambda g: g.update(floor=[[0., 0.], [1., 0.]]),
-        lambda g: g.update(floor=[[0., 0.], [1.1, 0.], [0., 1.]]),
-        lambda g: g.update(floor=[[0., 0.], [float("inf"), 0.], [0., 1.]]),
-        lambda g: g.update(floor=[[0., 0.], [1., 0.], [0., 1.]] * 43),
-        lambda g: g.update(objects=[{"id": "bad", "label": "Стол", "polygon": [[0., 0.], [1., 0.], [0., 1.]]}]),
-        lambda g: g.update(objects=[{"id": "00000000-0000-4000-8000-000000000001", "label": "x" * 81,
-                                    "polygon": [[0., 0.], [1., 0.], [0., 1.]]}]),
-        lambda g: g.update(objects=[{"id": f"00000000-0000-4000-8000-{i:012d}", "label": "Стол",
-                                    "polygon": [[0., 0.], [1., 0.], [0., 1.]]} for i in range(33)]),
-        lambda g: g.update(metric={"corners": [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
-                                   "width_m": 0, "depth_m": 3.}),
-        lambda g: g.update(metric={"corners": [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
-                                   "width_m": 1000.01, "depth_m": 3.}),
-        lambda g: g.update(floor=None, metric={"corners": [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
-                                               "width_m": 4., "depth_m": 3.}),
-    ]
-    for mutation in mutations:
-        data = document()
-        mutation(data["scenes"][0]["geometry"])
-        refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = document()
-    obj = {"id": "00000000-0000-4000-8000-000000000001", "label": "Стол",
-           "polygon": [[0., 0.], [1., 0.], [0., 1.]]}
-    data["scenes"][0]["geometry"]["objects"] = [obj, obj]
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = document()
-    data["scenes"][0]["source_revision"] = 42
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = document()
-    data["scenes"][0]["camera_id"] = 999
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = document()
-    data["scenes"].append(copy.deepcopy(data["scenes"][0]))
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-
-
-@test
 def v2_documents_keep_their_contract_and_have_no_profiles():
     data = v2_document()
     restored = parse(data)
     assert restored.transfer_version == 2 and restored.counts().profiles == 0
-    assert restored.scenes[0].geometry.version == 1
-    data["scenes"][0]["geometry"]["version"] = 2
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = v2_document()
-    data["calibrations"][0]["role"] = "BOTH"
-    refused(lambda: parse(data), "TRANSFER_INVALID")
-    data = v2_document()
     data["profiles"] = []
     refused(lambda: parse(data), "TRANSFER_INVALID")
 
@@ -368,11 +315,11 @@ def v5_setup_roundtrip_keeps_v4_import_and_excludes_correction_history():
 
 
 @test
-def v6_is_current_and_historical_v1_to_v5_still_validate():
+def historical_v1_to_v6_still_validate():
     old = document()
     current = {**old, "transfer_version": 6, "operator_schema_version": 8}
     restored = transfer.decode_transfer(transfer.encode_transfer(parse(current), PASSWORD), PASSWORD)
-    assert isinstance(restored, transfer.SetupDocument) and restored.transfer_version == 6
+    assert isinstance(restored, transfer.SetupDocumentV6) and restored.transfer_version == 6
     assert restored.operator_schema_version == 8 and restored.attendance_schema_version == 3
     assert restored.faces == parse(old).faces
     for version, operator in ((6, 7), (5, 8), (6, 6)):
@@ -387,20 +334,9 @@ def v6_is_current_and_historical_v1_to_v5_still_validate():
 
 
 @test
-def doors_profiles_and_gate_frames_are_validated():
+def retained_profiles_are_validated():
     mutations = [
-        lambda d: d["calibrations"][0].update(door_top=[[0.2, 0.5], [0.8, 0.1]]),
-        lambda d: d["calibrations"][0].update(door_top=[[0.2, 0.1]]),
-        lambda d: d["calibrations"][0].update(door_kind="GATE"),
-        lambda d: d["calibrations"][0].update(door_kind=None),
-        lambda d: d["calibrations"][0].update(role="NEITHER"),
-        lambda d: d["scenes"][0]["geometry"]["doors"][0].update(quad=[[0.4, 0.8], [0.6, 0.8], [0.6, 0.9], [0.4, 0.2]]),
-        lambda d: d["scenes"][0]["geometry"]["doors"][0].update(kind="GATE"),
-        lambda d: d["scenes"][0]["geometry"]["doors"].extend(
-            [dict(d["scenes"][0]["geometry"]["doors"][0], id=f"00000000-0000-4000-8000-{i:012d}") for i in range(8)]),
-        lambda d: d["scenes"][0]["geometry"].pop("doors"),
         lambda d: d["profiles"][0].update(workplace_id=999),
-        lambda d: d["profiles"][0].update(zone="OUTSIDE"),
         lambda d: d["profiles"][0].update(ai_fps=30.5),
         lambda d: d["profiles"][0].update(ai_fps=0),
         lambda d: d["profiles"][0].update(camera_id=999),
@@ -414,6 +350,38 @@ def doors_profiles_and_gate_frames_are_validated():
     data = document()
     data["profiles"][0].update(workplace_id=None, ai_fps=None)
     assert parse(data).profiles[0].ai_fps is None
+
+
+@test
+def v7_rejects_invalid_schedule_group_links_and_retired_fields():
+    data = document()
+    data.update(transfer_version=7, operator_schema_version=9, attendance_schema_version=4,
+                camera_groups=[{"id": 8, "name": "Камера Ё", "sort_order": 0,
+                                "created_at": data["exported_at"], "updated_at": data["exported_at"]}],
+                recording_intervals=[{"camera_id": 7, "weekday": 0, "start_minute": 0, "end_minute": 60},
+                                     {"camera_id": 7, "weekday": 0, "start_minute": 60, "end_minute": 1440}])
+    for key in ("archives", "calibrations", "scenes"):
+        del data[key]
+    del data["profiles"][0]["zone"]
+    data["profiles"][0].update(group_id=8, continuous_recording=False, hidden=False)
+    assert parse(data).recording_intervals[1].end_minute == 1440
+    for mutation in (
+        lambda d: d["camera_groups"].append({**d["camera_groups"][0], "id": 9, "name": "КАМЕРА ё"}),
+        lambda d: d["camera_groups"][0].update(name="я" * 81),
+        lambda d: d["profiles"][0].update(group_id=99),
+        lambda d: d["profiles"][0].update(hidden=1),
+        lambda d: d["profiles"][0].update(zone="ENTRANCE"),
+        lambda d: d.update(scenes=[]),
+        lambda d: d["recording_intervals"][1].update(start_minute=59),
+        lambda d: d["recording_intervals"][1].update(start_minute=60, end_minute=60),
+        lambda d: d["recording_intervals"][1].update(start_minute=1380, end_minute=60),
+        lambda d: d["recording_intervals"][1].update(weekday=7),
+        lambda d: d["recording_intervals"][1].update(weekday=True),
+        lambda d: d["recording_intervals"][1].update(camera_id=99),
+    ):
+        invalid = copy.deepcopy(data)
+        mutation(invalid)
+        refuses(invalid, "TRANSFER_INVALID")
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 from app.api import cameras
 from app.database.database import get_db, immediate_session
 from app.database.models import (
-    AttendanceCamera, Camera, CameraArchive, Employee, PresenceSegment,
+    Camera, CameraProfile, Employee, PresenceSegment,
 )
 from app.rtsp.dahua import build_rtsp_url, mask_url
 from operator_test_support import Client
@@ -66,9 +66,9 @@ class Publications:
     def start(self, source):
         with Session(self.engine) as db:
             camera = db.get(Camera, source.id)
-            calibration = db.get(AttendanceCamera, source.id)
-            assert camera is not None and calibration is not None, "Readers must start only after commit"
-            assert (camera.password, camera.channel, calibration.source_revision) == (
+            profile = db.get(CameraProfile, source.id)
+            assert camera is not None and profile is not None, "Readers must start only after commit"
+            assert (camera.password, camera.channel, profile.source_revision) == (
                 source.password, source.channel, source.source_revision)
             self.committed_counts.append(db.query(Camera).count())
         self.started.append(source)
@@ -492,8 +492,7 @@ def test_batch_creates_all_sources_atomically_before_ordered_publication():
         assert 0 < manager.started[0].publication_sequence < manager.started[1].publication_sequence
         assert all(source.source_revision == 1 for source in manager.started)
         with engine.connect() as db:
-            assert db.exec_driver_sql("SELECT count(*) FROM attendance_cameras").scalar_one() == 2
-            assert db.exec_driver_sql("SELECT count(*) FROM camera_archives").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT count(*) FROM camera_profiles").scalar_one() == 2
             requests = db.exec_driver_sql("SELECT id,operation,payload_sha256,result FROM operator_requests").all()
             assert len(requests) == 1 and requests[0][0] == value["request_id"]
             assert len(requests[0][2]) == 64 and PASSWORD not in str(requests[0])
@@ -535,7 +534,7 @@ def test_legacy_live_only_batch_retry_projects_saved_result_without_republishing
 
         legacy = {key: item for key, item in value.items() if key != "request_id"}
         stored = {"cameras": [dict(row, archive=None, password=PASSWORD) for row in original["cameras"]]}
-        stored["cameras"][0]["profile"] = dict(stored["cameras"][0]["profile"], password=PASSWORD)
+        stored["cameras"][0]["profile"] = dict(stored["cameras"][0]["profile"], zone="ENTRANCE", password=PASSWORD)
         stored["cameras"][0]["attendance"] = dict(stored["cameras"][0]["attendance"], password=PASSWORD)
         stored["password"] = PASSWORD
 
@@ -608,7 +607,7 @@ def test_full_recorder_batch_accepts_64_disabled_channels_without_starting_reade
         assert all(row["enabled"] is False for row in saved)
         assert manager.started == []
         with engine.connect() as db:
-            assert db.exec_driver_sql("SELECT count(*) FROM attendance_cameras").scalar_one() == 64
+            assert db.exec_driver_sql("SELECT count(*) FROM camera_profiles").scalar_one() == 64
         assert_private(result)
 
 
@@ -640,16 +639,12 @@ def test_batch_bounds_channels_and_injected_second_insert_failure_has_no_publica
 
 
 @test
-def test_camera_delete_cleans_up_legacy_settings_but_refuses_to_delete_history():
+def test_camera_delete_cascades_profile_but_refuses_to_delete_history():
     with api() as (client, engine, manager, _root):
         unused = create(client)
-        # Legacy configuration can still exist before the T4 schema migration.
-        with immediate_session(engine) as db:
-            db.add(CameraArchive(camera_id=unused["id"], http_scheme="https", http_port=8443,
-                                 utc_offset_minutes=180))
         client.json("DELETE", f"/api/cameras/{unused['id']}", status=204)
         with engine.connect() as db:
-            assert db.exec_driver_sql("SELECT count(*) FROM camera_archives").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT count(*) FROM camera_profiles").scalar_one() == 0
             assert db.exec_driver_sql("SELECT count(*) FROM cameras").scalar_one() == 0
         historical = create(client)
         with immediate_session(engine) as db:

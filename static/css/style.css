@@ -835,8 +835,7 @@ main > .panel + .panel { margin-top: 20px; }
 .camera-preview img { width: 100%; height: 100%; object-fit: contain; }
 .camera-preview .bbox-label { width: max-content; white-space: nowrap; font-size: 10px; line-height: 1.3; padding: 2px 4px; border-radius: 3px; }
 .camera-preview .bbox-label > span { display: block; overflow: hidden; text-overflow: ellipsis; }
-.camera-zone { margin-block: 24px 32px; }
-.camera-zone h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; font-size: 20px; font-weight: 500; }
+.camera-workspace #camera-grid { margin-block-start: 24px; }
 .cam-card-selection { display: flex; align-items: center; gap: 8px; align-self: start; min-height: 32px; color: var(--md-on-surface-variant); font-size: 13px; cursor: pointer; }
 .cam-card-selection input { width: 20px; height: 20px; margin: 0; accent-color: var(--md-primary); }
 .camera-workspace .cam-card.is-selected { border-color: var(--md-primary); background: var(--md-surface-container); }

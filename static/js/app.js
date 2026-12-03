@@ -4,6 +4,7 @@
   const ui = window.OperatorUI;
   const $ = (id) => document.getElementById(id);
   const tablist = $('camera-tabs');
+  const grid = $('camera-grid');
   const store = $('camera-card-store');
   const bulk = $('camera-bulk');
   const summary = document.getElementById('summary');
@@ -75,12 +76,7 @@
       card.workplace.hidden = name !== 'all';
       if (!wanted.has(id) && card.element.parentNode !== store) store.append(card.element);
     }
-    for (const [zone, key] of [['ENTRANCE', 'entrances'], ['INTERIOR', 'interior']]) {
-      const items = visible.filter((camera) => camera.profile.zone === zone);
-      $(`camera-${key}`).hidden = items.length === 0;
-      $(`camera-${key}-count`).textContent = `(${items.length})`;
-      items.forEach((camera, index) => placeNode($(`camera-${key}-grid`), cards.get(camera.id).element, index));
-    }
+    visible.forEach((camera, index) => placeNode(grid, cards.get(camera.id).element, index));
     $('camera-tab-empty').hidden = !cameras.length || visible.length > 0;
   }
   function renderWorkplaces() {
@@ -132,8 +128,8 @@
     const people = node('p', 'cam-meta');
     const recording = node('span', 'p-badge');
     const badges = node('div', 'cam-card-badges');
-    const zone = node('span', 'p-badge'), ai = node('span', 'p-badge'), timeTracking = node('span', 'p-badge', 'Учёт времени');
-    badges.append(zone, ai, timeTracking);
+    const ai = node('span', 'p-badge'), timeTracking = node('span', 'p-badge', 'Учёт времени');
+    badges.append(ai, timeTracking);
     const workplace = node('p', 'cam-meta muted');
     const result = node('p', 'cam-card-result'); result.hidden = true; result.setAttribute('role', 'status');
     const actions = node('div', 'cam-card-actions');
@@ -142,7 +138,7 @@
     const remove = node('button', 'btn danger', 'Удалить'); remove.type = 'button';
     const reconnect = node('button', 'btn ghost', 'Переподключить'); reconnect.type = 'button';
     const card = { element, title, status, meta, people, recording, image, unavailable, selection, boxes,
-      zone, ai, timeTracking, workplace, reconnect, result, camera, previewAt: 0, busy: false,
+      ai, timeTracking, workplace, reconnect, result, camera, previewAt: 0, busy: false,
       previewAbort: null, imageUrl: null };
     reconnect.addEventListener('click', async () => {
       if (card.busy) return;
@@ -169,7 +165,6 @@
   function updateCard(card, camera) {
     card.camera = camera; card.title.textContent = camera.name;
     card.selection.setAttribute('aria-label', `Выбрать ${camera.name}`);
-    card.zone.textContent = camera.profile.zone === 'ENTRANCE' ? 'Вход' : 'Внутренняя';
     card.ai.textContent = !camera.profile.ai_enabled ? 'AI выкл'
       : camera.profile.ai_fps == null ? 'AI' : `AI ${camera.profile.ai_fps.toLocaleString('ru-RU')} к/с`;
     card.timeTracking.hidden = !camera.profile.time_tracking;

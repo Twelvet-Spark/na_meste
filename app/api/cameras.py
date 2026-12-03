@@ -29,7 +29,7 @@ from fastapi.routing import APIRoute
 
 from app.config import settings
 from app.database.database import get_db, publication_guard
-from app.database.models import AttendanceCamera, AttendanceRuntime, CameraProfile
+from app.database.models import AttendanceRuntime, CameraProfile
 from app.rtsp.manager import ReaderManager
 from app.rtsp.jpeg_cache import JPEG_QUALITY
 from app.rtsp.reader import CameraStatus, FramePacket, RTSPReader
@@ -290,8 +290,7 @@ class BulkCameraAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     camera_ids: list[StrictInt] = Field(min_length=1, max_length=200)
-    action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "SET_ENTRANCE", "SET_INTERIOR", "AI_ON", "AI_OFF",
-                    "TIME_ON", "TIME_OFF"]
+    action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF"]
     workplace_id: StrictInt | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -304,7 +303,6 @@ class BulkCameraAction(BaseModel):
 
 
 _BULK_PROFILE_CHANGES = {
-    "SET_ENTRANCE": {"zone": "ENTRANCE"}, "SET_INTERIOR": {"zone": "INTERIOR"},
     "AI_ON": {"ai_enabled": True}, "AI_OFF": {"ai_enabled": False},
     "TIME_ON": {"time_tracking": True}, "TIME_OFF": {"time_tracking": False},
 }

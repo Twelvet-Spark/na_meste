@@ -26,7 +26,7 @@ from app.ai.worker import AIWorker, DetectionState
 from app.api import cameras as api
 from app.config import settings
 from app.database.attendance_schema import initialize_attendance_schema
-from app.database.models import AttendanceCamera, Camera, CameraProfile
+from app.database.models import Camera, CameraProfile
 from app.rtsp.jpeg_cache import JPEGCache
 from app.rtsp.reader import CameraStatus, ConnectionLost, FrameBuffer, RTSPReader
 from app.services.presence_recorder import PresenceRecorder
@@ -66,8 +66,7 @@ def database():
                 db.add(Camera(id=1, name="Door", nvr_host="unused", username="u",
                               password="p", channel=1))
                 db.commit()
-                db.add_all([AttendanceCamera(camera_id=1),
-                            CameraProfile(camera_id=1, zone="INTERIOR", ai_enabled=True, time_tracking=False, revision=0)])
+                db.add(CameraProfile(camera_id=1, ai_enabled=True, time_tracking=False, revision=0))
                 db.commit()
                 yield db
         finally:
@@ -333,7 +332,7 @@ def test_tracker_receives_each_packets_receipt_monotonic_not_loop_time():
 def test_source_revision_change_resets_even_if_stream_uuid_did_not_change():
     def change(index, db):
         if index == 1:
-            db.get(AttendanceCamera, 1).source_revision = 2
+            db.get(CameraProfile, 1).source_revision = 2
             db.commit()
 
     _service, _state, outcomes = run_worker([

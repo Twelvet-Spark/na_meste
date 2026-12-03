@@ -33,7 +33,7 @@ from app.api.debug import router as debug_router
 from app.api.setup_transfer import router as setup_transfer_router
 from app.config import BASE_DIR, settings
 from app.database.database import SessionLocal, engine, init_db
-from app.database.models import AttendanceCamera, Camera
+from app.database.models import Camera, CameraProfile
 from app.rtsp.manager import ReaderManager
 from app.rtsp.source import CameraSource
 from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
@@ -177,8 +177,8 @@ async def lifespan(app: FastAPI):
     with SessionLocal() as session:
         saved_sources = [
             CameraSource.from_camera(camera, source_revision=source_revision)
-            for camera, source_revision in session.query(Camera, AttendanceCamera.source_revision).join(
-                AttendanceCamera, AttendanceCamera.camera_id == Camera.id,
+            for camera, source_revision in session.query(Camera, CameraProfile.source_revision).join(
+                CameraProfile, CameraProfile.camera_id == Camera.id,
             ).filter(Camera.enabled.is_(True)).all()
         ]
     for camera in saved_sources:

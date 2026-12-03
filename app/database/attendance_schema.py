@@ -1,9 +1,8 @@
-"""Versioned SQLite attendance installation, upgraded one frozen version at a time.
+"""Versioned SQLite attendance installation with frozen predecessor checks.
 
 Preflight never repairs a partial/unknown installation. Explicit BEGIN IMMEDIATE
 makes SQLite DDL and the committed version marker one indivisible transaction.
 """
-import json
 import logging
 import re
 import sqlite3
@@ -11,29 +10,17 @@ from contextlib import closing
 from pathlib import Path
 
 from sqlalchemy import Engine
-from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.config import BASE_DIR
-from app.database.database import Base
-from app.scene_geometry import extruded_door_top
+from app.database.database import Base, register_sqlite_collations
 from app.database import attendance_schema_frozen as frozen
 from app.database import models  # register all original and attendance tables
 from app.time_utils import utcnow
 
 logger = logging.getLogger("app.database.attendance")
 BACKUP_DIR = BASE_DIR / "data" / "backups"
-SCHEMA_VERSION = 3
-_ATTENDANCE_TABLES = frozenset({
-    "attendance_cameras", "attendance_runtime", "attendance_presence_segments",
-    "attendance_door_crossings", "attendance_manual_intervals", "attendance_exclusions",
-})
-# Every attendance table any released version created, for recognising an installation.
-_KNOWN_TABLES = _ATTENDANCE_TABLES | frozenset(frozen.V1_TABLES) | {"work_sessions"}
-# Tables the version 2 -> 3 upgrade deletes together with their history, in dependency order.
-_V3_DROPPED_TABLES = (
-    "attendance_evidence", "attendance_employee_references", "attendance_decisions", "work_sessions",
-    "attendance_events", "attendance_requests", "attendance_coverage_gaps",
-)
+SCHEMA_VERSION = 4
+_KNOWN_TABLES = frozenset(frozen.V1_TABLES) | frozenset(frozen.V3_TABLES) | {"work_sessions"}
 _ROLE_TRIGGER = """CREATE TRIGGER attendance_camera_role_retained
 BEFORE UPDATE OF role ON attendance_cameras
 WHEN OLD.role IS NOT NULL AND NEW.role IS NULL
@@ -59,26 +46,13 @@ def _sql_key(sql: str) -> tuple[str, ...]:
 
 def _catalog(connection) -> dict[str, tuple[str, str | None, str]]:
     rows = connection.exec_driver_sql(
-        "SELECT name, type, sql, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        "SELECT name, type, sql, tbl_name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
     ).all()
     return {name: (kind, sql, table) for name, kind, sql, table in rows}
 
 
-def _expected(version: int, dialect) -> tuple[dict[str, str], dict[str, str]]:
-    """DDL of every table and index an installation of `version` must hold (frozen for released versions)."""
-    if version == 1:
-        return frozen.V1_TABLES, frozen.V1_INDEXES
-    if version == 2:
-        return frozen.V2_TABLES, frozen.V2_INDEXES
-    tables = {name: str(CreateTable(Base.metadata.tables[name]).compile(dialect=dialect))
-              for name in _ATTENDANCE_TABLES}
-    indexes = {index.name: str(CreateIndex(index).compile(dialect=dialect))
-               for name in _ATTENDANCE_TABLES for index in Base.metadata.tables[name].indexes}
-    return tables, indexes
-
-
 def _preflight(connection) -> int:
-    """Return 0 when absent, else the version (1, 2 or 3) of a complete, recognized installation."""
+    """Return 0 when absent, else the version of a complete, recognized installation."""
     catalog = _catalog(connection)
     attendance_objects = {
         name for name, (_kind, _sql, table) in catalog.items()
@@ -94,11 +68,11 @@ def _preflight(connection) -> int:
         ).all()
     except Exception as exc:
         raise _refuse("missing or unreadable committed version") from exc
-    if len(versions) != 1 or versions[0][0] != 1 or versions[0][1] not in (1, 2, SCHEMA_VERSION):
+    if len(versions) != 1 or versions[0][0] != 1 or versions[0][1] not in frozen.SCHEMAS:
         raise _refuse(f"unknown or uncommitted version {versions!r}")
     version = versions[0][1]
 
-    tables, indexes = _expected(version, connection.dialect)
+    tables, indexes = frozen.SCHEMAS[version]
     expected_objects = set(tables) | set(indexes)
     for name, expected in {**tables, **indexes}.items():
         stored = catalog.get(name)
@@ -106,10 +80,11 @@ def _preflight(connection) -> int:
         if stored is None or stored[0] != kind or _sql_key(stored[1] or "") != _sql_key(expected):
             raise _refuse(f"{kind} {name} differs from version {version}"
                           + (" (columns/constraints/foreign keys)" if kind == "table" else ""))
-    expected_objects.add("attendance_camera_role_retained")
-    trigger = catalog.get("attendance_camera_role_retained")
-    if trigger is None or trigger[0] != "trigger" or _sql_key(trigger[1] or "") != _sql_key(_ROLE_TRIGGER):
-        raise _refuse(f"assigned-camera role protection differs from version {version}")
+    if version < 4:
+        expected_objects.add("attendance_camera_role_retained")
+        trigger = catalog.get("attendance_camera_role_retained")
+        if trigger is None or trigger[0] != "trigger" or _sql_key(trigger[1] or "") != _sql_key(_ROLE_TRIGGER):
+            raise _refuse(f"assigned-camera role protection differs from version {version}")
     if attendance_objects != expected_objects:
         raise _refuse(f"unexpected attendance schema objects {sorted(attendance_objects - expected_objects)!r}")
     return version
@@ -124,46 +99,22 @@ def _has_rows(connection) -> bool:
     return False
 
 
-def _upgrade_to_v3(connection, installed: int) -> None:
-    """Version 1/2 -> 3: drop all attendance history; keep cameras (with door frames) and the gallery revision."""
-    if installed == 1:
-        # Rebuild attendance_cameras: any number of ENTRY/EXIT/BOTH cameras, each with a door frame.
-        connection.exec_driver_sql("DROP TRIGGER attendance_camera_role_retained")
-        connection.exec_driver_sql("DROP INDEX uq_attendance_cameras_enabled_role")
-        connection.exec_driver_sql("ALTER TABLE attendance_cameras RENAME TO attendance_cameras_v1")
-        models.AttendanceCamera.__table__.create(connection)
-        rows = connection.exec_driver_sql(
-            "SELECT camera_id, role, enabled, revision, source_revision, line_start, line_end, inside_point, "
-            "reference_width, reference_height, updated_at FROM attendance_cameras_v1").all()
-        for (camera_id, role, enabled, revision, source_revision, line_start, line_end, inside_point,
-             reference_width, reference_height, updated_at) in rows:
-            door_kind = door_top = None
-            if line_start is not None and line_end is not None and reference_width and reference_height:
-                door_top = extruded_door_top(json.loads(line_start), json.loads(line_end),
-                                             reference_width, reference_height, "DOOR")
-                if door_top is None:
-                    # No room above the threshold: the operator must redraw this gate.
-                    enabled, line_start, line_end, inside_point = 0, None, None, None
-                    reference_width = reference_height = None
-                else:
-                    door_kind, door_top = "DOOR", json.dumps(door_top)
-            connection.exec_driver_sql(
-                "INSERT INTO attendance_cameras (camera_id, role, enabled, revision, source_revision, line_start, "
-                "line_end, inside_point, door_kind, door_top, reference_width, reference_height, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (camera_id, role, enabled, revision, source_revision, line_start, line_end, inside_point,
-                 door_kind, door_top, reference_width, reference_height, updated_at))
-        connection.exec_driver_sql("DROP TABLE attendance_cameras_v1")
-        connection.exec_driver_sql(_ROLE_TRIGGER)
-    for table in _V3_DROPPED_TABLES:
-        connection.exec_driver_sql(f"DROP TABLE {table}")
-    connection.exec_driver_sql("ALTER TABLE attendance_runtime RENAME TO attendance_runtime_old")
-    models.AttendanceRuntime.__table__.create(connection)
-    connection.exec_driver_sql(
-        "INSERT INTO attendance_runtime (id, schema_version, gallery_revision) "
-        "SELECT id, ?, gallery_revision FROM attendance_runtime_old", (SCHEMA_VERSION,))
-    connection.exec_driver_sql("DROP TABLE attendance_runtime_old")
-    connection.exec_driver_sql("DROP TABLE attendance_commissions")
+def _install_attendance(connection, installed: int) -> None:
+    gallery_revision = 0
+    if installed:
+        gallery_revision = connection.exec_driver_sql(
+            "SELECT gallery_revision FROM attendance_runtime WHERE id=1").scalar_one()
+        for table in reversed(frozen.SCHEMAS[installed][0]):
+            if table != "attendance_presence_segments":
+                connection.exec_driver_sql(f"DROP TABLE {table}")
+    if installed < 3:
+        connection.exec_driver_sql(frozen.V4_TABLES["attendance_presence_segments"])
+        for ddl in frozen.V4_INDEXES.values():
+            connection.exec_driver_sql(ddl)
+    connection.exec_driver_sql(frozen.V4_TABLES["attendance_runtime"])
+    connection.exec_driver_sql("INSERT INTO attendance_runtime (id, gallery_revision) VALUES (1, ?)",
+                               (gallery_revision,))
+    connection.exec_driver_sql("DROP TABLE IF EXISTS presence_sessions")
 
 
 def _backup(connection) -> Path:
@@ -186,6 +137,7 @@ def _backup(connection) -> Path:
         source_uri = Path(main_file).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(source_uri, uri=True, timeout=30)) as source:
             with closing(sqlite3.connect(backup_path, timeout=30)) as target:
+                register_sqlite_collations(target)
                 source.backup(target)
                 if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                     raise RuntimeError("backup integrity check failed")
@@ -197,53 +149,46 @@ def _backup(connection) -> Path:
     return backup_path
 
 
-def _seed(connection) -> None:
-    now = utcnow().isoformat(sep=" ")
-    connection.execute(models.AttendanceRuntime.__table__.insert().prefix_with("OR IGNORE"),
-                       {"id": 1, "schema_version": SCHEMA_VERSION, "gallery_revision": 0})
-    connection.exec_driver_sql(
-        "INSERT INTO attendance_cameras (camera_id, enabled, revision, source_revision, updated_at) "
-        "SELECT id, 0, 0, 1, ? FROM cameras "
-        "WHERE NOT EXISTS (SELECT 1 FROM attendance_cameras WHERE camera_id = cameras.id)",
-        (now,),
-    )
-
-
 def initialize_attendance_schema(engine: Engine) -> None:
     """Validate both schemas before installing either on one backed-up transaction."""
     if engine.dialect.name != "sqlite":
         raise RuntimeError("Attendance startup requires SQLite; other database dialects are unsupported")
     from app.database import operator_schema
     with engine.connect() as connection:
+        raw = connection.connection.driver_connection
+        foreign_keys = raw.execute("PRAGMA foreign_keys").fetchone()[0]
+        # DROP TABLE on a rebuilt parent must not cascade into retained children.
+        # SQLite requires the change before BEGIN; check all references before commit.
+        raw.execute("PRAGMA foreign_keys=OFF")
         try:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             attendance = _preflight(connection)
             operator_installed = operator_schema.preflight(connection)
-            if attendance != SCHEMA_VERSION or operator_installed != operator_schema.VERSION:
-                if _has_rows(connection):
-                    _backup(connection)
-                existing = _catalog(connection)
-                if "employees" not in existing:
-                    operator_schema.create_legacy_employees(connection)
-                excluded = operator_schema.TABLES | {"employees"}
-                for table in Base.metadata.sorted_tables:
-                    if table.name not in excluded and table.name not in existing:
-                        table.create(connection)
-                if attendance == 0:
-                    connection.exec_driver_sql(_ROLE_TRIGGER)
-                elif attendance in (1, 2):
-                    _upgrade_to_v3(connection, attendance)
-                if attendance != SCHEMA_VERSION:
-                    # The pre-attendance presence history is dropped with the rest of the old history.
-                    connection.exec_driver_sql("DROP TABLE IF EXISTS presence_sessions")
-                if operator_installed != operator_schema.VERSION:
-                    operator_schema.install(connection, operator_installed)
-            _seed(connection)
-            # A fresh install is validated too, before its version is committed.
-            if _preflight(connection) != SCHEMA_VERSION:
-                raise _refuse("installation did not reach the current version")
-            operator_schema.preflight(connection)
+            if (attendance == SCHEMA_VERSION) != (operator_installed == operator_schema.VERSION):
+                raise _refuse("inconsistent attendance and operator versions")
+            if attendance == SCHEMA_VERSION:
+                connection.commit()
+                return
+            if _has_rows(connection):
+                _backup(connection)
+            existing = _catalog(connection)
+            if "employees" not in existing:
+                operator_schema.create_legacy_employees(connection)
+            excluded = operator_schema.TABLES | frozen.V4_TABLES.keys() | {"employees"}
+            for table in Base.metadata.sorted_tables:
+                if table.name not in excluded and table.name not in existing:
+                    table.create(connection)
+            operator_schema.install(connection, operator_installed, attendance_installed=bool(attendance))
+            _install_attendance(connection, attendance)
+            if (_preflight(connection) != SCHEMA_VERSION
+                    or operator_schema.preflight(connection) != operator_schema.VERSION):
+                raise _refuse("installation did not reach the current versions")
+            violation = connection.exec_driver_sql("PRAGMA foreign_key_check").first()
+            if violation is not None:
+                raise _refuse(f"migration would leave a foreign key violation in {violation[0]}")
             connection.commit()
         except BaseException:
             connection.rollback()
             raise
+        finally:
+            raw.execute(f"PRAGMA foreign_keys={foreign_keys}")

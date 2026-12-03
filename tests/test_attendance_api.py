@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.api import attendance
 from app.database.database import get_db
-from app.database.models import DoorCrossing, ManualPresenceInterval, PresenceExclusion, PresenceSegment
+from app.database.models import PresenceSegment
 from app.services.presence_recorder import PresenceRecorder
 from operator_test_support import Client
 from test_presence_recorder import database
@@ -158,24 +157,12 @@ def csv_export_has_bom_header_and_rows():
 
 
 @test
-def timeline_shows_one_bridged_session_and_ignores_retired_history():
+def timeline_shows_one_bridged_session_with_face_sightings_only():
     with api() as (client, engine):
         seed(engine, 1, 1, local(9), local(11, 40))
         seed(engine, 1, 2, local(12), local(15))
         seed(engine, 1, 1, local(15), local(16), face=False)
         seed(engine, 2, 1, local(9), local(10), face=False)
-        with Session(engine) as db:
-            db.add_all([
-                DoorCrossing(source_key="old-exit", camera_id=1, employee_id=1,
-                             direction="EXIT", occurred_at=local(11, 40)),
-                DoorCrossing(source_key="old-entry", camera_id=1, employee_id=1,
-                             direction="ENTRY", occurred_at=local(12)),
-                ManualPresenceInterval(request_id=str(uuid4()), employee_id=1, actor="Test",
-                                       reason="Legacy", started_at=local(8), ended_at=local(9)),
-                PresenceExclusion(request_id=str(uuid4()), employee_id=1, actor="Test",
-                                  reason="Legacy", started_at=local(13), ended_at=local(14)),
-            ])
-            db.commit()
         line = get(client, "/api/attendance/timeline?employee_id=1&date=2026-03-10")
         assert line["worked_ms"] == 21600000 and line["method"] == "FINAL"
         assert line["sessions"] == [{"started_at": "2026-03-10T09:00:00+05:00",

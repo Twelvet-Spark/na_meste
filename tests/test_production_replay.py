@@ -144,7 +144,7 @@ class ProductionReplayTests(unittest.TestCase):
         from app.ai.recognition_service import RecognitionService
         from app.ai.worker import AIWorker, DetectionState
         from app.database.database import engine, init_db, SessionLocal
-        from app.database.models import DoorCrossing, HumanVisit, PresenceSegment
+        from app.database.models import HumanVisit, PresenceSegment
         from app.services.presence_recorder import PresenceRecorder
         from app.services.human_journal import HumanJournal
 
@@ -221,7 +221,7 @@ class ProductionReplayTests(unittest.TestCase):
                 self.assertEqual(len(visits), 4)
                 self.assertTrue(all(visit.employee_id is None and visit.status == "CLOSED" for visit in visits))
                 presence.flush()
-                self.assertEqual((db.query(PresenceSegment).count(), db.query(DoorCrossing).count()), (0, 0),
+                self.assertEqual(db.query(PresenceSegment).count(), 0,
                                  "Unidentified people must never become work time")
             with closing(sqlite3.connect(engine.url.database)) as db:
                 integrity = runner.journal_integrity(db, accounting.expected)

@@ -1,4 +1,4 @@
-"""Frozen additive operator schemas; attendance's writer owns commit/backup.
+"""Frozen operator schemas; attendance's writer owns commit/backup.
 
 Validate each committed predecessor against its own DDL before upgrading.
 Recording metadata is installed explicitly by version 3, never via create_all.
@@ -6,7 +6,7 @@ Recording metadata is installed explicitly by version 3, never via create_all.
 from app.operator_settings import legacy_ai_camera_ids
 from app.time_utils import utcnow
 
-VERSION = 8
+VERSION = 9
 LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
     id INTEGER NOT NULL,
     name VARCHAR(150) NOT NULL,
@@ -351,11 +351,86 @@ V8_INDEXES = {
     "ix_recognition_feedback_visit_created": "CREATE INDEX ix_recognition_feedback_visit_created ON recognition_feedback (visit_id, created_at, id)",
     "ix_recognition_examples_model": "CREATE INDEX ix_recognition_examples_model ON recognition_examples (modality, model_id, feedback_id)",
 }
-INDEXES = {1: {}, 2: {}, 3: V3_INDEXES, 4: V4_INDEXES, 5: V5_INDEXES, 6: V6_INDEXES, 7: V7_INDEXES}
-INDEXES[8] = V8_INDEXES
+_V9_REMOVED = ("recognition_examples", "recognition_feedback", "human_visit_photo_metadata",
+               "operator_learning_runtime", "human_visit_identity_revisions", "camera_scenes", "camera_archives")
+_LEGACY_GLOBAL = ("global_events", "global_observations", "global_persons")
+_VISIT_COLUMNS = ("id, camera_id, tracking_generation, track_id, source_revision, stream_id, started_at, "
+                  "last_seen_at, ended_at, end_reason, status, employee_id, identity_state, last_bbox, "
+                  "max_person_score, snapshot, face_thumbnail, face_quality, image_expires_at, images_purged_at")
+_V9_VISITS = (V4_TABLES["human_visits"]
+              .replace("CREATE TABLE human_visits", 'CREATE TABLE "human_visits"')
+              .replace("        global_id INTEGER,\n", "")
+              .replace(",\n        FOREIGN KEY(global_id) REFERENCES global_persons (id) ON DELETE SET NULL", ""))
+_V9_PROFILES = """CREATE TABLE "camera_profiles" (
+    camera_id INTEGER NOT NULL PRIMARY KEY,
+    workplace_id INTEGER,
+    ai_enabled BOOLEAN NOT NULL CHECK (ai_enabled IN (0,1)),
+    ai_fps FLOAT CHECK (ai_fps IS NULL OR (ai_fps > 0 AND ai_fps <= 30)),
+    time_tracking BOOLEAN NOT NULL CHECK (time_tracking IN (0,1) AND (time_tracking = 0 OR ai_enabled = 1)),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    updated_at DATETIME NOT NULL,
+    source_revision INTEGER NOT NULL DEFAULT 1 CHECK (typeof(source_revision) = 'integer' AND source_revision >= 1),
+    group_id INTEGER,
+    hidden BOOLEAN NOT NULL DEFAULT 0 CHECK (hidden IN (0,1)),
+    continuous_recording BOOLEAN NOT NULL DEFAULT 0 CHECK (continuous_recording IN (0,1)),
+    FOREIGN KEY(camera_id) REFERENCES cameras (id) ON DELETE CASCADE,
+    FOREIGN KEY(workplace_id) REFERENCES workplaces (id) ON DELETE RESTRICT,
+    FOREIGN KEY(group_id) REFERENCES camera_groups (id) ON DELETE SET NULL
+)"""
+_GROUP_NAME_CHECK = _audit("name", 80)
+_INTERVAL_DAY_CHECK = "typeof(weekday) = 'integer' AND weekday BETWEEN 0 AND 6"
+_INTERVAL_TIME_CHECK = ("typeof(start_minute) = 'integer' AND typeof(end_minute) = 'integer' "
+                        "AND 0 <= start_minute AND start_minute < end_minute AND end_minute <= 1440")
+V9_TABLES = {
+    **{name: ddl for name, ddl in V8_TABLES.items() if name not in _V9_REMOVED
+       and name not in ("camera_profiles", "human_visits")},
+    "camera_groups": f"""CREATE TABLE camera_groups (
+        id INTEGER NOT NULL PRIMARY KEY,
+        name VARCHAR(80) COLLATE UNICODE_NOCASE NOT NULL UNIQUE CHECK ({_GROUP_NAME_CHECK}),
+        sort_order INTEGER NOT NULL DEFAULT 0 CHECK (typeof(sort_order) = 'integer'),
+        created_at DATETIME NOT NULL,
+        updated_at DATETIME NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0)
+    )""",
+    "camera_profiles": _V9_PROFILES,
+    "human_visits": _V9_VISITS,
+    "camera_recording_intervals": f"""CREATE TABLE camera_recording_intervals (
+        camera_id INTEGER NOT NULL,
+        weekday INTEGER NOT NULL CHECK ({_INTERVAL_DAY_CHECK}),
+        start_minute INTEGER NOT NULL,
+        end_minute INTEGER NOT NULL,
+        CHECK ({_INTERVAL_TIME_CHECK}),
+        PRIMARY KEY (camera_id, weekday, start_minute),
+        FOREIGN KEY(camera_id) REFERENCES camera_profiles (camera_id) ON DELETE CASCADE
+    )""",
+}
+V9_INDEXES = {
+    **V6_INDEXES,
+    "ix_camera_profiles_group": "CREATE INDEX ix_camera_profiles_group ON camera_profiles (group_id)",
+}
+V9_TRIGGERS = {
+    f"camera_recording_intervals_no_overlap_{action.lower()}": f"""CREATE TRIGGER camera_recording_intervals_no_overlap_{action.lower()}
+    BEFORE {action} ON camera_recording_intervals
+    WHEN EXISTS (
+        SELECT 1 FROM camera_recording_intervals AS scheduled
+        WHERE scheduled.camera_id = NEW.camera_id AND scheduled.weekday = NEW.weekday
+          AND scheduled.start_minute < NEW.end_minute AND NEW.start_minute < scheduled.end_minute
+          {exclude_old}
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'Overlapping camera recording intervals');
+    END"""
+    for action, exclude_old in (
+        ("INSERT", ""),
+        ("UPDATE", "AND (scheduled.camera_id, scheduled.weekday, scheduled.start_minute) "
+                   "!= (OLD.camera_id, OLD.weekday, OLD.start_minute)"),
+    )
+}
+INDEXES = {1: {}, 2: {}, 3: V3_INDEXES, 4: V4_INDEXES, 5: V5_INDEXES, 6: V6_INDEXES, 7: V7_INDEXES,
+           8: V8_INDEXES, 9: V9_INDEXES}
 SCHEMAS = {1: V1_TABLES, 2: V2_TABLES, 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES, 6: V6_TABLES, 7: V7_TABLES,
-           8: V8_TABLES}
-TABLES = frozenset(V8_TABLES)
+           8: V8_TABLES, 9: V9_TABLES}
+TABLES = frozenset(V8_TABLES.keys() | V9_TABLES.keys())
 
 
 def _refuse(detail):
@@ -381,7 +456,10 @@ def preflight(connection):
         installed = versions[0][1]
         expected_tables = SCHEMAS[installed]
         expected_indexes = INDEXES[installed]
-        if owned != set(expected_tables) | set(expected_indexes):
+        expected_triggers = V9_TRIGGERS if installed == 9 else {}
+        if installed == 9 and any(table in _LEGACY_GLOBAL for _, _, table in catalog.values()):
+            raise _refuse("unexpected retired global tracking objects")
+        if owned != set(expected_tables) | set(expected_indexes) | set(expected_triggers):
             raise _refuse("partial or unexpected operator objects")
         for name, expected in expected_tables.items():
             stored = catalog.get(name)
@@ -391,6 +469,10 @@ def preflight(connection):
             stored = catalog.get(name)
             if stored is None or stored[0] != "index" or _sql_key(stored[1] or "") != _sql_key(expected):
                 raise _refuse(f"index {name} differs from committed version {installed}")
+        for name, expected in expected_triggers.items():
+            stored = catalog.get(name)
+            if stored is None or stored[0] != "trigger" or _sql_key(stored[1] or "") != _sql_key(expected):
+                raise _refuse(f"trigger {name} differs from committed version {installed}")
     employee = catalog.get("employees")
     if employee is None:
         if installed:
@@ -412,15 +494,7 @@ def create_legacy_employees(connection):
     connection.exec_driver_sql(EMPLOYEE_INDEX)
 
 
-def install(connection, installed=0):
-    if installed == 0:
-        for addition in EMPLOYEE_ADDITIONS:
-            connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
-        for ddl in V1_TABLES.values():
-            connection.exec_driver_sql(ddl)
-        connection.exec_driver_sql(
-            "INSERT INTO operator_schema (id,version,updated_at) VALUES (1,1,?)", (utcnow().isoformat(sep=" "),))
-        installed = 1
+def _install_through_v8(connection, installed):
     if installed == 1:
         connection.exec_driver_sql(V2_TABLES["camera_archives"])
         connection.exec_driver_sql(
@@ -455,19 +529,11 @@ def install(connection, installed=0):
         now = utcnow().isoformat(sep=" ")
         # AI_CAMERAS is retired: its selection becomes each camera's own AI switch.
         legacy = legacy_ai_camera_ids()
-        cameras = connection.exec_driver_sql(
-            "SELECT cameras.id, attendance_cameras.role FROM cameras "
-            "LEFT JOIN attendance_cameras ON attendance_cameras.camera_id = cameras.id").all()
-        for camera_id, role in cameras:
+        for (camera_id,) in connection.exec_driver_sql("SELECT id FROM cameras"):
             connection.exec_driver_sql(
                 "INSERT INTO camera_profiles (camera_id, workplace_id, zone, ai_enabled, ai_fps, revision, "
-                "updated_at) VALUES (?, NULL, ?, ?, NULL, 0, ?)",
-                (camera_id, "ENTRANCE" if role is not None else "INTERIOR",
-                 int(legacy is None or camera_id in legacy), now))
-        # Scene geometry v2 adds doors; existing scenes have none.
-        connection.exec_driver_sql(
-            "UPDATE camera_scenes SET geometry = json_set(json_set(geometry, '$.version', 2), "
-            "'$.doors', json('[]'))")
+                "updated_at) VALUES (?, NULL, 'INTERIOR', ?, NULL, 0, ?)",
+                (camera_id, int(legacy is None or camera_id in legacy), now))
         connection.exec_driver_sql("UPDATE operator_schema SET version=5,updated_at=? WHERE id=1", (now,))
         installed = 5
     if installed == 5:
@@ -500,3 +566,59 @@ def install(connection, installed=0):
                 connection.exec_driver_sql(ddl)
         connection.exec_driver_sql("INSERT INTO operator_learning_runtime (id, revision) VALUES (1, 0)")
         connection.exec_driver_sql("UPDATE operator_schema SET version=8,updated_at=? WHERE id=1", (now,))
+
+
+def _rebuild_v9(connection, name, columns, select):
+    # Create the replacement first. Renaming the old parent would rewrite its
+    # children's FK targets even with foreign_keys=OFF on modern SQLite.
+    temporary = name + "_v9"
+    connection.exec_driver_sql(V9_TABLES[name].replace(f'CREATE TABLE "{name}"', f"CREATE TABLE {temporary}", 1))
+    connection.exec_driver_sql(f"INSERT INTO {temporary} ({columns}) {select}")
+    connection.exec_driver_sql(f"DROP TABLE {name}")
+    connection.exec_driver_sql(f'ALTER TABLE {temporary} RENAME TO "{name}"')
+
+
+def _seed_profiles(connection, attendance_installed):
+    legacy = legacy_ai_camera_ids()
+    now = utcnow().isoformat(sep=" ")
+    revisions = ("LEFT JOIN attendance_cameras AS a ON a.camera_id = c.id" if attendance_installed else "")
+    source = "COALESCE(a.source_revision, 1)" if attendance_installed else "1"
+    for camera_id, revision in connection.exec_driver_sql(
+            f"SELECT c.id, {source} FROM cameras AS c {revisions} "
+            "WHERE NOT EXISTS (SELECT 1 FROM camera_profiles WHERE camera_id = c.id)"):
+        ai = int(legacy is None or camera_id in legacy)
+        connection.exec_driver_sql(
+            "INSERT INTO camera_profiles (camera_id, ai_enabled, time_tracking, revision, updated_at, source_revision) "
+            "VALUES (?, ?, ?, 0, ?, ?)", (camera_id, ai, ai, now, revision))
+
+
+def install(connection, installed=0, *, attendance_installed=False):
+    now = utcnow().isoformat(sep=" ")
+    if installed == 0:
+        for addition in EMPLOYEE_ADDITIONS:
+            connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
+        for ddl in V9_TABLES.values():
+            connection.exec_driver_sql(ddl)
+        indexes = V9_INDEXES.values()
+        connection.exec_driver_sql("INSERT INTO operator_schema (id,version,updated_at) VALUES (1,9,?)", (now,))
+    else:
+        _install_through_v8(connection, installed)
+        for table in _V9_REMOVED:
+            connection.exec_driver_sql(f"DROP TABLE {table}")
+        connection.exec_driver_sql(V9_TABLES["camera_groups"])
+        _rebuild_v9(connection, "human_visits", _VISIT_COLUMNS, f"SELECT {_VISIT_COLUMNS} FROM human_visits")
+        columns = "camera_id, workplace_id, ai_enabled, ai_fps, time_tracking, revision, updated_at"
+        source = ("COALESCE((SELECT source_revision FROM attendance_cameras AS a "
+                  "WHERE a.camera_id = camera_profiles.camera_id), 1)" if attendance_installed else "1")
+        _rebuild_v9(connection, "camera_profiles", f"{columns}, source_revision",
+                    f"SELECT {columns}, {source} FROM camera_profiles")
+        connection.exec_driver_sql(V9_TABLES["camera_recording_intervals"])
+        # Dropping the rebuilt tables also dropped their indexes.
+        indexes = (ddl for name, ddl in V9_INDEXES.items()
+                   if name.startswith(("ix_human_visits_", "ix_camera_profiles_")))
+        connection.exec_driver_sql("UPDATE operator_schema SET version=9,updated_at=? WHERE id=1", (now,))
+    for table in _LEGACY_GLOBAL:
+        connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    for ddl in (*indexes, *V9_TRIGGERS.values()):
+        connection.exec_driver_sql(ddl)
+    _seed_profiles(connection, attendance_installed)

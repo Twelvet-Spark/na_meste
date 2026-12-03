@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.api import cameras as cameras_api
 from app.database.database import get_db
-from app.database.models import AttendanceCamera, CameraProfile, Workplace
+from app.database.models import CameraProfile, Workplace
 from app.services import camera_service
 from operator_test_support import Client
 from test_operator_storage import database, schema
@@ -95,13 +95,13 @@ def camera_responses_carry_profile_and_attendance_state():
         cameras = f.client.json("GET", "/api/cameras")
         assert [c["id"] for c in cameras] == [1, 2, 3]
         assert cameras[0]["profile"] == dict(
-            workplace_id=None, workplace_name=None, workplace_active=None, zone="INTERIOR",
+            workplace_id=None, workplace_name=None, workplace_active=None,
             ai_enabled=True, ai_fps=None, time_tracking=False, revision=0)
         assert cameras[0]["attendance"] == dict(source_revision=1)
         saved = f.client.json("PUT", "/api/cameras/1/profile", dict(
-            expected_revision=0, workplace_id=1, zone="ENTRANCE", ai_fps=2.5))
+            expected_revision=0, workplace_id=1, ai_fps=2.5))
         assert saved["profile"] == dict(workplace_id=1, workplace_name="Касса", workplace_active=True,
-                                        zone="ENTRANCE", ai_enabled=True, ai_fps=2.5, time_tracking=False,
+                                        ai_enabled=True, ai_fps=2.5, time_tracking=False,
                                         revision=1)
 
 
@@ -110,16 +110,16 @@ def profile_save_is_compare_and_set_and_validates_every_field():
     with fixture() as f:
         f.client.json("PUT", "/api/cameras/1/profile", dict(expected_revision=0, ai_enabled=False))
         assert profile(f, 1)["revision"] == 1 and profile(f, 1)["ai_enabled"] is False
-        f.client.json("PUT", "/api/cameras/1/profile", dict(expected_revision=0, zone="ENTRANCE"), status=409)
-        assert profile(f, 1)["zone"] == "INTERIOR"
+        f.client.json("PUT", "/api/cameras/1/profile", dict(expected_revision=0, ai_enabled=True), status=409)
+        assert profile(f, 1)["ai_enabled"] is False
         # Saving nothing new is not a change and must not burn a revision.
         f.client.json("PUT", "/api/cameras/1/profile", dict(expected_revision=1, ai_enabled=False))
         assert profile(f, 1)["revision"] == 1
-        for bad in (dict(ai_fps=0), dict(ai_fps=30.5), dict(zone="OUTSIDE"), dict(ai_enabled="yes"),
+        for bad in (dict(ai_fps=0), dict(ai_fps=30.5), dict(zone="ENTRANCE"), dict(ai_enabled="yes"),
                     dict(time_tracking="yes"), dict(time_tracking=None), dict(workplace_id=0), dict(extra=1)):
             f.client.json("PUT", "/api/cameras/1/profile", dict(expected_revision=1, **bad), status=422)
-        f.client.json("PUT", "/api/cameras/1/profile", dict(zone="ENTRANCE"), status=422)
-        f.client.json("PUT", "/api/cameras/999/profile", dict(expected_revision=0, zone="ENTRANCE"), status=404)
+        f.client.json("PUT", "/api/cameras/1/profile", dict(ai_enabled=True), status=422)
+        f.client.json("PUT", "/api/cameras/999/profile", dict(expected_revision=0, ai_enabled=True), status=404)
 
 
 @test
@@ -208,12 +208,11 @@ def bulk_actions_report_each_camera_and_never_stop_at_the_first_failure():
         assert archived["results"][0]["ok"] is False
         f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 2], action="ASSIGN_WORKPLACE", workplace_id=None))
         assert profile(f, 1)["workplace_id"] is None
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="SET_ENTRANCE"))
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1], action="AI_OFF"))
-        assert (profile(f, 1)["zone"], profile(f, 1)["ai_enabled"], profile(f, 3)["zone"]) == ("ENTRANCE", False, "ENTRANCE")
+        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1], action="SET_ENTRANCE"), status=422)
+        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="AI_OFF"))
+        assert not profile(f, 1)["ai_enabled"] and not profile(f, 3)["ai_enabled"]
         f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="AI_ON"))
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[3], action="SET_INTERIOR"))
-        assert (profile(f, 1)["ai_enabled"], profile(f, 3)["zone"]) == (True, "INTERIOR")
+        assert profile(f, 1)["ai_enabled"] and profile(f, 3)["ai_enabled"]
 
 
 @test

@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.ai.tracker import ByteTracker
 from app.database.database import immediate_session
-from app.database.models import AttendanceCamera, CameraProfile
+from app.database.models import CameraProfile
 from attendance_test_support import Clock, database
 from test_multi_camera_worker import tracking_worker, tick, contexts
 
@@ -19,8 +19,6 @@ def box(left, right):
 
 def ordinary(engine):
     with immediate_session(engine) as db:
-        db.get(AttendanceCamera, 1).enabled = False
-        db.get(CameraProfile, 1).zone = 'INTERIOR'
         db.get(CameraProfile, 1).ai_fps = 1.
 
 

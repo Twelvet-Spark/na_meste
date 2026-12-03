@@ -30,14 +30,13 @@
   };
   const warnings = {
     TRANSFER_NO_HISTORY_OR_VIDEO: 'История, видео и настройки этого компьютера не переносятся.',
-    TRANSFER_NO_LEARNING_HISTORY: 'Подтверждения, отклонения и образцы внешности из журнала не переносятся. Полная резервная копия базы сохраняет их.',
     TRANSFER_LEGACY_REMEDIATION: 'Есть старые карточки с неполными именами или набором фото вне 1–15. Они сохранятся для исправления.',
     TRANSFER_MISSING_THUMBNAILS: 'У части образцов нет миниатюр. Неподтверждённые старые векторы сохранятся, но не участвуют в распознавании.',
     TRANSFER_FACES_NEED_REENROLLMENT: 'Есть непригодные для текущей модели образцы. После импорта замените их новыми фотографиями; исходные фото не хранятся.',
-    TRANSFER_SCENES_NEED_REVIEW: 'Сохранённая геометрия камер переносится, но не используется.',
     TRANSFER_RESTART_FOR_GALLERY: 'Данные сохранены, но галерея не обновилась. Требуется обычный перезапуск.',
   };
-  const labels = { cameras: 'Камеры', workplaces: 'Рабочие места', employees: 'Сотрудники', faces: 'Сохранённые образцы лиц', assignments: 'Назначения рабочих мест', scenes: 'Сохранённая геометрия камер' };
+  const labels = { cameras: 'Камеры', camera_groups: 'Группы камер', recording_intervals: 'Интервалы записи',
+    workplaces: 'Рабочие места', employees: 'Сотрудники', faces: 'Сохранённые образцы лиц', assignments: 'Назначения рабочих мест' };
   let preview = null, requestId = null, busy = false, attempted = false;
   const urls = new Set();
   const explain = (error) => errors[error.detail] || 'Соединение прервано или ответ не получен. Если импорт уже был отправлен, повторите его без смены файла и пароля: повтор не создаст дубликаты.';
@@ -119,7 +118,7 @@
       root.append(anchor); anchor.click(); anchor.remove();
       setTimeout(() => { URL.revokeObjectURL(url); urls.delete(url); }, 60000);
       exportForm.reset();
-      message(output, `Файл передан браузеру для скачивания. Сохраните его и пароль отдельно. Видео и история не включены. ${warnings.TRANSFER_NO_LEARNING_HISTORY}`);
+      message(output, 'Файл передан браузеру для скачивания. Сохраните его и пароль отдельно. Видео и история не включены.');
     });
   });
   importForm.addEventListener('submit', (event) => {

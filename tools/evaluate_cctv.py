@@ -1907,7 +1907,7 @@ class ApprovedInference:
 
 def configure_replay_cameras(engine, specs):
     from app.database.database import immediate_session
-    from app.database.models import Camera, AttendanceCamera, CameraProfile
+    from app.database.models import Camera, CameraProfile
     from app.time_utils import utcnow
     with immediate_session(engine) as db:
         for spec in specs:
@@ -1915,8 +1915,7 @@ def configure_replay_cameras(engine, specs):
                           username="", password="", channel=spec.camera_id, enabled=True))
         db.flush()
         for spec in specs:
-            db.add(AttendanceCamera(camera_id=spec.camera_id, source_revision=1, revision=1, enabled=False))
-            db.add(CameraProfile(camera_id=spec.camera_id, zone="INTERIOR",
+            db.add(CameraProfile(camera_id=spec.camera_id,
                                  ai_enabled=True, time_tracking=True, revision=0, updated_at=utcnow()))
 
 

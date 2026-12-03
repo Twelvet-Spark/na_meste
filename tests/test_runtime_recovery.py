@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.config import settings
 from app.database.database import immediate_session
-from app.database.models import AttendanceCamera, Camera, CameraProfile
+from app.database.models import Camera, CameraProfile
 from attendance_test_support import Clock, FRAME, BufferedReader, database, worker_for
 from test_multi_camera_worker import contexts, publish
 
@@ -20,9 +20,7 @@ def add_camera(engine, manager, camera_id):
         db.add(Camera(id=camera_id, name=f"Fixture {camera_id}", nvr_host="unused",
                       username="test", password="test", channel=camera_id))
         db.flush()
-        db.add_all([AttendanceCamera(camera_id=camera_id),
-                    CameraProfile(camera_id=camera_id, zone="INTERIOR", ai_enabled=True,
-                                  time_tracking=False, revision=0)])
+        db.add(CameraProfile(camera_id=camera_id, ai_enabled=True, time_tracking=False, revision=0))
     reader = BufferedReader()
     reader.source_revision = 1
     manager.readers[camera_id] = reader

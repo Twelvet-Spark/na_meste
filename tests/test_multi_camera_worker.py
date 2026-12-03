@@ -18,7 +18,7 @@ from app.ai.scheduler import DeadlineScheduler
 from app.ai.inference_metrics import InferenceMetrics
 from app.config import settings
 from app.database.database import immediate_session
-from app.database.models import AttendanceCamera, Camera, CameraProfile
+from app.database.models import Camera, CameraProfile
 from sqlalchemy.orm import Session
 from attendance_test_support import Clock, FRAME, BufferedReader, database, step, worker_for
 
@@ -94,24 +94,6 @@ def publish(manager, clock, camera_id=1, stream="stream-a"):
     reader = manager.get(camera_id)
     reader.buffer.put(FRAME, stream_id=stream, source_revision=reader.source_revision,
                       received_at=clock.utc, received_mono=clock.mono)
-
-
-def test_legacy_calibration_state_does_not_gate_person_tracking():
-    with database() as (engine, service):
-        clock = Clock()
-        worker, manager, observations = worker_for(engine, service, clock)
-        with immediate_session(engine) as db:
-            legacy = db.get(AttendanceCamera, 1)
-            legacy.enabled, legacy.role, legacy.door_kind = True, "ENTRY", "DOOR"
-            legacy.line_start, legacy.line_end, legacy.inside_point = [.2, .6], [.8, .6], [.5, .8]
-            legacy.door_top = [[.2, .25], [.8, .25]]
-            legacy.reference_width, legacy.reference_height = 800, 600
-        observations.y = .3
-        publish(manager, clock)
-        a = contexts(clock)
-        with a:
-            assert worker.step()
-        assert worker.state.camera(1)["people_count"] == 1
 
 
 def test_local_probe_observes_only_the_requested_camera():
@@ -212,9 +194,7 @@ def test_ten_cameras_are_batched_once():
                 db.add(Camera(id=camera_id, name=f"Fixture {camera_id}", nvr_host="unused",
                               username="test", password="test", channel=camera_id))
                 db.flush()
-                db.add_all([AttendanceCamera(camera_id=camera_id),
-                            CameraProfile(camera_id=camera_id, zone="INTERIOR", ai_enabled=True,
-                                          time_tracking=False, revision=0)])
+                db.add(CameraProfile(camera_id=camera_id, ai_enabled=True, time_tracking=False, revision=0))
                 reader = BufferedReader()
                 reader.source_revision = 1
                 manager.readers[camera_id] = reader
@@ -242,9 +222,8 @@ def interior_camera(engine, manager, camera_id, **profile):
         db.add(Camera(id=camera_id, name=f"Fixture {camera_id}", nvr_host="unused",
                       username="test", password="test", channel=camera_id))
         db.flush()
-        db.add_all([AttendanceCamera(camera_id=camera_id),
-                    CameraProfile(camera_id=camera_id, zone="INTERIOR", revision=0, time_tracking=False,
-                                  **dict(dict(ai_enabled=True), **profile))])
+        db.add(CameraProfile(camera_id=camera_id, revision=0, time_tracking=False,
+                             **dict(dict(ai_enabled=True), **profile)))
     reader = BufferedReader()
     reader.source_revision = 1
     manager.readers[camera_id] = reader

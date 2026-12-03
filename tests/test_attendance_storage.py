@@ -26,14 +26,11 @@ from app.config import Settings
 from app.database import attendance_schema as schema
 from app.database import attendance_schema_frozen as frozen
 from app.database.database import immediate_session
-from app.database.models import (
-    AttendanceCamera, AttendanceRuntime, Camera, DoorCrossing, Employee, ManualPresenceInterval,
-    PresenceExclusion, PresenceSegment,
-)
+from app.database.models import AttendanceRuntime, Camera, CameraProfile, Employee, PresenceSegment
 from app.services import camera_service, employee_service
 from app.services.attendance_evidence import encode_evidence
 from app.time_utils import attendance_iso, day_bounds, iso_local, utcnow
-from test_operator_storage import ATTENDANCE_TABLES, DROPPED_TABLES, STAMP, dump, legacy
+from test_operator_storage import ATTENDANCE_TABLES, DROPPED_TABLES, REMOVED_ATTENDANCE, STAMP, dump, legacy
 from test_attendance_recognition import create_identity
 
 TESTS = []
@@ -99,7 +96,7 @@ def test_fresh_seed_and_idempotence():
     with database() as (engine, root):
         with Session(engine) as db:
             runtime = db.get(AttendanceRuntime, 1)
-            assert runtime.schema_version == 3 and runtime.gallery_revision == 0
+            assert runtime.schema_version == 4 and runtime.gallery_revision == 0
         assert [column["name"] for column in inspect(engine).get_columns("attendance_runtime")] == [
             "id", "schema_version", "gallery_revision"]
         assert ATTENDANCE_TABLES <= set(inspect(engine).get_table_names())
@@ -110,9 +107,8 @@ def test_fresh_seed_and_idempotence():
             saved = camera_service.create_camera(db, camera_service.CameraCreate(
                 name="Door", nvr_host="unused", username="u", password="p", channel=1,
                 stream_type="main"))
-            config = db.get(AttendanceCamera, saved.id)
-            assert config.role is None and not config.enabled
-            assert config.revision == 0 and config.source_revision == 1
+            profile = db.get(CameraProfile, saved.id)
+            assert profile.revision == 0 and profile.source_revision == 1
 
 
 @test
@@ -132,7 +128,7 @@ def test_existing_upgrade_backup_preserves_all_legacy_values():
         assert "presence_sessions" not in inspect(engine).get_table_names()
         with Session(engine) as db:
             assert db.query(Employee).one().name == "Не разбивать старое имя"
-            assert db.query(AttendanceCamera).one().role is None
+            assert db.query(CameraProfile).one().source_revision == 1
         schema.initialize_attendance_schema(engine)
         assert len(list((root / "backups").glob("*.db"))) == 1
 
@@ -177,18 +173,15 @@ def test_unknown_partial_and_malformed_schemas_refused_without_repair():
             connection.exec_driver_sql("DROP INDEX ix_presence_segments_start")
             connection.exec_driver_sql("CREATE INDEX ix_presence_segments_start ON attendance_presence_segments(last_seen_at)")
         rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
+    for statement in ("DROP INDEX ix_door_crossings_employee_time", "DROP TABLE attendance_exclusions"):
+        with database(False) as (engine, _root):
+            legacy(engine, attendance=True, attendance_version=3, populated=False)
+            with engine.begin() as connection:
+                connection.exec_driver_sql(statement)
+            rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
     with database() as (engine, _root):
         with engine.begin() as connection:
-            connection.exec_driver_sql("DROP INDEX ix_door_crossings_employee_time")
-        rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
-    with database() as (engine, _root):
-        with engine.begin() as connection:
-            connection.exec_driver_sql("DROP TABLE attendance_exclusions")
-            connection.exec_driver_sql("CREATE TABLE attendance_exclusions (id INTEGER PRIMARY KEY)")
-        rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
-    with database() as (engine, _root):
-        with engine.begin() as connection:
-            # Version-3 databases hold none of the removed history tables.
+            # Current databases hold none of the removed history tables.
             connection.exec_driver_sql(frozen.V2_TABLES["attendance_requests"])
         exc = rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
         assert "unexpected attendance schema objects ['attendance_requests']" in str(exc)
@@ -201,11 +194,13 @@ def test_malformed_checks_and_fk_actions_refused_for_every_released_version():
         (2, "attendance_employee_references", "ON DELETE RESTRICT", "ON DELETE CASCADE"),
         (3, "attendance_manual_intervals", "ended_at > started_at", "ended_at >= started_at"),
         (3, "attendance_door_crossings", "ON DELETE RESTRICT", "ON DELETE CASCADE"),
+        (4, "attendance_presence_segments", "last_seen_at >= started_at", "last_seen_at > started_at"),
+        (4, "attendance_presence_segments", "ON DELETE RESTRICT", "ON DELETE CASCADE"),
     ]
     for version, table, old, new in cases:
-        with database(version == 3) as (engine, root):
-            if version == 2:
-                legacy(engine, attendance=True, attendance_version=2, populated=False)
+        with database(version == 4) as (engine, root):
+            if version < 4:
+                legacy(engine, attendance=True, attendance_version=version, populated=False)
             tamper(engine, table, old, new)
             before = dump(engine)
             exc = rejects(RuntimeError, lambda: schema.initialize_attendance_schema(engine))
@@ -216,7 +211,8 @@ def test_malformed_checks_and_fk_actions_refused_for_every_released_version():
 
 @test
 def test_altered_enum_literal_refused_without_mutation():
-    with database() as (engine, _root):
+    with database(False) as (engine, _root):
+        legacy(engine, attendance=True, attendance_version=3, populated=False)
         with engine.begin() as connection:
             table_sql = connection.exec_driver_sql(
                 "SELECT sql FROM sqlite_master WHERE name='attendance_cameras'").scalar_one()
@@ -236,7 +232,8 @@ def test_altered_enum_literal_refused_without_mutation():
 
 @test
 def test_version_one_role_index_is_unexpected_in_version_three():
-    with database() as (engine, _root):
+    with database(False) as (engine, _root):
+        legacy(engine, attendance=True, attendance_version=3, populated=False)
         with engine.begin() as connection:
             connection.exec_driver_sql(frozen.V1_ROLE_INDEX_DDL)
         before = dump(engine)
@@ -246,7 +243,7 @@ def test_version_one_role_index_is_unexpected_in_version_three():
 
 
 @test
-def test_version_one_upgrade_keeps_roles_and_adds_door_frames_after_backup():
+def test_version_one_upgrade_keeps_source_revisions_and_backs_up_retired_gates():
     with database(False) as (engine, root):
         legacy(engine, attendance=True, populated=False)
         with engine.begin() as connection:
@@ -268,37 +265,25 @@ def test_version_one_upgrade_keeps_roles_and_adds_door_frames_after_backup():
                     "line_start, line_end, inside_point, reference_width, reference_height, updated_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,'2026-11-11 04:00:00')", row)
         schema.initialize_attendance_schema(engine)
-        assert len(list((root / "backups").glob("*.db"))) == 1
-        assert not DROPPED_TABLES & set(inspect(engine).get_table_names())
+        backups = list((root / "backups").glob("*.db"))
+        assert len(backups) == 1
+        assert not (DROPPED_TABLES | REMOVED_ATTENDANCE) & set(inspect(engine).get_table_names())
         with Session(engine) as db:
             runtime = db.get(AttendanceRuntime, 1)
-            assert runtime.schema_version == 3 and runtime.gallery_revision == 9
-            saved = {row.camera_id: row for row in db.query(AttendanceCamera)}
-            assert {ident: row.role for ident, row in saved.items()} == {1: "ENTRY", 2: "EXIT", 3: "ENTRY", 4: "EXIT"}
-            assert (saved[1].revision, saved[1].source_revision, saved[1].enabled) == (3, 2, True)
-            assert saved[1].line_start == [0.2, 0.8] and saved[1].door_kind == "DOOR"
-            # 400 px threshold, 1.8 * 400 = 720 px door, clamped to the first pixel row of the frame.
-            assert saved[1].door_top == [[0.2, 0.0], [0.6, 0.0]]
-            # 100 px threshold at y=450: a 180 px door ends at y=270.
-            assert all(abs(point[1] - 0.54) < 1e-9 for point in saved[2].door_top)
-            assert saved[3].door_kind is None and saved[3].door_top is None and not saved[3].enabled
-            # No room above a threshold on the first row: the gate must be redrawn, never guessed.
-            assert saved[4].line_start is None and saved[4].door_top is None and not saved[4].enabled
-            assert saved[4].role == "EXIT"
+            assert runtime.schema_version == 4 and runtime.gallery_revision == 9
+            assert {r.camera_id: r.source_revision for r in db.query(CameraProfile)} == {1: 2, 2: 1, 3: 1, 4: 1}
+        with closing(sqlite3.connect(backups[0])) as backup:
+            assert backup.execute("SELECT camera_id, role, enabled, revision, source_revision, line_start,"
+                                  "line_end, inside_point, reference_width, reference_height "
+                                  "FROM attendance_cameras ORDER BY camera_id").fetchall() == list(rows)
         with engine.connect() as connection:
             names = {row[0] for row in connection.exec_driver_sql("SELECT name FROM sqlite_master")}
-            assert "attendance_camera_role_retained" in names
-            assert "uq_attendance_cameras_enabled_role" not in names
-            assert "attendance_cameras_v1" not in names and "attendance_runtime_old" not in names
-        with Session(engine) as db:
-            for ident in (1, 2):
-                row = db.get(AttendanceCamera, ident)
-                row.role = "BOTH"
-            db.commit()
+            assert not {"attendance_camera_role_retained", "uq_attendance_cameras_enabled_role",
+                        "attendance_cameras_v1", "attendance_runtime_old"} & names
 
 
 @test
-def test_version_two_upgrade_keeps_gates_and_gallery_and_drops_history_after_backup():
+def test_version_two_upgrade_keeps_source_and_gallery_and_drops_history_after_backup():
     with database(False) as (engine, root):
         legacy(engine, attendance=True, attendance_version=2)
         with engine.begin() as connection:
@@ -328,24 +313,19 @@ def test_version_two_upgrade_keeps_gates_and_gallery_and_drops_history_after_bac
         assert first_ddl
         tables = set(inspect(engine).get_table_names())
         assert ATTENDANCE_TABLES <= tables
-        assert not (DROPPED_TABLES | {"attendance_runtime_old"}) & tables
+        assert not (DROPPED_TABLES | REMOVED_ATTENDANCE | {"attendance_runtime_old"}) & tables
         assert [column["name"] for column in inspect(engine).get_columns("attendance_runtime")] == [
             "id", "schema_version", "gallery_revision"]
         with Session(engine) as db:
             runtime = db.get(AttendanceRuntime, 1)
-            assert runtime.schema_version == 3 and runtime.gallery_revision == 9
-            gate = db.get(AttendanceCamera, 12)
-            assert (gate.role, gate.enabled, gate.revision, gate.source_revision) == ("BOTH", True, 3, 2)
-            assert gate.door_kind == "DOOR" and gate.door_top == [[0.2, 0.1], [0.6, 0.1]]
+            assert runtime.schema_version == 4 and runtime.gallery_revision == 9
+            assert db.get(CameraProfile, 12).source_revision == 2
             # The new tables take rows, and from then on they protect the employee and camera.
             db.add(PresenceSegment(employee_id=41, camera_id=12, started_at=STAMP, last_seen_at=STAMP,
                                    face_seen=True))
             db.commit()
             exc = rejects(HTTPException, lambda: employee_service.delete_employee(db, db.get(Employee, 41)))
             assert exc.status_code == 409
-        with engine.begin() as connection:
-            rejects(IntegrityError, lambda: connection.exec_driver_sql(
-                "UPDATE attendance_cameras SET role=NULL WHERE camera_id=12"))
         installed = dump(engine)
         schema.initialize_attendance_schema(engine)
         assert dump(engine) == installed and len(list((root / "backups").glob("*.db"))) == 1
@@ -355,7 +335,7 @@ def test_version_two_upgrade_keeps_gates_and_gallery_and_drops_history_after_bac
 def test_ddl_interruption_rolls_back_entire_install():
     with database(False) as (engine, _root):
         def interrupt(_conn, _cursor, statement, _parameters, _context, _many):
-            if statement.lstrip().startswith("CREATE TABLE attendance_door_crossings"):
+            if statement.lstrip().startswith("CREATE TABLE attendance_presence_segments"):
                 raise RuntimeError("injected DDL interruption")
         event.listen(engine, "before_cursor_execute", interrupt)
         try:
@@ -375,7 +355,7 @@ def test_non_sqlite_refused_before_connection():
 
 
 @test
-def test_work_time_tables_enforce_ordering_enums_uniqueness_and_foreign_keys():
+def test_presence_segments_enforce_ordering_and_foreign_keys():
     start = datetime(2026, 11, 11, 4)
     end = start + timedelta(hours=1)
     with database() as (engine, _root):
@@ -390,76 +370,14 @@ def test_work_time_tables_enforce_ordering_enums_uniqueness_and_foreign_keys():
                           last_seen_at=end, face_seen=True)
             return PresenceSegment(**{**values, **kwargs})
 
-        def crossing(key, direction="ENTRY"):
-            return DoorCrossing(source_key=key, camera_id=camera_id, employee_id=employee_id,
-                                direction=direction, occurred_at=start)
-
         with Session(engine) as db:
-            db.add_all([segment(), crossing("door:1")])
+            db.add(segment())
             db.commit()
         rejects_integrity(engine, segment(started_at=end, last_seen_at=start))
         rejects_integrity(engine, segment(employee_id=employee_id + 100))
-        rejects_integrity(engine, crossing("door:2", "BOTH"))
-        rejects_integrity(engine, crossing("door:1"))
-        for model in (ManualPresenceInterval, PresenceExclusion):
-            def correction(request_id, **kwargs):
-                values = dict(request_id=request_id, employee_id=employee_id, started_at=start,
-                              ended_at=end, actor="Operator", reason="Reason")
-                return model(**{**values, **kwargs})
-
-            with Session(engine) as db:
-                db.add(correction("request-1"))
-                db.commit()
-            rejects_integrity(engine, correction("request-2", ended_at=start))
-            rejects_integrity(engine, correction("request-2", ended_at=start - timedelta(minutes=1)))
-            rejects_integrity(engine, correction("request-1"))
-            # A revocation is all of time, actor and reason, or none of them.
-            rejects_integrity(engine, correction("request-3", revoked_at=end))
-            rejects_integrity(engine, correction("request-3", revoked_at=end, revoked_by="Operator"))
-            rejects_integrity(engine, correction("request-3", revoked_by="Operator", revoke_reason="Mistake"))
-            with Session(engine) as db:
-                db.add(correction("request-4", revoked_at=end, revoked_by="Operator", revoke_reason="Mistake"))
-                db.commit()
         with engine.begin() as connection:
             rejects(IntegrityError, lambda: connection.exec_driver_sql("DELETE FROM employees WHERE id=?", (employee_id,)))
             rejects(IntegrityError, lambda: connection.exec_driver_sql("DELETE FROM cameras WHERE id=?", (camera_id,)))
-
-
-@test
-def test_enabled_camera_requires_dimensions_and_assigned_role_cannot_be_erased():
-    with database() as (engine, _root):
-        with Session(engine) as db:
-            db.add(camera(id=1))
-            db.commit()
-        rejects_integrity(engine, AttendanceCamera(camera_id=1, role="ENTRY", enabled=True,
-            line_start=[0.1, 0.5], line_end=[0.9, 0.5], inside_point=[0.5, 0.9]))
-        with Session(engine) as db:
-            db.add(AttendanceCamera(camera_id=1, role="ENTRY", enabled=False))
-            db.commit()
-        with engine.begin() as connection:
-            rejects(IntegrityError, lambda: connection.exec_driver_sql(
-                "UPDATE attendance_cameras SET role=NULL WHERE camera_id=1"))
-
-
-@test
-def test_door_gate_configuration_constraints():
-    with database() as (engine, _root):
-        with Session(engine) as db:
-            db.add_all([camera(id=1), camera(id=2)])
-            db.commit()
-        rejects_integrity(engine, AttendanceCamera(camera_id=1, role="ENTRY", enabled=True))
-        door = dict(line_start=[0.1, 0.5], line_end=[0.9, 0.5], inside_point=[0.5, 0.9],
-                    reference_width=1280, reference_height=720)
-        # An enabled gate needs its door frame too.
-        rejects_integrity(engine, AttendanceCamera(camera_id=1, role="ENTRY", enabled=True, **door))
-        rejects_integrity(engine, AttendanceCamera(camera_id=1, role="ENTRY", enabled=True, door_kind="GATE",
-                                                   door_top=[[0.1, 0.1], [0.9, 0.1]], **door))
-        with Session(engine) as db:
-            # Any number of cameras may count the same direction, and one camera may count both.
-            db.add_all([AttendanceCamera(camera_id=ident, role=role, enabled=True, door_kind="DOOR",
-                                         door_top=[[0.1, 0.1], [0.9, 0.1]], **door)
-                        for ident, role in ((1, "ENTRY"), (2, "BOTH"))])
-            db.commit()
 
 
 @test
@@ -487,56 +405,6 @@ def test_work_history_protects_employee_and_camera_and_deactivation_keeps_it():
 
 
 @test
-def test_each_work_record_alone_protects_its_employee_and_door_records_protect_the_camera():
-    with database() as (engine, _root):
-        with Session(engine) as db:
-            cam = camera()
-            db.add(cam)
-            db.commit()
-            camera_id = cam.id
-            makers = {
-                "segment": lambda employee_id: PresenceSegment(
-                    employee_id=employee_id, camera_id=camera_id, started_at=STAMP, last_seen_at=STAMP,
-                    face_seen=True),
-                "crossing": lambda employee_id: DoorCrossing(
-                    source_key=f"door:{employee_id}", camera_id=camera_id, employee_id=employee_id,
-                    direction="EXIT", occurred_at=STAMP),
-                "manual": lambda employee_id: ManualPresenceInterval(
-                    request_id=f"manual-{employee_id}", employee_id=employee_id, started_at=STAMP,
-                    ended_at=STAMP + timedelta(hours=1), actor="Operator", reason="Reason"),
-                "exclusion": lambda employee_id: PresenceExclusion(
-                    request_id=f"exclusion-{employee_id}", employee_id=employee_id, started_at=STAMP,
-                    ended_at=STAMP + timedelta(hours=1), actor="Operator", reason="Reason"),
-            }
-            for kind, make in makers.items():
-                employee = Employee(name=f"Worker {kind}")
-                db.add(employee)
-                db.commit()
-                db.add(make(employee.id))
-                db.commit()
-                exc = rejects(HTTPException, lambda: employee_service.delete_employee(db, employee))
-                assert exc.status_code == 409, f"A {kind} record must keep its employee"
-            # Both automatic records pin the camera, even without an assigned door role.
-            exc = rejects(HTTPException, lambda: camera_service.delete_camera(db, cam))
-            assert exc.status_code == 409
-            db.query(PresenceSegment).delete()
-            db.commit()
-            exc = rejects(HTTPException, lambda: camera_service.delete_camera(db, cam))
-            assert exc.status_code == 409, "A door crossing alone must keep its camera"
-            db.query(DoorCrossing).delete()
-            db.add(AttendanceCamera(camera_id=camera_id, role="EXIT", enabled=False))
-            db.commit()
-            exc = rejects(HTTPException, lambda: camera_service.delete_camera(db, cam))
-            assert exc.status_code == 409, "An assigned door role is retained"
-            unused = camera_service.create_camera(db, camera_service.CameraCreate(
-                name="Unused", nvr_host="unused", username="u", password="p", channel=2, stream_type="main"))
-            unused_id = unused.id
-            camera_service.delete_camera(db, unused)
-            assert db.get(Camera, unused_id) is None
-            assert db.get(AttendanceCamera, unused_id) is None
-
-
-@test
 def test_camera_history_rejection_does_not_stop_reader():
     from app.api.cameras import api_delete_camera
     with database() as (engine, _root):
@@ -544,8 +412,8 @@ def test_camera_history_rejection_does_not_stop_reader():
             cam, employee = camera(), Employee(name="Worker")
             db.add_all([cam, employee])
             db.flush()
-            db.add(DoorCrossing(source_key="door:1", camera_id=cam.id, employee_id=employee.id,
-                                direction="ENTRY", occurred_at=STAMP))
+            db.add(PresenceSegment(camera_id=cam.id, employee_id=employee.id,
+                                   started_at=STAMP, last_seen_at=STAMP, face_seen=True))
             db.commit()
             class RunningReader:
                 stopped = False

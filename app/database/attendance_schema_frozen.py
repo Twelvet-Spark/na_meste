@@ -213,3 +213,85 @@ V1_TABLES: dict[str, str] = {
     "attendance_runtime": V1_ATTENDANCE_RUNTIME_DDL,
 }
 V1_INDEXES: dict[str, str] = {**V2_INDEXES, "uq_attendance_cameras_enabled_role": V1_ROLE_INDEX_DDL}
+
+
+def _runtime(version):
+    return f"""CREATE TABLE attendance_runtime (
+        id INTEGER NOT NULL,
+        schema_version INTEGER DEFAULT {version} NOT NULL,
+        gallery_revision INTEGER DEFAULT 0 NOT NULL,
+        PRIMARY KEY (id),
+        CONSTRAINT ck_attendance_runtime_singleton CHECK (id = 1),
+        CONSTRAINT ck_attendance_runtime_version CHECK (schema_version = {version}),
+        CONSTRAINT ck_attendance_runtime_gallery CHECK (gallery_revision >= 0)
+    )"""
+
+
+def _audited_interval(table, constraint):
+    return f"""CREATE TABLE {table} (
+        id INTEGER NOT NULL,
+        request_id VARCHAR(36) NOT NULL,
+        employee_id INTEGER NOT NULL,
+        started_at DATETIME NOT NULL,
+        ended_at DATETIME NOT NULL,
+        actor VARCHAR(100) NOT NULL,
+        reason VARCHAR(1000) NOT NULL,
+        created_at DATETIME NOT NULL,
+        revoked_at DATETIME,
+        revoked_by VARCHAR(100),
+        revoke_reason VARCHAR(1000),
+        PRIMARY KEY (id),
+        CONSTRAINT ck_{constraint}_order CHECK (ended_at > started_at),
+        CONSTRAINT ck_{constraint}_revoke CHECK ((revoked_at IS NULL AND revoked_by IS NULL AND revoke_reason IS NULL) OR (revoked_at IS NOT NULL AND revoked_by IS NOT NULL AND revoke_reason IS NOT NULL)),
+        UNIQUE (request_id),
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE RESTRICT
+    )"""
+
+
+PRESENCE_SEGMENTS = """CREATE TABLE attendance_presence_segments (
+    id INTEGER NOT NULL,
+    employee_id INTEGER NOT NULL,
+    camera_id INTEGER NOT NULL,
+    started_at DATETIME NOT NULL,
+    last_seen_at DATETIME NOT NULL,
+    face_seen BOOLEAN NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT ck_presence_segment_order CHECK (last_seen_at >= started_at),
+    CONSTRAINT ck_presence_segment_face CHECK (face_seen IN (0, 1)),
+    FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE RESTRICT,
+    FOREIGN KEY(camera_id) REFERENCES cameras (id) ON DELETE RESTRICT
+)"""
+V4_TABLES = {"attendance_presence_segments": PRESENCE_SEGMENTS, "attendance_runtime": _runtime(4)}
+V4_INDEXES = {
+    "ix_presence_segments_employee_start": "CREATE INDEX ix_presence_segments_employee_start ON attendance_presence_segments (employee_id, started_at)",
+    "ix_presence_segments_start": "CREATE INDEX ix_presence_segments_start ON attendance_presence_segments (started_at)",
+}
+V3_TABLES = {
+    **V4_TABLES,
+    "attendance_runtime": _runtime(3),
+    "attendance_cameras": V2_TABLES["attendance_cameras"],
+    "attendance_manual_intervals": _audited_interval("attendance_manual_intervals", "manual_interval"),
+    "attendance_exclusions": _audited_interval("attendance_exclusions", "exclusion"),
+    "attendance_door_crossings": """CREATE TABLE attendance_door_crossings (
+        id INTEGER NOT NULL,
+        source_key VARCHAR(300) NOT NULL,
+        camera_id INTEGER NOT NULL,
+        employee_id INTEGER NOT NULL,
+        direction VARCHAR(5) NOT NULL,
+        occurred_at DATETIME NOT NULL,
+        recorded_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        CONSTRAINT ck_door_crossing_direction CHECK (direction IN ('ENTRY', 'EXIT')),
+        UNIQUE (source_key),
+        FOREIGN KEY(camera_id) REFERENCES cameras (id) ON DELETE RESTRICT,
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE RESTRICT
+    )""",
+}
+V3_INDEXES = {
+    **V4_INDEXES,
+    "ix_door_crossings_employee_time": "CREATE INDEX ix_door_crossings_employee_time ON attendance_door_crossings (employee_id, occurred_at)",
+    "ix_exclusions_employee_start": "CREATE INDEX ix_exclusions_employee_start ON attendance_exclusions (employee_id, started_at)",
+    "ix_manual_intervals_employee_start": "CREATE INDEX ix_manual_intervals_employee_start ON attendance_manual_intervals (employee_id, started_at)",
+}
+SCHEMAS = {1: (V1_TABLES, V1_INDEXES), 2: (V2_TABLES, V2_INDEXES),
+           3: (V3_TABLES, V3_INDEXES), 4: (V4_TABLES, V4_INDEXES)}

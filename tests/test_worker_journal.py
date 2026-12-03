@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.api import cameras
 from app.database.database import immediate_session
 from app.database.models import (
-    AttendanceCamera, AttendanceRuntime, Camera, EmployeeFace,
+    AttendanceRuntime, Camera, CameraProfile, EmployeeFace,
     FaceModelMetadata, HumanVisit, HumanVisitEvent, HumanJournalGap,
 )
 from app.services.human_journal import HumanJournal
@@ -71,7 +71,7 @@ def test_first_hit_provisional_without_face_and_ack_only_live_link():
         with Session(engine) as db:
             row = db.query(HumanVisit).one()
             visit_id = row.id
-            assert row.status == 'PROVISIONAL' and row.employee_id is None and row.global_id is None
+            assert row.status == 'PROVISIONAL' and row.employee_id is None
             assert row.snapshot is not None and row.face_thumbnail is None
         clock.advance(.2)
         with journal._condition:
@@ -142,7 +142,7 @@ def test_committed_source_or_gallery_change_during_native_discards_entire_outcom
                 outcomes = process(inputs)
                 with immediate_session(engine, publish=True) as db:
                     if mutation == 'source':
-                        db.get(AttendanceCamera, 3).source_revision += 1
+                        db.get(CameraProfile, 3).source_revision += 1
                     else:
                         db.get(AttendanceRuntime, 1).gallery_revision += 1
                 return outcomes

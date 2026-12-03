@@ -24,7 +24,7 @@ from app.ai.recognition_service import RecognitionService
 from app.ai.worker import AIWorker, DetectionState
 from app.database.attendance_schema import initialize_attendance_schema
 from app.database.database import immediate_session
-from app.database.models import AttendanceCamera, AttendanceRuntime, Camera, CameraProfile, Employee
+from app.database.models import AttendanceRuntime, Camera, CameraProfile, Employee
 from app.rtsp.reader import CameraStatus, FrameBuffer
 from app.services.presence_recorder import PresenceRecorder
 
@@ -59,7 +59,7 @@ def model_bundle_fixture():
 
 @contextmanager
 def database(*, cameras=2, time_tracking=True):
-    """Temporary v3 database with employees 1-2 and cameras 1..N; yields (engine, presence)."""
+    """Temporary database with employees 1-2 and cameras 1..N; yields (engine, presence)."""
     with tempfile.TemporaryDirectory() as directory:
         engine = create_engine(
             f"sqlite:///{Path(directory).as_posix()}/attendance.db",
@@ -79,11 +79,9 @@ def database(*, cameras=2, time_tracking=True):
                     db.add(Camera(id=camera_id, name=f"Camera {camera_id}", nvr_host="unused", username="u",
                                   password="p", channel=camera_id, enabled=True))
                 db.flush()
-                db.add_all([CameraProfile(camera_id=camera_id, zone="INTERIOR", ai_enabled=True,
+                db.add_all([CameraProfile(camera_id=camera_id, ai_enabled=True, source_revision=2,
                                           time_tracking=time_tracking, revision=0)
                             for camera_id in range(1, cameras + 1)])
-                for camera_id in range(1, cameras + 1):
-                    db.add(AttendanceCamera(camera_id=camera_id, revision=3, source_revision=2))
                 db.get(AttendanceRuntime, 1).gallery_revision = 7
             yield engine, PresenceRecorder(engine, now=lambda: AS_OF)
         finally:

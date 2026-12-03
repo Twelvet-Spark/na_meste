@@ -26,7 +26,7 @@ import numpy as np
 from sqlalchemy import func, select, update
 
 from app.database.database import immediate_session
-from app.database.models import HumanJournalGap, HumanVisit, HumanVisitEvent, HumanVisitPhotoMetadata
+from app.database.models import HumanJournalGap, HumanVisit, HumanVisitEvent
 from app.services.attendance_evidence import encode_person_crop
 from app.time_utils import utcnow
 
@@ -399,7 +399,6 @@ class HumanJournal:
         captured_at = _utc(packet.received_at)
         if visit.values['image_expires_at'] <= captured_at:
             visit.values.update(snapshot=None, face_thumbnail=None)
-            visit.values.pop('snapshot_meta', None)
         # Encoding failures are deliberately image-only. Database failures are
         # never caught here and always go through the writer's degraded barrier.
         try:
@@ -416,13 +415,6 @@ class HumanJournal:
                         visit.person_quality = rank
                         if image != visit.values['snapshot']:
                             visit.values['snapshot'] = image
-                            visit.values['snapshot_meta'] = dict(
-                                sha256=hashlib.sha256(image).hexdigest(),
-                                captured_at=captured_at.replace(
-                                    microsecond=captured_at.microsecond // 1000 * 1000),
-                                frame_seq=packet.seq, native_width=crop.shape[1],
-                                native_height=crop.shape[0],
-                            )
                         changed = True
         except (cv2.error, ValueError, TypeError, OverflowError, MemoryError):
             pass
@@ -660,13 +652,10 @@ class HumanJournal:
     def _put_visit(db, values, at):
         row = db.get(HumanVisit, values['id'])
         data = dict(values)
-        photo_metadata = data.pop('snapshot_meta', None)
         # A delayed command cannot resurrect expired evidence after a purge.
         if data['image_expires_at'] <= at:
             data.update(snapshot=None, face_thumbnail=None,
                         images_purged_at=data['images_purged_at'] or at)
-        image = data['snapshot']
-        replaced = image is not None and (row is None or image != row.snapshot)
         if row is None:
             row = HumanVisit(**data)
             db.add(row)
@@ -674,14 +663,6 @@ class HumanJournal:
             for name, value in data.items():
                 setattr(row, name, value)
         db.flush()
-        if (replaced and photo_metadata is not None
-                and hashlib.sha256(image).hexdigest() == photo_metadata['sha256']):
-            metadata = db.get(HumanVisitPhotoMetadata, row.id)
-            if metadata is None:
-                db.add(HumanVisitPhotoMetadata(visit_id=row.id, **photo_metadata))
-            else:
-                for name, value in photo_metadata.items():
-                    setattr(metadata, name, value)
         return row
 
     def _write(self, command):
