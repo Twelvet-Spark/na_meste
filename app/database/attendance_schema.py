@@ -21,6 +21,12 @@ logger = logging.getLogger("app.database.attendance")
 BACKUP_DIR = BASE_DIR / "data" / "backups"
 SCHEMA_VERSION = 4
 _KNOWN_TABLES = frozenset(frozen.V1_TABLES) | frozenset(frozen.V3_TABLES) | {"work_sessions"}
+# Committed pairs from the released installers. Operator 0 with attendance 1
+# predates the first operator schema; 0/0 may be empty or pre-attendance.
+_ATTENDANCE_BY_OPERATOR = {
+    0: {0, 1}, 1: {1}, 2: {1}, 3: {1}, 4: {1},
+    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4},
+}
 _ROLE_TRIGGER = """CREATE TRIGGER attendance_camera_role_retained
 BEFORE UPDATE OF role ON attendance_cameras
 WHEN OLD.role IS NOT NULL AND NEW.role IS NULL
@@ -164,11 +170,12 @@ def initialize_attendance_schema(engine: Engine) -> None:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             attendance = _preflight(connection)
             operator_installed = operator_schema.preflight(connection)
-            if (attendance == SCHEMA_VERSION) != (operator_installed == operator_schema.VERSION):
-                raise _refuse("inconsistent attendance and operator versions")
+            if attendance not in _ATTENDANCE_BY_OPERATOR[operator_installed]:
+                raise _refuse(f"inconsistent attendance/operator versions ({attendance}/{operator_installed})")
             if attendance == SCHEMA_VERSION:
                 connection.commit()
                 return
+            operator_schema.check_legacy_source_revisions(connection, operator_installed)
             if _has_rows(connection):
                 _backup(connection)
             existing = _catalog(connection)

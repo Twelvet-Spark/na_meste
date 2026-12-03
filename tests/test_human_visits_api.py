@@ -66,7 +66,7 @@ def visit(engine, number=1, **changes):
                   track_id=number, source_revision=1, stream_id=str(UUID(int=200)),
                   started_at=STAMP - timedelta(seconds=7), last_seen_at=STAMP,
                   ended_at=None, end_reason=None, status="PROVISIONAL", employee_id=None,
-                  identity_state="UNKNOWN", global_id=None, last_bbox=[.1, .2, .4, .9],
+                  identity_state="UNKNOWN", last_bbox=[.1, .2, .4, .9],
                   max_person_score=.85, snapshot=PHOTO, face_thumbnail=FACE,
                   face_quality={"min_size": 90., "det_score": .92, "blur": 45., "aligned": True,
                                 "unambiguous": True, "embedding": [1.] * 512},

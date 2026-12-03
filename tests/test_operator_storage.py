@@ -39,19 +39,39 @@ LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
 BASE_TABLES = {"cameras", "employee_faces"}
 GLOBAL_DDL = (
     """CREATE TABLE global_persons (
-        id INTEGER PRIMARY KEY, employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
-        status VARCHAR(20) NOT NULL, last_camera_id INTEGER REFERENCES cameras(id) ON DELETE SET NULL,
-        last_track_id INTEGER, created_at DATETIME NOT NULL, last_seen_at DATETIME NOT NULL
+        id INTEGER NOT NULL,
+        employee_id INTEGER,
+        status VARCHAR(20) NOT NULL,
+        last_camera_id INTEGER,
+        last_track_id INTEGER,
+        created_at DATETIME NOT NULL,
+        last_seen_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE SET NULL,
+        FOREIGN KEY(last_camera_id) REFERENCES cameras (id) ON DELETE SET NULL
     )""",
     """CREATE TABLE global_observations (
-        id INTEGER PRIMARY KEY, global_id INTEGER NOT NULL REFERENCES global_persons(id) ON DELETE CASCADE,
-        camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE, track_id INTEGER NOT NULL,
-        embedding BLOB NOT NULL, snapshot BLOB, created_at DATETIME NOT NULL
+        id INTEGER NOT NULL,
+        global_id INTEGER NOT NULL,
+        camera_id INTEGER NOT NULL,
+        track_id INTEGER NOT NULL,
+        embedding BLOB NOT NULL,
+        snapshot BLOB,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(global_id) REFERENCES global_persons (id) ON DELETE CASCADE,
+        FOREIGN KEY(camera_id) REFERENCES cameras (id) ON DELETE CASCADE
     )""",
     """CREATE TABLE global_events (
-        id INTEGER PRIMARY KEY, global_id INTEGER NOT NULL REFERENCES global_persons(id) ON DELETE CASCADE,
-        event_type VARCHAR(30) NOT NULL, camera_id INTEGER, track_id INTEGER, payload VARCHAR(2000),
-        created_at DATETIME NOT NULL
+        id INTEGER NOT NULL,
+        global_id INTEGER NOT NULL,
+        event_type VARCHAR(30) NOT NULL,
+        camera_id INTEGER,
+        track_id INTEGER,
+        payload VARCHAR(2000),
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(global_id) REFERENCES global_persons (id) ON DELETE CASCADE
     )""",
     "CREATE INDEX ix_global_events_global_id ON global_events (global_id)",
     "CREATE INDEX ix_global_observations_camera_id ON global_observations (camera_id)",
@@ -876,7 +896,7 @@ def test_v4_ddl_failure_rolls_back_to_complete_v3():
 @test
 def test_v4_visit_references_and_face_data_survive_restart():
     from sqlalchemy.exc import IntegrityError
-    from app.database.models import Camera, Employee, EmployeeFace, FaceModelMetadata, HumanVisit, HumanVisitEvent
+    from app.database.models import Camera, CameraProfile, Employee, EmployeeFace, FaceModelMetadata, HumanVisit, HumanVisitEvent
     from datetime import timedelta
     with database() as (engine, _root):
         committed_v3(engine)
@@ -890,6 +910,7 @@ def test_v4_visit_references_and_face_data_survive_restart():
                           password="p", channel=1))
             db.add(EmployeeFace(id=73, employee_id=41, embedding=b"legacy", created_at=STAMP))
             db.flush()
+            db.add(CameraProfile(camera_id=13, ai_enabled=True, time_tracking=False))
             db.add(FaceModelMetadata(face_id=73, model_id="a" * 64,
                                      alignment_id="arcface-5pt-112-v1"))
             db.add(HumanVisit(id=visit_id, camera_id=13,
@@ -1619,6 +1640,69 @@ def test_group_name_uniqueness_and_schedule_constraints_are_enforced_in_sqlite()
             assert connection.exec_driver_sql("SELECT group_id FROM camera_profiles").scalar_one() is None
             connection.exec_driver_sql("DELETE FROM cameras WHERE id=12")
             assert connection.exec_driver_sql("SELECT count(*) FROM camera_recording_intervals").scalar_one() == 0
+
+
+@test
+def test_conflicting_global_table_is_not_treated_as_legacy_data():
+    for name in ("global_events", "GLOBAL_EVENTS", "global_observations", "global_persons"):
+        with database() as (engine, root):
+            with engine.begin() as connection:
+                connection.exec_driver_sql(f"CREATE TABLE {name} (message TEXT NOT NULL)")
+                connection.exec_driver_sql(f"INSERT INTO {name} VALUES ('Third-party event')")
+            refused_without_mutation(engine)
+            assert not (root / "backups").exists()
+    with database() as (engine, root):
+        legacy(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER third_party_global_event AFTER INSERT ON global_events BEGIN SELECT 1; END")
+        refused_without_mutation(engine)
+        assert not (root / "backups").exists()
+
+
+@test
+def test_unsupported_version_pairings_are_refused_without_backup_or_ddl():
+    for attendance in (0, 1, 2):
+        with database() as (engine, root):
+            committed_v8(engine, populated=False)
+            with engine.begin() as connection:
+                for table in frozen.V3_TABLES:
+                    connection.exec_driver_sql(f"DROP TABLE {table}")
+                if attendance:
+                    tables, indexes = frozen.SCHEMAS[attendance]
+                    for ddl in (*tables.values(), *indexes.values(), schema._ROLE_TRIGGER):
+                        connection.exec_driver_sql(ddl)
+                    connection.exec_driver_sql("INSERT INTO attendance_runtime (id,schema_version) VALUES (1,?)",
+                                               (attendance,))
+            refused_without_mutation(engine)
+            assert not (root / "backups").exists()
+
+
+@test
+def test_missing_legacy_camera_revision_with_newer_history_is_refused():
+    for history_table in ("human_visits", "recording_sessions", "recording_connections", "recording_segments",
+                          "camera_scenes"):
+        with database() as (engine, root):
+            committed_v8(engine)
+            with engine.begin() as connection:
+                populate_v8_history(connection)
+                for table in ("human_visits", "camera_scenes", "recording_sessions", "recording_connections",
+                              "recording_segments"):
+                    connection.exec_driver_sql(f"UPDATE {table} SET source_revision=?", (17 if table == history_table else 1,))
+                connection.exec_driver_sql("DELETE FROM attendance_cameras WHERE camera_id=12")
+            refused_without_mutation(engine)
+            assert not (root / "backups").exists()
+
+
+@test
+def test_restart_with_a_missing_source_profile_fails_closed():
+    with database() as (engine, root):
+        legacy(engine)
+        schema.initialize_attendance_schema(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DELETE FROM camera_profiles WHERE camera_id=12")
+        refused_without_mutation(engine)
+        assert len(list((root / "backups").glob("*.db"))) == 1
 
 
 if __name__ == "__main__":

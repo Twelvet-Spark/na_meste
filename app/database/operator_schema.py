@@ -353,7 +353,50 @@ V8_INDEXES = {
 }
 _V9_REMOVED = ("recognition_examples", "recognition_feedback", "human_visit_photo_metadata",
                "operator_learning_runtime", "human_visit_identity_revisions", "camera_scenes", "camera_archives")
-_LEGACY_GLOBAL = ("global_events", "global_observations", "global_persons")
+# SQLite DDL emitted by the original ORM, which created these before operator
+# schema versioning. Treat unknown objects with these names as collisions.
+_LEGACY_GLOBAL_TABLES = {
+    "global_events": """CREATE TABLE global_events (
+        id INTEGER NOT NULL,
+        global_id INTEGER NOT NULL,
+        event_type VARCHAR(30) NOT NULL,
+        camera_id INTEGER,
+        track_id INTEGER,
+        payload VARCHAR(2000),
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(global_id) REFERENCES global_persons (id) ON DELETE CASCADE
+    )""",
+    "global_observations": """CREATE TABLE global_observations (
+        id INTEGER NOT NULL,
+        global_id INTEGER NOT NULL,
+        camera_id INTEGER NOT NULL,
+        track_id INTEGER NOT NULL,
+        embedding BLOB NOT NULL,
+        snapshot BLOB,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(global_id) REFERENCES global_persons (id) ON DELETE CASCADE,
+        FOREIGN KEY(camera_id) REFERENCES cameras (id) ON DELETE CASCADE
+    )""",
+    "global_persons": """CREATE TABLE global_persons (
+        id INTEGER NOT NULL,
+        employee_id INTEGER,
+        status VARCHAR(20) NOT NULL,
+        last_camera_id INTEGER,
+        last_track_id INTEGER,
+        created_at DATETIME NOT NULL,
+        last_seen_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE SET NULL,
+        FOREIGN KEY(last_camera_id) REFERENCES cameras (id) ON DELETE SET NULL
+    )""",
+}
+_LEGACY_GLOBAL_INDEXES = {
+    "ix_global_events_global_id": ("global_events", "global_id"),
+    "ix_global_observations_camera_id": ("global_observations", "camera_id"),
+    "ix_global_observations_global_id": ("global_observations", "global_id"),
+}
 _VISIT_COLUMNS = ("id, camera_id, tracking_generation, track_id, source_revision, stream_id, started_at, "
                   "last_seen_at, ended_at, end_reason, status, employee_id, identity_state, last_bbox, "
                   "max_person_score, snapshot, face_thumbnail, face_quality, image_expires_at, images_purged_at")
@@ -437,6 +480,60 @@ def _refuse(detail):
     return RuntimeError(f"Operator schema refused: {detail}. Restore a verified backup or repair explicitly.")
 
 
+def _check_global_schema(catalog, installed, sql_key):
+    objects = {name for name, (_, _, table) in catalog.items()
+               if (table.lower() in _LEGACY_GLOBAL_TABLES or name.lower() in _LEGACY_GLOBAL_TABLES
+                   or name.lower() in _LEGACY_GLOBAL_INDEXES)}
+    if not objects:
+        return
+    if installed == VERSION:
+        raise _refuse("unexpected retired global tracking objects")
+    expected = {name: ("table", ddl, name) for name, ddl in _LEGACY_GLOBAL_TABLES.items() if name in objects}
+    expected.update({index: ("index", f"CREATE INDEX {index} ON {table} ({column})", table)
+                     for index, (table, column) in _LEGACY_GLOBAL_INDEXES.items() if table in expected})
+    if objects != expected.keys():
+        raise _refuse("unexpected or missing legacy global tracking objects")
+    for name, (kind, ddl, table) in expected.items():
+        actual_kind, actual_ddl, actual_table = catalog[name]
+        if actual_kind != kind or actual_table != table or sql_key(actual_ddl or "") != sql_key(ddl):
+            raise _refuse(f"legacy global tracking object {name} differs from the recognized schema")
+
+
+def _require_profiles(connection, catalog):
+    if "cameras" not in catalog:
+        raise _refuse("cameras missing from committed installation")
+    missing = connection.exec_driver_sql(
+        "SELECT id FROM cameras WHERE NOT EXISTS ("
+        "SELECT 1 FROM camera_profiles WHERE camera_id = cameras.id) LIMIT 1").first()
+    if missing is not None:
+        raise _refuse(f"camera {missing[0]} is missing its source profile")
+
+
+def check_legacy_source_revisions(connection, installed):
+    """Refuse to reset a lost revision when recorded data shows it exceeded 1."""
+    if installed < 3:
+        return
+    missing = connection.exec_driver_sql(
+        "SELECT 1 FROM cameras WHERE NOT EXISTS ("
+        "SELECT 1 FROM attendance_cameras WHERE camera_id = cameras.id) LIMIT 1").first()
+    if missing is None:
+        return
+    sources = [
+        ("recording_sessions AS evidence", "evidence.camera_id"),
+        ("recording_segments AS evidence", "evidence.camera_id"),
+        ("recording_connections AS evidence JOIN recording_sessions ON recording_sessions.id = evidence.session_id",
+         "recording_sessions.camera_id"),
+    ]
+    if installed >= 4:
+        sources.extend((f"{name} AS evidence", "evidence.camera_id") for name in ("human_visits", "camera_scenes"))
+    for source, camera_id in sources:
+        evidence = connection.exec_driver_sql(
+            f"SELECT {camera_id} FROM {source} WHERE evidence.source_revision > 1 AND NOT EXISTS ("
+            f"SELECT 1 FROM attendance_cameras AS a WHERE a.camera_id = {camera_id}) LIMIT 1").first()
+        if evidence is not None:
+            raise _refuse(f"camera {evidence[0]} is missing its persisted source revision")
+
+
 def preflight(connection):
     from app.database.attendance_schema import _catalog, _sql_key
 
@@ -457,8 +554,6 @@ def preflight(connection):
         expected_tables = SCHEMAS[installed]
         expected_indexes = INDEXES[installed]
         expected_triggers = V9_TRIGGERS if installed == 9 else {}
-        if installed == 9 and any(table in _LEGACY_GLOBAL for _, _, table in catalog.values()):
-            raise _refuse("unexpected retired global tracking objects")
         if owned != set(expected_tables) | set(expected_indexes) | set(expected_triggers):
             raise _refuse("partial or unexpected operator objects")
         for name, expected in expected_tables.items():
@@ -473,6 +568,9 @@ def preflight(connection):
             stored = catalog.get(name)
             if stored is None or stored[0] != "trigger" or _sql_key(stored[1] or "") != _sql_key(expected):
                 raise _refuse(f"trigger {name} differs from committed version {installed}")
+    _check_global_schema(catalog, installed, _sql_key)
+    if installed == VERSION:
+        _require_profiles(connection, catalog)
     employee = catalog.get("employees")
     if employee is None:
         if installed:
@@ -617,7 +715,7 @@ def install(connection, installed=0, *, attendance_installed=False):
         indexes = (ddl for name, ddl in V9_INDEXES.items()
                    if name.startswith(("ix_human_visits_", "ix_camera_profiles_")))
         connection.exec_driver_sql("UPDATE operator_schema SET version=9,updated_at=? WHERE id=1", (now,))
-    for table in _LEGACY_GLOBAL:
+    for table in _LEGACY_GLOBAL_TABLES:
         connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
     for ddl in (*indexes, *V9_TRIGGERS.values()):
         connection.exec_driver_sql(ddl)

@@ -30,7 +30,7 @@ from app.database.models import AttendanceRuntime, Camera, CameraProfile, Employ
 from app.services import camera_service, employee_service
 from app.services.attendance_evidence import encode_evidence
 from app.time_utils import attendance_iso, day_bounds, iso_local, utcnow
-from test_operator_storage import ATTENDANCE_TABLES, DROPPED_TABLES, REMOVED_ATTENDANCE, STAMP, dump, legacy
+from test_operator_storage import ATTENDANCE_TABLES, DROPPED_TABLES, REMOVED_ATTENDANCE, STAMP, committed_v5, dump, legacy
 from test_attendance_recognition import create_identity
 
 TESTS = []
@@ -285,14 +285,10 @@ def test_version_one_upgrade_keeps_source_revisions_and_backs_up_retired_gates()
 @test
 def test_version_two_upgrade_keeps_source_and_gallery_and_drops_history_after_backup():
     with database(False) as (engine, root):
-        legacy(engine, attendance=True, attendance_version=2)
+        committed_v5(engine)
         with engine.begin() as connection:
             connection.exec_driver_sql("UPDATE attendance_runtime SET gallery_revision=9")
-            connection.exec_driver_sql(
-                "INSERT INTO attendance_cameras (camera_id,role,enabled,revision,source_revision,line_start,"
-                "line_end,inside_point,door_kind,door_top,reference_width,reference_height,updated_at) VALUES "
-                "(12,'BOTH',1,3,2,'[0.2, 0.8]','[0.6, 0.8]','[0.4, 0.95]','DOOR','[[0.2, 0.1], [0.6, 0.1]]',"
-                "1000,500,'2026-11-11 04:00:00')")
+            connection.exec_driver_sql("UPDATE attendance_cameras SET source_revision=4 WHERE camera_id=12")
         before = dump(engine)
         first_ddl = []
 
@@ -319,7 +315,7 @@ def test_version_two_upgrade_keeps_source_and_gallery_and_drops_history_after_ba
         with Session(engine) as db:
             runtime = db.get(AttendanceRuntime, 1)
             assert runtime.schema_version == 4 and runtime.gallery_revision == 9
-            assert db.get(CameraProfile, 12).source_revision == 2
+            assert db.get(CameraProfile, 12).source_revision == 4
             # The new tables take rows, and from then on they protect the employee and camera.
             db.add(PresenceSegment(employee_id=41, camera_id=12, started_at=STAMP, last_seen_at=STAMP,
                                    face_seen=True))
