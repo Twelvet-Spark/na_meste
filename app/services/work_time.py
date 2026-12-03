@@ -20,7 +20,6 @@ class Span:
 
 @dataclass(frozen=True, slots=True)
 class Mark(Span):
-    face_seen: bool
     camera_id: int | None
 
 

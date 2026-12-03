@@ -89,7 +89,7 @@ Workplaces are optional labels, not schedules, time zones, geofences or attendan
 
 Continuous employee sightings no more than 60 seconds apart form a per-camera segment. Today's **LIVE** calculation bridges gaps up to `ATTENDANCE_LIVE_GAP_MINUTES` (default 35); a finished local day's **FINAL** calculation bridges up to `ATTENDANCE_DAY_GAP_MINUTES` (default 120). Longer absences are subtracted. Reports use `ATTENDANCE_UTC_OFFSET_MINUTES` (default **UTC+05:00**), not browser/server local time; midnight splits time.
 
-Only faces establish employee identity in new observations. Work time is calculated from stored presence segments only. JSON/CSV reports share one calculation and allow up to 366 inclusive dates.
+Work time uses only face-confirmed presence segments. Legacy appearance-only segments remain in the database but do not count, including when past days are recalculated. JSON, CSV and Excel share that calculation and allow up to 366 inclusive dates.
 
 **Upgrade warning:** attendance-v1/v2 → v3 deletes old events, sessions, evidence, review/coverage history and `presence_sessions` after a verified `data/backups/pre-attendance-<UTC>.db` backup. Employees, photos, cameras and stored geometry remain. Operator-v6 initializes `time_tracking = ai_enabled` for existing profiles. New history starts with new observations. Setup-transfer-v4 includes this switch; v3 imports inherit AI, v1/v2 imports enable it.
 

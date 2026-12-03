@@ -113,13 +113,15 @@ def workbook_has_numeric_daily_hours_thirty_hour_total_and_zero_hour_selected_em
 
 
 @test
-def empty_selection_still_produces_a_valid_workbook_and_full_name_survives_legacy_names():
+def appearance_only_export_has_zero_hours_and_keeps_the_legacy_full_name():
     with api() as (client, engine):
         people(engine)
+        seed(engine, 2, 1, local(9), local(10), face=False)
         book = excel(client, DAY_URL + '&employee_id=2')
         sheet = book['Рабочее время']
         assert sheet['C2'].value == 'Борис'
         assert sheet['A2'].value is None and sheet['B2'].value is None
+        assert sheet['E2'].value == timedelta(0)
         assert sheet['F2'].value == timedelta(0)
         book.close()
         book = excel(client, DAY_URL + '&workplace_id=1&employee_id=2')

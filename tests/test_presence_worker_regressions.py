@@ -26,11 +26,9 @@ def test(fn):
 
 class Presence:
     def __init__(self, engine):
-        self.engine, self.observations, self.crossings = engine, [], []
+        self.engine, self.observations = engine, []
     def observe(self, *args):
         self.observations.append(args)
-    def record_crossing(self, **kwargs):
-        self.crossings.append(kwargs)
 
 
 def outcome(packet, employee=1):
@@ -59,19 +57,16 @@ def publish(worker, readers, clock, employee=1, during=None):
 
 
 @test
-def time_off_committed_during_inference_blocks_both_sightings_and_crossings():
+def time_off_committed_during_inference_blocks_sightings():
     with database() as (engine, recorder):
         clock = Clock()
         worker, readers, _ = worker_for(engine, recorder, clock)
         presence = worker.presence = Presence(engine)
-        crossing = N(direction='ENTRY', confirmed_employee_id=1,
-                     track_key=(1, 'source-a', 'g', 7), crossing_index=0, occurred_at=clock.utc)
         def turn_off():
             with immediate_session(engine, publish=True) as db:
                 db.get(CameraProfile, 1).time_tracking = False
-        with patch.object(worker.doorway, 'process', return_value=[crossing]):
-            publish(worker, readers, clock, during=turn_off)
-        assert presence.observations == [] and presence.crossings == []
+        publish(worker, readers, clock, during=turn_off)
+        assert presence.observations == []
         assert worker.state.camera(1)['tracks'], 'TIME_OFF must not discard regular detection output'
 
 

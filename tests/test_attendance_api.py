@@ -84,6 +84,8 @@ DAY_URL = "from_date=2026-03-10&to_date=2026-03-10"
 def report_gives_final_day_hours_and_live_hours_for_a_running_day():
     with api() as (client, engine):
         seed_day(engine)
+        seed(engine, 1, 1, local(12, 30), local(14, 30), face=False)  # must not bridge the 3-hour gap
+        seed(engine, 2, 1, local(9), local(10), face=False)
         report = get(client, f"/api/attendance/report?{DAY_URL}")
         (row,) = report["rows"]
         assert row["worked_ms"] == 21600000 and row["method"] == "FINAL" and row["sessions"] == 2
@@ -93,6 +95,7 @@ def report_gives_final_day_hours_and_live_hours_for_a_running_day():
         assert (report["live_gap_minutes"], report["day_gap_minutes"], report["utc_offset_minutes"]) == (35, 120, 300)
     with api(EVENING) as (client, engine):
         seed_day(engine)
+        seed(engine, 1, 1, local(12, 30), local(14, 30), face=False)
         (row,) = get(client, f"/api/attendance/report?{DAY_URL}")["rows"]
         assert row["method"] == "LIVE" and row["worked_ms"] == 21600000
 
@@ -120,18 +123,21 @@ def report_period_must_be_one_to_366_days():
 
 
 @test
-def active_lists_employees_seen_within_the_live_gap_with_their_source():
+def active_only_counts_face_confirmed_segments_within_the_live_gap():
     with api(datetime(2026, 3, 10, 13, 10)) as (client, engine):
         seed(engine, 1, 1, local(9), local(12), face=True)
         seed(engine, 1, 2, local(15), local(18), face=True)      # ends 13:00 UTC, 10 min before as_of
         seed(engine, 2, 2, local(17), local(18), face=False)
+        seed(engine, 1, 1, local(18), local(18, 5), face=False)  # must not replace the last confirmed camera
         active = get(client, "/api/attendance/active")
         assert [(i["employee_name"], i["source"], i["last_camera_name"]) for i in active["items"]] == [
-            ("Анна", "FACE", "Зал"), ("Борис", "REID", "Зал")]
+            ("Анна", "FACE", "Зал")]
         anna = active["items"][0]
         assert anna["today_ms"] == 21600000 and anna["since"] == "2026-03-10T15:00:00+05:00"
+        assert anna["last_seen_at"] == "2026-03-10T18:00:00+05:00"
     with api(EVENING) as (client, engine):
         seed(engine, 1, 1, local(15), local(18), face=True)       # last seen 60 min ago
+        seed(engine, 1, 1, local(18, 30), local(18, 55), face=False)
         assert get(client, "/api/attendance/active")["items"] == []
 
 
@@ -148,7 +154,7 @@ def csv_export_has_bom_header_and_rows():
         assert lines[0] == ('"Дата";"Сотрудник";"Отработано (ч:мм)";"Минут";"Первое появление";'
                             '"Последнее появление";"Сессий";"Расчёт";"Примечания"')
         assert '"2026-03-10";"Анна";"6:00";"360";"09:00";"18:00";"2";"Итог дня";""' in lines
-        assert '"2026-03-10";"Борис";"1:00";"60";"09:00";"10:00";"1";"Итог дня";"только по внешности"' in lines
+        assert len(lines) == 2
 
 
 @test
@@ -156,6 +162,8 @@ def timeline_shows_one_bridged_session_and_ignores_retired_history():
     with api() as (client, engine):
         seed(engine, 1, 1, local(9), local(11, 40))
         seed(engine, 1, 2, local(12), local(15))
+        seed(engine, 1, 1, local(15), local(16), face=False)
+        seed(engine, 2, 1, local(9), local(10), face=False)
         with Session(engine) as db:
             db.add_all([
                 DoorCrossing(source_key="old-exit", camera_id=1, employee_id=1,
@@ -174,6 +182,10 @@ def timeline_shows_one_bridged_session_and_ignores_retired_history():
                                      "ended_at": "2026-03-10T15:00:00+05:00"}]
         assert [s["camera_name"] for s in line["segments"]] == ["Вход", "Зал"]
         assert not {"door_gaps", "crossings", "manual", "exclusions"} & line.keys()
+        empty = get(client, "/api/attendance/timeline?employee_id=2&date=2026-03-10")
+        assert empty["worked_ms"] == 0 and empty["sessions"] == empty["segments"] == []
+        with Session(engine) as db:
+            assert db.query(PresenceSegment).filter(PresenceSegment.face_seen.is_(False)).count() == 2
         get(client, "/api/attendance/timeline?employee_id=99&date=2026-03-10", 404)
 
 

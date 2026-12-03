@@ -27,8 +27,8 @@ def at(hours, minutes=0):
     return LOWER + timedelta(hours=hours, minutes=minutes)
 
 
-def seg(start, end, *, face=True, camera=1):
-    return Mark(start, end, face, camera)
+def seg(start, end, *, camera=1):
+    return Mark(start, end, camera)
 
 
 def ms(delta):
@@ -113,9 +113,9 @@ def single_sighting_is_presence_without_duration():
 
 @test
 def last_mark_is_the_segment_that_ended_last():
-    result = day(segments=[seg(at(9), at(10), face=True, camera=1), seg(at(9, 30), at(10, 20), face=False, camera=2)],
+    result = day(segments=[seg(at(9), at(10), camera=1), seg(at(9, 30), at(10, 20), camera=2)],
                  as_of=at(10, 30))
-    assert result.last_mark.camera_id == 2 and result.last_mark.face_seen is False
+    assert result.last_mark.camera_id == 2
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 """Work-time views built from one caller-owned SQLite read snapshot.
 
-Presence segments are loaded once and fed to the pure `compute_day`;
-nothing here decides what counts as work time.
+Only face-confirmed segments are loaded and fed to the pure `compute_day`.
 """
 import csv
 import io
@@ -27,16 +26,17 @@ _RANGE_ERROR = "Укажите период от 1 до 366 дней"
 
 def _inputs(db: Session, lower: datetime, upper: datetime, employee_id: int | None = None, *,
             employee_ids: list[int] | None = None) -> dict[int, list[Mark]]:
-    """Presence segments overlapping [lower, upper), grouped by employee."""
+    """Face-confirmed presence segments overlapping [lower, upper), by employee."""
     result: dict[int, list[Mark]] = defaultdict(list)
-    query = db.query(PresenceSegment).filter(
-        PresenceSegment.started_at < upper, PresenceSegment.last_seen_at >= lower)
+    segment = PresenceSegment
+    query = db.query(segment.employee_id, segment.camera_id, segment.started_at, segment.last_seen_at).filter(
+        segment.face_seen.is_(True), segment.started_at < upper, segment.last_seen_at >= lower)
     if employee_ids is not None:
-        query = query.filter(PresenceSegment.employee_id.in_(employee_ids))
+        query = query.filter(segment.employee_id.in_(employee_ids))
     elif employee_id is not None:
-        query = query.filter(PresenceSegment.employee_id == employee_id)
-    for row in query:
-        result[row.employee_id].append(Mark(row.started_at, row.last_seen_at, bool(row.face_seen), row.camera_id))
+        query = query.filter(segment.employee_id == employee_id)
+    for owner, camera_id, start, end in query:
+        result[owner].append(Mark(start, end, camera_id))
     return result
 
 
@@ -53,12 +53,6 @@ def _names(db: Session, ids) -> dict[int, str]:
     if not ids:
         return {}
     return {row.id: row.name for row in db.query(Employee.id, Employee.name).filter(Employee.id.in_(ids))}
-
-
-def _source(mark: Mark | None) -> str | None:
-    if mark is None:
-        return None
-    return "FACE" if mark.face_seen else "REID"
 
 
 def active_view(db: Session, as_of: datetime) -> dict:
@@ -79,7 +73,7 @@ def active_view(db: Session, as_of: datetime) -> dict:
             "employee_id": employee_id, "employee_name": names.get(employee_id, ""),
             "since": attendance_iso(session.start), "last_seen_at": attendance_iso(session.end),
             "last_camera_id": camera_id, "last_camera_name": cameras.get(camera_id),
-            "today_ms": _ms(result.worked), "source": _source(mark),
+            "today_ms": _ms(result.worked), "source": "FACE",
         })
     items.sort(key=lambda item: item["employee_name"])
     return {"as_of": attendance_iso(as_of), "items": items}
@@ -135,7 +129,7 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
                 "worked_ms": _ms(result.worked), "first_seen_at": attendance_iso(result.first),
                 "last_seen_at": attendance_iso(result.last), "sessions": len(result.sessions),
                 "method": result.method,
-                "face_seen": any(m.face_seen for m in overlapping),
+                "face_seen": True,
             })
             total = totals.setdefault(current, {"employee_id": current, "employee_name": names.get(current, ""),
                                                 "worked_ms": 0, "days": 0})
@@ -171,10 +165,9 @@ def report_csv(report: dict) -> bytes:
                      "Последнее появление", "Сессий", "Расчёт", "Примечания"))
     for row in report["rows"]:
         hours, minutes = _hours_minutes(row["worked_ms"])
-        notes = [] if row["face_seen"] else ["только по внешности"]
         writer.writerow((row["date"], _csv_text(row["employee_name"]), hours, minutes,
                          row["first_seen_at"][11:16], row["last_seen_at"][11:16], row["sessions"],
-                         "Итог дня" if row["method"] == "FINAL" else "День идёт", ", ".join(notes)))
+                         "Итог дня" if row["method"] == "FINAL" else "День идёт", ""))
     return output.getvalue().encode("utf-8-sig")
 
 
@@ -257,7 +250,7 @@ def timeline(db: Session, employee_id: int, day: date, as_of: datetime) -> dict:
                          for s in result.sessions],
             "segments": [{"camera_id": m.camera_id, "camera_name": cameras.get(m.camera_id),
                           "started_at": attendance_iso(m.start), "last_seen_at": attendance_iso(m.end),
-                          "face_seen": m.face_seen}
+                          "face_seen": True}
                          for m in sorted(segments, key=lambda m: (m.start, m.end))]}
 
 

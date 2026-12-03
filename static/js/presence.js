@@ -5,7 +5,6 @@ const $ = (id) => document.getElementById(id);
 const UI = window.OperatorUI;
 const api = UI.api;
 const state = { tab: null, employees: [], status: null, reportLoaded: false, warnings: '', activeLoad: 0, reportLoad: 0 };
-const sourceLabels = { FACE: 'по лицу', REID: 'по внешности' };
 
 function el(tag, text, className) { const node = document.createElement(tag); if (text != null) node.textContent = String(text); if (className) node.className = className; return node; }
 function button(text, action, className = 'btn') { const node = el('button', text, className); node.type = 'button'; node.onclick = action; return node; }
@@ -105,7 +104,7 @@ async function loadActive() {
     $('active-summary').textContent = `Обновлено ${clock(data.as_of)}`;
     $('active-rows').replaceChildren(...data.items.map((item) => row([
       employeeLink(item), clock(item.since), clock(item.last_seen_at), item.last_camera_name || `#${item.last_camera_id}`,
-      hm(item.today_ms), sourceLabels[item.source] || '—'])));
+      hm(item.today_ms)])));
     $('active-empty').hidden = data.items.length > 0;
   } catch (error) {
     if (load === state.activeLoad) showError('active-error', error);
@@ -129,11 +128,6 @@ function table(headers, bodyRows) {
   tbl.append(thead, tbody); wrap.append(tbl);
   return wrap;
 }
-function notes(item) {
-  const values = [];
-  if (!item.face_seen) values.push('только по внешности');
-  return values.join(', ');
-}
 async function loadReport() {
   const form = $('report-filter');
   if (form.getAttribute('aria-busy') === 'true') return;
@@ -153,7 +147,7 @@ async function loadReport() {
     history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     const results = $('report-results');
     results.replaceChildren(table(
-      ['Дата', 'Сотрудник', 'Отработано', 'Первое', 'Последнее', 'Сессий', 'Расчёт', 'Примечания'],
+      ['Дата', 'Сотрудник', 'Отработано', 'Первое', 'Последнее', 'Сессий', 'Расчёт'],
       data.rows.map(reportRow)));
     if (!data.rows.length) results.append(el('p', 'За выбранный период данных нет.', 'empty'));
     else results.append(el('h3', 'Итого за период'), table(
@@ -176,7 +170,7 @@ function reportRow(item) {
   const toggle = button(item.date, () => toggleTimeline(tr, toggle, item), 'btn ghost');
   toggle.setAttribute('aria-expanded', 'false');
   const tr = row([toggle, employeeLink(item), hm(item.worked_ms), clock(item.first_seen_at), clock(item.last_seen_at),
-    item.sessions, methodLabel(item.method), notes(item)]);
+    item.sessions, methodLabel(item.method)]);
   return tr;
 }
 async function toggleTimeline(tr, toggle, item) {
@@ -184,7 +178,7 @@ async function toggleTimeline(tr, toggle, item) {
     tr.nextElementSibling.remove(); toggle.setAttribute('aria-expanded', 'false'); return;
   }
   const detail = el('tr'); detail.dataset.detailFor = `${item.employee_id}:${item.date}`;
-  const cell = el('td'); cell.colSpan = 8; cell.append(el('p', 'Загрузка…', 'muted'));
+  const cell = el('td'); cell.colSpan = tr.cells.length; cell.append(el('p', 'Загрузка…', 'muted'));
   detail.append(cell); tr.after(detail); toggle.setAttribute('aria-expanded', 'true');
   try {
     const data = await api(`/api/attendance/timeline?${new URLSearchParams({ employee_id: item.employee_id, date: item.date })}`);
@@ -235,7 +229,7 @@ function timelineNodes(data) {
     el('p', `${methodLabel(data.method)} · отработано ${hm(data.worked_ms)}`),
     dayBar(data.date, data.sessions),
     ...list('Сессии', data.sessions, (s) => `${clock(s.started_at)}–${clock(s.ended_at)} (${hm(Date.parse(s.ended_at) - Date.parse(s.started_at))})`),
-    ...list('Наблюдения', data.segments, (s) => `${s.camera_name} · ${clock(s.started_at)}–${clock(s.last_seen_at)} · ${s.face_seen ? 'по лицу' : 'по внешности'}`),
+    ...list('Наблюдения', data.segments, (s) => `${s.camera_name} · ${clock(s.started_at)}–${clock(s.last_seen_at)}`),
   ];
 }
 $('report-filter').onsubmit = (event) => { event.preventDefault(); loadReport(); };

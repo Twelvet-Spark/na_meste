@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.ai.worker import DetectionState
 from app.api.cameras import api_camera_detections, api_list_cameras
 from app.config import settings
-from app.database.models import AttendanceCamera, AttendanceRuntime, CameraProfile
+from app.database.models import AttendanceRuntime, CameraProfile
 from test_attendance_frames import database, FrameReader
 
 
@@ -31,8 +31,7 @@ def response(db, state, mono, wall):
 
 def publish(db):
     state = DetectionState()
-    config = SimpleNamespace(gallery_revision=db.get(AttendanceRuntime, 1).gallery_revision,
-                             calibration_revision=db.get(AttendanceCamera, 1).revision)
+    config = SimpleNamespace(gallery_revision=db.get(AttendanceRuntime, 1).gallery_revision)
     reader = FrameReader('a', 1, 100.)
     with patch('app.ai.worker.time.monotonic', return_value=100.), patch('app.ai.worker.time.time', return_value=1000.):
         state.update(1, [detection()], packet=reader.buffer.latest(), configuration=config)
@@ -67,8 +66,7 @@ def test_fast_camera_stale_state_expires_even_while_frames_are_fresh():
 def test_overlay_projects_face_names_and_counts_in_detections_and_camera_list():
     with database() as db:
         state = DetectionState()
-        config = SimpleNamespace(gallery_revision=db.get(AttendanceRuntime, 1).gallery_revision,
-                                 calibration_revision=db.get(AttendanceCamera, 1).revision)
+        config = SimpleNamespace(gallery_revision=db.get(AttendanceRuntime, 1).gallery_revision)
         unknown, face = detection(), detection()
         face.track_id, face.bbox = 2, (.6, .15, .8, .8)
         with patch('app.ai.worker.time.monotonic', return_value=100.):
