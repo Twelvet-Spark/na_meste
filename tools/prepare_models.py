@@ -18,11 +18,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import types
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -65,6 +68,40 @@ def _verified(path: Path, spec: dict) -> bool:
     return True
 
 
+def _curl_download(url: str, stream, limit: int) -> None:
+    # Windows' own TLS stack (Schannel) fetches intermediate certificates that
+    # Python's ssl cannot. The caller still authenticates the bytes by SHA256.
+    curl = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+    command = [str(curl), "--fail", "--silent", "--show-error", "--location",
+               "--proto", "=https", "--proto-redir", "=https",
+               "--max-filesize", str(limit), "--max-time", "3600", "--output", "-", url]
+    if subprocess.run(command, stdout=stream, check=False).returncode:
+        raise BuildError(f"Artifact download failed: {url}")
+
+
+def _fetch(spec: dict, stream) -> None:
+    limit = spec.get("size", 1024 * 1024 * 1024)
+    try:
+        request = urllib.request.Request(spec["url"], headers={"User-Agent": "na-meste-model-builder/1"})
+        with urllib.request.urlopen(request, timeout=180) as response:
+            # Official GitHub/HF HTTPS CDN redirects are expected; never downgrade.
+            if hasattr(response, "geturl") and urllib.parse.urlsplit(response.geturl()).scheme != "https":
+                raise BuildError("Insecure artifact redirect")
+            size = 0
+            while block := response.read(1024 * 1024):
+                size += len(block)
+                if size > limit:
+                    raise BuildError("Artifact exceeds declared size")
+                stream.write(block)
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        stream.flush()
+        stream.seek(0)
+        stream.truncate()
+        _curl_download(spec["url"], stream, limit)
+
+
 def download_verified(spec: dict, cache: Path) -> Path:
     """Reuse only authenticated cache bytes; download to an unpublishable temp."""
     parsed = urllib.parse.urlsplit(spec["url"])
@@ -80,31 +117,25 @@ def download_verified(spec: dict, cache: Path) -> Path:
     named = cache / spec.get("cache_name", spec["sha256"])
     if named != destination and _verified(named, spec):
         return named
-    descriptor, name = tempfile.mkstemp(prefix="download-", suffix=".part", dir=cache)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            request = urllib.request.Request(spec["url"], headers={"User-Agent": "na-meste-model-builder/1"})
-            with urllib.request.urlopen(request, timeout=180) as response:
-                # Official GitHub/HF HTTPS CDN redirects are expected; never downgrade.
-                if hasattr(response, "geturl") and urllib.parse.urlsplit(response.geturl()).scheme != "https":
-                    raise BuildError("Insecure artifact redirect")
-                size = 0
-                while block := response.read(1024 * 1024):
-                    size += len(block)
-                    if size > spec.get("size", 1024 * 1024 * 1024):
-                        raise BuildError("Artifact exceeds declared size")
-                    stream.write(block)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if not _verified(temporary, spec):
-            raise BuildError(f"Artifact hash/size/blob mismatch: {spec['url']}")
-        os.replace(temporary, destination)
-        return destination
-    except (OSError, ValueError) as exc:
-        raise BuildError(f"Artifact download failed: {spec['url']}: {exc}") from exc
-    finally:
-        temporary.unlink(missing_ok=True)
+    failure = None
+    for _attempt in range(3):  # a dropped connection can silently return a short body
+        descriptor, name = tempfile.mkstemp(prefix="download-", suffix=".part", dir=cache)
+        temporary = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                _fetch(spec, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if _verified(temporary, spec):
+                os.replace(temporary, destination)
+                return destination
+            failure = BuildError(f"Artifact hash/size/blob mismatch: {spec['url']}")
+        except (OSError, ValueError) as exc:
+            failure = BuildError(f"Artifact download failed: {spec['url']}: {exc}")
+            failure.__cause__ = exc
+        finally:
+            temporary.unlink(missing_ok=True)
+    raise failure
 
 
 def _relative_file(root: Path, name: str) -> Path:
@@ -1015,8 +1046,7 @@ def prepare_bundle(output: Path, cache: Path, device: str, reference_image: Path
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "models/prepared",
-                        help="Inactive bundle destination; activate separately with update.bat models")
+    parser.add_argument("--output", type=Path, default=ROOT / "models/store-v1")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--cache", type=Path, default=ROOT / ".model-build/cache")
     parser.add_argument("--reference-image", type=Path, help="Optional authorized local image; never copied into the bundle")

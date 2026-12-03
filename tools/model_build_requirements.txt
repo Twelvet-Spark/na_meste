@@ -1,6 +1,5 @@
-# Export-only environment: python -m venv .model-build
-# Never install this file into the application/runtime environment.
-# CPython 3.14 Windows wheels; torch/torchvision pair verified from PyPI metadata.
+# Только для сборки моделей (tools/install.py делает это сам, в отдельном .model-build).
+# Не устанавливайте в окружение приложения. Колёса Windows для CPython 3.12.
 torch==2.15.0
 torchvision==0.29.2
 timm==1.0.31

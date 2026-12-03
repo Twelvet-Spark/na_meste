@@ -1,6 +1,6 @@
 # --- Python ---
 venv/
-.runtimes/
+.venv/
 .model-build/
 __pycache__/
 *.pyc

@@ -1,18 +1,21 @@
 @echo off
 setlocal
+chcp 65001 >nul
+rem Установка в один шаг: .venv, библиотеки, FFmpeg, модели, .env.
+rem Использование: install.bat [cpu|nvidia]. Без аргумента NVIDIA определяется автоматически.
 cd /d "%~dp0" || exit /b 1
 py -3.12 -c "import sys" >nul 2>&1
-if not errorlevel 1 goto :python_launcher
-set "PYTHON=%~dp0.venv\Scripts\python.exe"
-if not exist "%PYTHON%" set "PYTHON=%~dp0venv\Scripts\python.exe"
-if not exist "%PYTHON%" (
-  >&2 echo Python 3.12 x64 is required. Install it, reopen the terminal, and retry.
-  >&2 echo winget install --id Python.Python.3.12 -e
-  exit /b 1
-)
-"%PYTHON%" -I tools\deploy_bootstrap.py --root "%~dp0." install %*
-exit /b %ERRORLEVEL%
+if not errorlevel 1 goto install
+echo Python 3.12 не найден, устанавливаю через winget...
+winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
+py -3.12 -c "import sys" >nul 2>&1
+if not errorlevel 1 goto install
+echo Не удалось установить Python 3.12. Установите его с python.org и запустите install.bat снова.
+pause
+exit /b 1
 
-:python_launcher
-py -3.12 -I tools\deploy_bootstrap.py --root "%~dp0." install %*
-exit /b %ERRORLEVEL%
+:install
+py -3.12 -I tools\install.py %*
+set "EXIT_CODE=%ERRORLEVEL%"
+pause
+exit /b %EXIT_CODE%

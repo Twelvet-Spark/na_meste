@@ -4,66 +4,32 @@ Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-came
 
 **No application authentication.** Use localhost or a firewall-restricted trusted LAN/VPN only; never expose the app publicly. An operator name or `X-Operator-Request: 1` is not a verified identity.
 
-**Maintained fork:** [Twelvet-Spark/na_meste, main](https://github.com/Twelvet-Spark/na_meste/tree/main).
-The Russian [README](README.md) covers installation and recovery; [ATTENDANCE.md](ATTENDANCE.md) describes the current accounting rules.
+More detail: [README](README.md) (install/run), [docs/REFERENCE.md](docs/REFERENCE.md) (UI, API, tracking, configuration), [ATTENDANCE.md](ATTENDANCE.md) (work-time rules).
 
 ## 1. Install and run
 
-**Existing Windows installation:** run `start_server.bat`. It uses the managed `.runtimes` selection; without one it prefers `.venv`, then `venv`. An invalid selector fails closed. The launcher's exit code is preserved. Open **http://localhost:8000** unless `APP_PORT` is changed; API reference: `/docs`.
+**Install (Windows 10/11 x64):** run `install.bat` (`install.bat cpu` / `install.bat nvidia` forces a profile; NVIDIA is auto-detected). It installs CPython 3.12 with winget if missing, creates `.venv`, installs the hash-pinned libraries from `requirements/windows-<profile>.lock`, downloads checksum-verified FFmpeg into `bin/`, downloads and converts the licensed models into `models/store-v1` (long, several GB; the temporary `.model-build` environment is deleted on success) and creates `.env`. Re-running skips finished steps. The window stays open and ends with `Готово` or `ОШИБКА`. The NVIDIA driver and the [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) are not installed by the script.
+
+A new `.env` binds `APP_HOST=127.0.0.1`. For a trusted LAN set `APP_HOST=0.0.0.0` and restrict access with a firewall: there is no authentication. An existing `.env` is never overwritten. To rebuild the models, delete `models/store-v1` and run `install.bat` again.
+
+**Update:** stop the server, get the new code (`git pull`), run `install.bat` again, then start the server. Back up `data/` and `.env` first (section 8).
+
+**Run:** `start_server.bat` uses `.venv` (then `venv`). Open **http://localhost:8000** unless `APP_PORT` is changed; API reference: `/docs`.
 
 **Live face check:** from another terminal in the same installation, run
 `start_server.bat probe 3` (replace `3` with the camera ID in `/cameras/3`).
 After the start message, walk past that camera at the usual distance.
 The one-minute report uses existing AI results to show detected face sizes,
-match scores and reason codes. No second server, model runs, recordings or
-environment install. Repeat the command for a separate close-up pass. Reports
+match scores and reason codes. No second server, model runs or recordings.
+Repeat the command for a separate close-up pass. Reports
 under `data/face-probe/` contain no images, names or embeddings; the operator
 and the running app must both have write access there. The probe does not
-change face thresholds or attendance. Apply code updates through `update.bat apply`,
-which prepares a separate runtime; do not overwrite a running installation with Git or a ZIP.
+change face thresholds or attendance.
 Live recognition retries a missing or weak single face once at half the detector input size on the same native crop. Multiple faces are not retried; enrollment, similarity thresholds, and confirmation rules are unchanged.
 
-**Fresh Windows setup:** CPython **3.12 x64**, FFmpeg/ffprobe and the current [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) are prerequisites. ONNX Runtime's [Windows requirements](https://onnxruntime.ai/docs/install/#requirements) include the VC++ runtime; the probe verifies actual native loading rather than trusting a registry marker.
+**Video support is Windows 10/11, one application process.** Windows Job containment is required for all media children; there is no non-Windows fallback. Tool search is `FFMPEG_PATH` plus sibling ffprobe → project `bin/` → PATH.
 
-```bat
-winget install --id Python.Python.3.12 -e
-winget install --id Gyan.FFmpeg -e
-rem Reopen the terminal after installing prerequisites.
-install.bat --profile cpu --bundle C:\packages\models
-rem NVIDIA: use --profile nvidia; install a compatible NVIDIA driver separately.
-start_server.bat
-```
-
-Obtain the prepared model directory from the application maintainer, including `manifest.json`, referenced `generations/`, license notices and build reports. The installer does not invent a download source or export models. Code releases and bundles must come from a trusted distributor: file hashes detect corruption, not publisher identity.
-
-Normal installation requires the supplied `release.json`; missing inventory is an error, not permission to generate fresh hashes. Installing a deliberately trusted source checkout is a separate opt-in: `install.bat --from-source --profile cpu --bundle C:\packages\models`. This flag does not authenticate a source tree.
-
-For source installation, obtain the maintained fork, not the upstream repository:
-
-```bat
-git clone --branch main https://github.com/Twelvet-Spark/na_meste.git C:\source\na_meste
-cd /d C:\source\na_meste
-install.bat --from-source --profile cpu --bundle C:\packages\models
-```
-
-Run these commands in `cmd.exe` after installing prerequisites and obtaining the trusted model bundle. A GitHub source ZIP also requires `--from-source`; it is not a packaged release.
-
-Internet is used only for provisioning pinned public-PyPI wheels. `requirements/windows-cpu.lock` and `windows-nvidia.lock` pin transitive versions and SHA256; the latter also pins the selected wheel's CUDA/cuDNN runtime dependencies. No exporter/PyTorch is installed into the application environment. `requirements.txt` is development input, not the production install command. A new immutable `.runtimes/<id>` is prepared and checked before selection; an install failure never uninstalls or upgrades the old environment in place.
-
-New configurations bind localhost and disable Telegram. `--listen lan` explicitly opts into trusted-LAN access; protect it with a firewall, since there is no authentication. An existing `.env` is preserved. Local operation does not download models or dependencies; optional Telegram notifications need network access when explicitly configured.
-
-Preflight checks the effective configuration without opening the application DB, validates model contracts/hashes and declared license notices, runs FFmpeg/ffprobe under Windows containment, and executes synthetic model inputs to prove the selected provider actually ran. It does not connect cameras, migrate the gallery or certify camera capacity/recognition quality. A requested NVIDIA profile is not accepted on silent CPU fallback. For a standalone check with the server and watcher stopped:
-
-```bat
-update.bat doctor --profile cpu
-update.bat doctor --profile nvidia --inference
-```
-
-Without `--inference`, doctor verifies assets/media but reports inference as `NOT_RUN`. Missing Python, media tools, incompatible driver/runtime or insufficient disk space are errors with no automatic weakening of safeguards.
-
-**Video support remains Windows 10/11, one application process.** Windows Job containment is required for all media children; there is no non-Windows fallback. Tool search remains `FFMPEG_PATH` plus sibling ffprobe → project `bin/` → PATH.
-
-Models are separate deployment assets, not included in Git or setup transfer:
+Models are separate assets, not included in Git or setup transfer:
 
 | Asset | Behavior |
 |---|---|
@@ -73,75 +39,13 @@ Models are separate deployment assets, not included in Git or setup transfer:
 | Runtime face-session failure | `FACE_MODEL_UNAVAILABLE`: real person observations and generation-bound journal visits continue anonymously. Stale face votes/confirmations are cleared; retries keep the existing face cadence and recovery requires new evidence. No attendance credit is granted from failed face work. A person-detector failure still resets analysis continuity and uses the existing outage backoff. |
 | `body` / `scene` | Independent optional appearance linking / CPU-only outline assistance. |
 
-Use `start_server.bat` so the managed runtime selector is honored; a bare `python` from PATH may select another environment. Run **one server process**, no reload/multiple uvicorn workers: readers, tracks and queues are process-local. `AI_ENABLED=false` disables live inference, not the separate enrollment engine. No runtime path downloads models; old model-selector environment variables no longer select weights.
+The model preparer pins sources and hashes, retains notices, checks graphs and real inference, and publishes only after validation. Upstream license grants do not independently guarantee training-data rights. Run **one server process**, no reload/multiple uvicorn workers: readers, tracks and queues are process-local. `AI_ENABLED=false` disables live inference, not the separate enrollment engine. No runtime path downloads models.
 
 Startup automatically restores readers for all saved enabled cameras. Connecting is asynchronous; wait for `ONLINE`. Do **not** edit/save every camera after restart. Manual recording is not resumed.
 
-### Preparing the licensed bundle (separate build environment)
-
-```bat
-py -3.14 -m venv .model-build
-.model-build\Scripts\python.exe -m pip install -r tools\model_build_requirements.txt
-.model-build\Scripts\python.exe tools\prepare_models.py --output models/prepared --device cpu
-```
-
-Never install export-only PyTorch dependencies into the server environment. The preparer pins sources/hashes, retains notices, checks graphs and real inference, and publishes only after validation. Its default destination is the inactive `models/prepared`, not `models/store-v1`. Never choose the active manifest's directory as the build output. Activate through `update.bat models` below; upstream license grants do not independently guarantee training-data rights.
-
 ### Unattended Windows launch
 
-`run_server_task.bat` can be started at logon. It takes an OS-backed watcher lock, selects the current runtime, checks configuration/port and restarts a crashed server after five seconds. `data/app_run.log` is bounded to 5 MiB plus three rotated files. Oversized/no-newline output is bounded too. Invalid configuration, a busy port or interrupted maintenance fails explicitly rather than looping silently. Both watcher and foreground server honor the installation's maintenance guard.
-
-Stop **watcher and server** before backup, restore or activation. Do not kill an unrelated port listener or remove lock files: OS ownership, not lockfile existence, controls exclusion.
-
-### Safe update and rollback
-
-The maintainer packages code from an explicitly selected, reviewed source tree (no `.env`, data, models, Git or environments). The managed `app/`, `static/`, `tools/` and `requirements/` directories are recursively included: keep local diagnostics, archives and private files outside them.
-
-```bat
-update.bat package --source C:\source\na_meste --output C:\packages\release
-```
-
-On the target, stop server and watcher, then apply the unpacked release:
-
-```bat
-update.bat apply --release C:\packages\release --profile cpu
-rem Add --bundle C:\packages\models when code and models change together.
-rem Model-only update:
-update.bat models --bundle C:\packages\models --profile cpu
-```
-
-Preparation does not overwrite the active runtime. Before switching, the updater takes the maintenance lock, checks that configuration has not changed, and creates `data/deployment/backups/<id>`. The snapshot includes a SQLite-API backup (committed WAL included), old application files, `.env`, effective operator settings/topology, exact previous model manifest and runtime selector. The same backup occurs for model-only updates even with unchanged schema. Previous runtime environments and immutable model generations remain in place; **keep them with the snapshot**. Video/media files are neither copied nor deleted: this is update rollback, not a full disaster backup.
-
-Media roots must be separate from product directories and deployment state. An overlapping configuration such as `RECORDING_ROOT=static/recordings` is rejected before inventory/activation; the updater never relocates or deletes those recordings. Disposable staging and never-selected failed candidate environments are cleaned up; retained rollback environments/generations are not.
-
-Path separation must be provable, not inferred from different spellings. UNC shares and mapped/network drives that hide physical ancestry are refused with `BACKUP_PATH_CONTAINMENT_UNRESOLVED` when separation cannot be established. For a share pointing into the same machine, use its verified local path consistently; unrelated confirmed local volumes remain supported. Do not bypass this check or change a data path merely to make an update pass.
-
-The command prints the backup ID. Start `start_server.bat` explicitly after success. If startup or operational validation fails, stop both processes and restore explicitly:
-
-```bat
-update.bat rollback BACKUP_ID --restore-data
-```
-
-This restores the old code/configuration/DB, not a merge of observations. Current state is backed up first, including observations recorded after the update; keep the printed preservation ID. Recordings remain on disk; their latest DB metadata remains in that preserved snapshot. Protect snapshots with OS permissions: they contain credentials, face data and history. External SQLite/operator-settings/topology paths are included at their effective locations.
-
-Full rollback must resolve the **current** effective paths before mutation: if `DATABASE_URL` moved from A to B, both current B and any overwritten historical A are preserved. Invalid current configuration or an unusable selected interpreter blocks a new full rollback rather than guessing where recent history lives. Repair/review the configuration first; do not change its database path without separately protecting that database.
-
-An interrupted replacement leaves `data/deployment/pending.json`; launchers refuse to start mixed versions. Never delete this marker to bypass recovery:
-
-```bat
-update.bat recover
-rem If product entrypoints were damaged, read the UUID from:
-rem data\deployment\recovery\current.json
-py -3.12 data\deployment\recovery\UUID\tools\deploy_recover.py --root . recover
-```
-
-Complete rescue versions are published before destructive transactions; previous runners are retained. An interrupted rollback resumes with its original preservation snapshot ID, not a fresh snapshot of partially restored data. `recover` and `restore-settings` do not need application dependencies or a valid operator JSON; a new full `rollback` does need current path resolution. To restore only configuration from a known-good snapshot, without replacing history:
-
-```bat
-update.bat restore-settings BACKUP_ID
-```
-
-Existing broken settings are saved first. A configuration-only preservation snapshot cannot be used as a whole-application rollback. For a separate consistent update snapshot use `update.bat backup`; full media/disaster backup remains section 8.
+`run_server_task.bat` can be started at logon (shortcut in `shell:startup`). It waits while the configured port is busy, appends server output to `data/app_run.log` and restarts the server five seconds after it exits. Run only **one copy**: a busy port does not prove that this application owns it. Stop it before maintenance, otherwise the server starts again, and restart it after changing `APP_PORT`.
 
 ## 2. Connect Dahua devices
 
@@ -253,7 +157,7 @@ POST /api/cameras/1/test
 X-Operator-Request: 1
 ```
 
-Use current bodies/revisions/UUID request IDs from `/docs` and [README examples](README.md#curl-примеры). Do not use obsolete employee JSON creation, individual photo upload/delete or global-person merge examples. Setup transfer has stricter localhost-only rules below.
+Use current bodies/revisions/UUID request IDs from `/docs` and [reference examples](docs/REFERENCE.md#curl-примеры). Do not use obsolete employee JSON creation, individual photo upload/delete or global-person merge examples. Setup transfer has stricter localhost-only rules below.
 
 | Symptom | Check |
 |---|---|
@@ -263,15 +167,12 @@ Use current bodies/revisions/UUID request IDs from `/docs` and [README examples]
 | No automatic work time | `/api/attendance/status`: camera enabled/AI/time-tracking switches, live worker, model/gallery availability and recorder errors; then inspect real detections. Door calibration and CUDA are not admission requirements. |
 | Recording/playback unavailable | `/debug`: containment, storage ownership, quota/free space, FFmpeg/ffprobe/libx264, archive permissions/confirmed device offset. |
 | Config edit appears ignored | Compare active/pending values and precedence; restart. Do not reconnect every camera manually. |
-| `INSTALLATION_BUSY` / `INSTALLATION_BUSY_OR_RECOVERY_REQUIRED` | Stop both server and watcher. Check for an interrupted update and use `update.bat recover`; do not remove lock files or `pending.json`. |
-| `INSTALLATION_RUNTIME_MISSING` / `INSTALLATION_SELECTOR_INVALID_OR_RUNTIME_MISSING` | Check the selected runtime and installation prerequisites. Do not delete the selector to force a legacy fallback. |
-| `BACKUP_PATH_CONTAINMENT_UNRESOLVED` | The updater cannot prove path separation across namespaces. Review verified local paths; never bypass the guard or redirect a live database just to pass it. |
 
 ## 8. Backup and history protection
 
-Stop **watcher and all application processes** before a filesystem backup/restore. A lone copy of a live SQLite `.db` is unsafe: committed changes may still be in `-wal`. Use a consistent SQLite backup procedure or, after stopping, retain the database and any remaining `-wal`/`-shm` as one set. Never delete WAL manually.
+Stop **all application processes** (including `run_server_task.bat`) before a filesystem backup/restore. A lone copy of a live SQLite `.db` is unsafe: committed changes may still be in `-wal`. Use a consistent SQLite backup procedure or, after stopping, retain the database and any remaining `-wal`/`-shm` as one set. Never delete WAL manually.
 
-Back up application code, the actual `DATABASE_URL` location, `data/` (including `data/deployment/`), `.env`, the operator-settings file (including an external override path), models, retained `.runtimes/` environments and the topology in use. For a restore including video, also copy the complete `RECORDING_ROOT`, even if outside `data/`; a DB/index cannot recreate missing media. Update snapshots retain runtime/model generations in place, rather than copying their contents into each snapshot. Neither schema-migration nor update snapshots are a full installation backup. Verify restoration on a separate installation.
+Back up the actual `DATABASE_URL` location, `data/`, `.env`, the operator-settings file (including an external override path), `models/` and the topology in use. For a restore including video, also copy the complete `RECORDING_ROOT`, even if outside `data/`; a DB/index cannot recreate missing media. Schema-migration snapshots are not a full installation backup. Verify restoration on a separate installation.
 
 SQLite contains camera credentials, face embeddings/thumbnails, attendance history, human visits, learning examples, legacy/global observations and recording metadata. Raw video/cache live under the media root. Protect all of them and backups with OS access controls. Employee/camera history or pending journal work prevents deletion (409): deactivate/disable instead. Workplace archiving preserves assignments. Video and visit-image retention are separate policies; the legacy/global archive is not automatically purged by age.
 
@@ -307,10 +208,10 @@ The runner now exercises the actual `AIWorker`, deadline scheduler, durable jour
 
 Optional appearance work is budgeted against estimated native cost and remaining live-deadline slack. Native inference uses one person crop per call to avoid CUDA batch-shape changes; queued work can still be grouped for scheduling. Conservative timing estimates may defer appearance linking after a latency spike; person tracking and durable local visits do not depend on it.
 
-Use the interpreter selected in `data/deployment/runtime.json`; replace `RUNTIME_ID` below with its directory name. A legacy installation without a selector uses its existing `.venv` or `venv` instead. The evaluation inputs below are private operator-supplied files, not assets shipped with the repository.
+Run it with the application's interpreter (`.venv\Scripts\python.exe`). The evaluation inputs below are private operator-supplied files, not assets shipped with the repository.
 
 ```bat
-.runtimes\RUNTIME_ID\Scripts\python.exe tools\evaluate_cctv.py --manifest data/evaluation/store-recording.json --scene-prompts data/evaluation/scene-prompts.json --copies 10 --duration 900 --device cuda --report data/evaluation/production-replay-10.json
+.venv\Scripts\python.exe tools\evaluate_cctv.py --manifest data/evaluation/store-recording.json --scene-prompts data/evaluation/scene-prompts.json --copies 10 --duration 900 --device cuda --report data/evaluation/production-replay-10.json
 ```
 
 Warmup 30s is excluded; compare ordinary >=4.5 FPS (target 5), attendance >=8 FPS (target 10), p95 receipt-to-publication <=1s, worst rolling 60s windows, OOM/queues, journal integrity and concurrent-workload prerequisites. Run 30 copies only after 10 passes. Repeated single-view load does not establish multi-store accuracy or camera-exposure latency. Empty AI-floor output remains an unmet AI-floor acceptance result; never fill holes or fabricate an outline to clear it.

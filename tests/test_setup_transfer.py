@@ -422,19 +422,13 @@ def application_entrypoint_registers_transfer_service_and_routes():
     root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as directory:
         env = {**os.environ, "DATABASE_URL": "sqlite:///" + str(Path(directory)/"app.db"),
-               "NA_MESTE_EVALUATION_ROOT": directory,
                "OPERATOR_SETTINGS_PATH": str(Path(directory)/"settings.json"),
                "RECORDING_ROOT": str(Path(directory)/"recordings"), "AI_ENABLED": "false",
                "TELEGRAM_ENABLED": "false", "AI_MODEL_MANIFEST": str(Path(directory)/"missing-model-manifest.json"),
                "PYTHONPATH": str(root) + os.pathsep + str(root/"tests")}
         code = """
 import asyncio
-import os
-from pathlib import Path
 import main
-main.BASE_DIR = Path(os.environ["OPERATOR_SETTINGS_PATH"]).parent
-main.settings.ai_model_manifest = str(main.BASE_DIR / "missing-model-manifest.json")
-main.settings.ai_enabled = False
 from operator_test_support import Client
 main.build_enroll_engine = lambda *args, **kwargs: None
 async def check():

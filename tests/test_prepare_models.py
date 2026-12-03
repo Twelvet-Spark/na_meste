@@ -327,6 +327,43 @@ class PrepareBoundaryTests(unittest.TestCase):
             self.assertEqual(cached.read_bytes(), b"existing corrupt bytes")
             self.assertEqual(list(cache.glob("*.part")), [])
 
+    def test_certificate_failure_uses_system_downloader_and_still_verifies_hash(self):
+        certificate = prepare.urllib.error.URLError(prepare.ssl.SSLCertVerificationError("missing intermediate"))
+        for payload, valid in ((b"approved artifact", True), (b"substituted bytes", False)):
+            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as directory:
+                cache = Path(directory)
+                with patch.object(prepare.urllib.request, "urlopen", side_effect=certificate), \
+                        patch.object(prepare, "_curl_download",
+                                     side_effect=lambda url, stream, limit, data=payload: stream.write(data)):
+                    if valid:
+                        self.assertEqual(prepare.download_verified(artifact(), cache).read_bytes(), payload)
+                    else:
+                        with self.assertRaises(prepare.BuildError):
+                            prepare.download_verified(artifact(), cache)
+                        self.assertEqual(list(cache.iterdir()), [])
+
+    def test_ordinary_network_failure_never_falls_back_to_system_downloader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(prepare.urllib.request, "urlopen",
+                              side_effect=prepare.urllib.error.URLError("offline")), \
+                    patch.object(prepare, "_curl_download", side_effect=AssertionError("fallback")):
+                with self.assertRaises(prepare.BuildError):
+                    prepare.download_verified(artifact(), Path(directory))
+
+    def test_truncated_download_is_retried_then_verified_and_gives_up_after_three_attempts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            responses = [io.BytesIO(b"approved"), io.BytesIO(b"approved artifact")]
+            with patch.object(prepare.urllib.request, "urlopen", side_effect=responses):
+                path = prepare.download_verified(artifact(), Path(directory))
+            self.assertEqual(path.read_bytes(), b"approved artifact")
+        with tempfile.TemporaryDirectory() as directory:
+            truncated = [io.BytesIO(b"approved") for _ in range(5)]
+            with patch.object(prepare.urllib.request, "urlopen", side_effect=truncated) as opened:
+                with self.assertRaises(prepare.BuildError):
+                    prepare.download_verified(artifact(), Path(directory))
+            self.assertEqual(opened.call_count, 3)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
     def test_interrupted_download_leaves_no_usable_artifact(self):
         class Interrupted(io.BytesIO):
             def read(self, size=-1):
