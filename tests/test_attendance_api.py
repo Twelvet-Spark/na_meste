@@ -213,6 +213,67 @@ def active_only_counts_face_confirmed_segments_within_the_live_gap():
         seed(engine, 1, 1, local(18, 30), local(18, 55), face=False)
         assert get(client, "/api/attendance/active")["items"] == []
 
+
+@test
+def active_keeps_the_last_camera_across_local_midnight_without_adding_today_hours():
+    with api(local(0, 3)) as (client, engine):
+        seed(engine, 1, 2, local(-1, 50), local(-1, 58))
+        seed(engine, 2, 1, local(-1), local(-1, 27))
+        active = get(client, "/api/attendance/active")
+        assert active["employee_count"] == 2 and len(active["items"]) == 1
+        anna, = active["items"]
+        assert (anna["employee_id"], anna["since"], anna["last_seen_at"], anna["last_camera_name"], anna["today_ms"]) == (
+            1, "2026-03-09T23:50:00+05:00", "2026-03-09T23:58:00+05:00", "Зал", 0)
+        assert get(client, f"/api/attendance/report?{DAY_URL}")["rows"] == []
+        seed(engine, 1, 1, local(0, 2), local(0, 3))
+        anna, = get(client, "/api/attendance/active")["items"]
+        assert anna["since"] == "2026-03-09T23:50:00+05:00"
+        assert anna["last_camera_name"] == "Вход" and anna["today_ms"] == 60_000
+
+
+@test
+def active_clips_segments_crossing_as_of_without_counting_a_future_only_segment():
+    with api(local(0, 3)) as (client, engine):
+        seed(engine, 1, 2, local(-1, 58), local(0, 4))
+        seed(engine, 2, 1, local(0, 4), local(0, 5))
+        anna, = get(client, "/api/attendance/active")["items"]
+        assert (anna["employee_id"], anna["since"], anna["last_seen_at"], anna["last_camera_name"], anna["today_ms"]) == (
+            1, "2026-03-09T23:58:00+05:00", "2026-03-10T00:03:00+05:00", "Зал", 180_000)
+
+
+@test
+def compact_directory_does_not_mix_a_rename_and_reassignment_across_selects():
+    with api() as (client, engine):
+        with engine.connect() as db:
+            assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+        with Session(engine) as db:
+            db.add_all([Workplace(id=1, name="Склад", name_key="склад"),
+                        Workplace(id=2, name="Офис", name_key="офис")])
+            db.flush()
+            db.add(EmployeeWorkplace(employee_id=1, workplace_id=1))
+            db.commit()
+        moved = False
+
+        def move_before_reading_assignments(_connection, _cursor, statement, *_args):
+            nonlocal moved
+            if not moved and statement.lstrip().startswith("SELECT employee_workplaces.employee_id"):
+                moved = True
+                with Session(engine) as writer:
+                    writer.get(Employee, 1).name = "Анастасия"
+                    writer.get(EmployeeWorkplace, (1, 1)).workplace_id = 2
+                    writer.commit()
+
+        def identity():
+            anna = next(row for row in get(client, "/api/employees?compact=true") if row["id"] == 1)
+            return anna["name"], [place["name"] for place in anna["workplaces"]]
+
+        event.listen(engine, "before_cursor_execute", move_before_reading_assignments)
+        try:
+            assert identity() == ("Анна", ["Склад"])
+        finally:
+            event.remove(engine, "before_cursor_execute", move_before_reading_assignments)
+        assert moved and identity() == ("Анастасия", ["Офис"])
+
 @test
 def live_projection_counts_unique_enabled_staff_and_uses_their_first_available_photo():
     with api(datetime(2026, 3, 10, 13, 10)) as (client, engine):

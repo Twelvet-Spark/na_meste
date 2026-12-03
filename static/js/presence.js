@@ -5,10 +5,12 @@
   const $ = (id) => document.getElementById(id);
   const form = $('report-filter');
   const fields = form.elements;
+  const submit = form.querySelector('[type="submit"]');
   const filterNames = ['from_date', 'to_date', 'employee_id', 'workplace_id', 'employee_status'];
   const cards = $('active-cards');
   const results = $('report-results');
   let tab, activePending = false, activeSignature, calendar, preparing = false, reportRequest;
+  let presetRequest, appliedPreset;
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -30,7 +32,7 @@
     return node;
   }
 
-  function activeCard(person) {
+  function activeCard(person, today) {
     const card = el('article', null, 'card presence-card');
     const avatar = el('span', 'Нет фото', 'presence-photo');
     if (person.thumbnail_url) {
@@ -44,16 +46,17 @@
     const title = el('h4'); title.append(link);
     const header = el('div', null, 'presence-person'); header.append(avatar, title);
     const details = el('dl');
+    const seenAt = (iso) => iso.startsWith(today) ? clock(iso) : `${shortDate(iso)} · ${clock(iso)}`;
     for (const [label, value] of [
-      ['На месте с', clock(person.since)], ['Последний раз', clock(person.last_seen_at)],
+      ['На месте с', seenAt(person.since)], ['Последний раз', seenAt(person.last_seen_at)],
       ['Камера', person.last_camera_name ?? '—'], ['Сегодня', duration(person.today_ms)],
     ]) details.append(el('dt', label), el('dd', value));
     card.append(header, details);
     return card;
   }
 
-  function renderActive(items) {
-    const signature = JSON.stringify(items);
+  function renderActive(items, today) {
+    const signature = JSON.stringify([today, items]);
     if (signature === activeSignature) return;
     activeSignature = signature;
     const focused = cards.contains(document.activeElement) ? document.activeElement : null;
@@ -74,7 +77,7 @@
       const title = el('h3', group.name + (group.active ? '' : ' (архив)'));
       const grid = el('div', null, 'card-grid');
       for (const person of group.people) {
-        const card = activeCard(person);
+        const card = activeCard(person, today);
         if (href === `/employees/${person.employee_id}`) {
           const link = card.querySelector('a');
           alternateFocus ||= link;
@@ -99,7 +102,7 @@
       message($('active-status'), warning, warning ? 'error' : '');
       $('active-count').textContent = `На месте ${data.items.length} из ${data.employee_count}`;
       $('active-as-of').textContent = `На ${clock(data.as_of)} · UTC${data.as_of.slice(-6)}`;
-      renderActive(data.items);
+      renderActive(data.items, data.as_of.slice(0, 10));
       $('active-empty').hidden = !!data.items.length || !!warning;
     } catch (error) {
       message($('active-status'), error.connection ? 'Данные о присутствии недоступны.' : `Присутствие недоступно: ${error.message}`, 'error');
@@ -115,8 +118,41 @@
   }
 
   function setPeriod(name) {
-    if (!calendar || name === 'custom') return;
-    [fields.from_date.value, fields.to_date.value] = period(calendar.as_of.slice(0, 10), name);
+    if (name !== 'custom') {
+      [fields.from_date.value, fields.to_date.value] = period(calendar.as_of.slice(0, 10), name);
+    }
+    appliedPreset = name;
+  }
+  function cancelPreset() {
+    if (!presetRequest) return;
+    presetRequest.abort();
+    presetRequest = null;
+    submit.disabled = false;
+  }
+  async function refreshPreset(name) {
+    cancelPreset();
+    invalidate();
+    const controller = presetRequest = new AbortController();
+    const { signal } = controller;
+    submit.disabled = true;
+    $('report-summary').textContent = 'Уточняем даты периода…';
+    try {
+      const local = await UI.api('/api/attendance/calendar', { signal });
+      if (signal.aborted) return;
+      calendar = local;
+      reportZone();
+      setPeriod(name);
+    } catch (error) {
+      if (signal.aborted) return;
+      fields.period.value = appliedPreset = 'custom';
+      message($('report-error'), 'Не удалось уточнить даты. Выберите период ещё раз или задайте даты вручную.', 'error');
+    } finally {
+      if (!signal.aborted) {
+        presetRequest = null;
+        submit.disabled = false;
+        $('report-summary').textContent = '';
+      }
+    }
   }
   function invalidate() {
     reportRequest?.abort(); reportRequest = null;
@@ -150,7 +186,7 @@
       fields.workplace_id.append(...places.map((place) => new Option(place.name + (place.active ? '' : ' (архив)'), place.id)));
       const params = new URLSearchParams(location.search);
       setPeriod(fields.period.value);
-      if (params.has('from_date') || params.has('to_date')) fields.period.value = 'custom';
+      if (params.has('from_date') || params.has('to_date')) fields.period.value = appliedPreset = 'custom';
       for (const key of filterNames) {
         if (!params.has(key)) continue;
         const control = fields[key];
@@ -173,6 +209,7 @@
   }
 
   async function loadReport() {
+    if (presetRequest) return;
     if (!calendar) { prepareReport(); return; }
     invalidate();
     const controller = reportRequest = new AbortController();
@@ -332,10 +369,27 @@
   form.addEventListener('submit', (event) => { event.preventDefault(); loadReport(); });
   form.addEventListener('input', (event) => {
     const name = event.target.name;
-    if (name === 'period') setPeriod(fields.period.value);
-    if (name === 'from_date' || name === 'to_date') fields.period.value = 'custom';
+    if (name === 'period' && fields.period.value !== 'custom') {
+      refreshPreset(fields.period.value);
+      return;
+    }
+    if (name === 'period' || name === 'from_date' || name === 'to_date') {
+      cancelPreset();
+      fields.period.value = appliedPreset = 'custom';
+    }
     if (name === 'period' || filterNames.includes(name)) invalidate();
   });
+  function repeatPreset(event) {
+    // Clicking or pressing Space on a selected radio does not change its value.
+    if (event.type === 'keydown' && (event.key !== ' ' || event.repeat)) return;
+    const control = event.target;
+    if (control.name !== 'period' || control.value === 'custom' || control.value !== appliedPreset ||
+        !control.checked || presetRequest) return;
+    event.preventDefault();
+    refreshPreset(control.value);
+  }
+  form.addEventListener('click', repeatPreset);
+  form.addEventListener('keydown', repeatPreset);
   UI.tabs(document.querySelector('[role="tablist"]'), { onChange(name) {
     tab = name;
     if (name === 'now') loadActive();

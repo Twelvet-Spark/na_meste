@@ -57,27 +57,33 @@ def _ms(value: timedelta) -> int:
 def active_view(db: Session, as_of: datetime) -> dict:
     """Live, face-confirmed observations for employees who still participate in recognition."""
     lower, upper = day_bounds(local_date(as_of))
+    live_gap, _ = attendance_gaps()
+    bridge = timedelta(minutes=live_gap)
+    threshold = as_of - bridge
     segment = PresenceSegment
     inputs = defaultdict(list)
     query = select(segment.employee_id, segment.camera_id, segment.started_at, segment.last_seen_at).join(
         Employee, Employee.id == segment.employee_id).where(
-            *_face_overlap(lower, upper), Employee.active.is_(True), segment.last_seen_at <= as_of)
+            *_face_overlap(lower - bridge, upper), Employee.active.is_(True), segment.started_at <= as_of)
     for owner, camera_id, start, end in db.execute(query):
-        inputs[owner].append(Mark(start, end, camera_id))
-    live_gap, _ = attendance_gaps()
-    threshold = as_of - timedelta(minutes=live_gap)
+        inputs[owner].append(Mark(start, min(end, as_of), camera_id))
     live = {}
     camera_ids = set()
     for owner, segments in inputs.items():
         if not any(mark.end >= threshold for mark in segments):
             continue
-        result = compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
+        # Presence bridges midnight; the timesheet still clips work independently to today.
+        earliest = min(mark.start for mark in segments)
+        result = compute_day(segments=segments, lower=min(lower, earliest), upper=upper, as_of=as_of,
+                             gap_minutes=live_gap)
         session = result.sessions[-1]
         camera_id = result.last_mark.camera_id
+        today = (compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
+                 if earliest < lower else result)
         camera_ids.add(camera_id)
         live[owner] = {
             "since": attendance_iso(session.start), "last_seen_at": attendance_iso(session.end),
-            "last_camera_id": camera_id, "today_ms": _ms(result.worked), "source": "FACE",
+            "last_camera_id": camera_id, "today_ms": _ms(today.worked), "source": "FACE",
         }
     items = []
     if live:
