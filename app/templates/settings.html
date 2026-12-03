@@ -6,18 +6,69 @@
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/settings.css">{% endblock %}
 {% block content %}
 <div class="container settings-workspace">
-  <section class="panel" aria-labelledby="runtime-heading">
-    <div class="panel-head"><h2 id="runtime-heading">Состояние AI</h2><button type="button" class="btn" id="runtime-refresh">Обновить состояние AI</button></div>
-    <p id="runtime-status" class="muted small" role="status">Загрузка состояния…</p>
-    <dl id="runtime-facts" class="attendance-facts"></dl>
-    <details><summary>Обработка камер</summary><ul id="runtime-cameras"></ul></details>
-    <p class="muted small">Это состояние работающего процесса, а не черновик настроек ниже. Подробные причины и очереди — в диагностике.</p>
+  <p id="settings-connection" class="settings-connection muted small" role="status">Загрузка настроек…</p>
+  <p id="settings-load-error" class="form-status" role="status"></p>
+  <button type="button" class="btn" id="settings-retry" hidden>Повторить загрузку</button>
+  <form id="settings-form" autocomplete="off">
+    <fieldset id="settings-controls" class="plain-fieldset" disabled>
+      <div class="settings-categories">
+        <section class="panel" aria-labelledby="ai-heading">
+          <h2 id="ai-heading">Распознавание</h2>
+          <div id="settings-ai" class="settings-grid"></div>
+        </section>
+        <section class="panel" aria-labelledby="attendance-heading">
+          <h2 id="attendance-heading">Рабочее время</h2>
+          <p id="settings-offset" class="muted small"></p>
+          <div id="settings-attendance" class="settings-grid"></div>
+        </section>
+        <section class="panel" aria-labelledby="video-heading">
+          <h2 id="video-heading">Видео и хранение</h2>
+          <div id="settings-video" class="settings-grid"></div>
+        </section>
+        <section class="panel" aria-labelledby="notifications-heading">
+          <h2 id="notifications-heading">Telegram</h2>
+          <div id="settings-notifications" class="settings-grid"></div>
+          <p id="settings-token-state" class="muted small"></p>
+          <div class="form-actions">
+            <button type="button" class="btn" id="settings-clear-token">Очистить токен</button>
+            <button type="button" class="btn" id="settings-test-telegram" aria-describedby="settings-telegram-help">Отправить тестовое сообщение</button>
+          </div>
+          <p id="settings-telegram-help" class="muted small">Тест использует сохранённые настройки, не черновик.</p>
+          <p id="settings-telegram-message" class="form-status" role="status"></p>
+        </section>
+      </div>
+      <div class="panel settings-save">
+        <div class="form-actions"><button class="btn primary" type="submit" id="settings-save">Сохранить и применить</button><button class="btn" type="button" id="settings-cancel">Отменить черновик</button></div>
+        <p id="settings-message" class="form-status" role="status"></p>
+        <div id="settings-conflict" class="request-notice" hidden>
+          <p>Версия настроек изменилась. Сверьте изменения: черновик остался в этой вкладке.</p>
+          <button type="button" class="btn" id="settings-review">Сверить с сервером</button>
+          <div id="settings-review-panel" hidden>
+            <ul id="settings-review-list" class="settings-diff"></ul>
+            <button type="button" class="btn" id="settings-rebase">Перенести черновик на новую версию</button>
+          </div>
+        </div>
+        <details class="settings-help">
+          <summary>Как применяются настройки</summary>
+          <p class="muted small">Перезапуск не нужен. Смена устройства заново загружает модели, не останавливая камеры и запись. Поля из окружения меняет только администратор. Сброс переопределения возвращает значение из развёртывания или по умолчанию. Квота видео может сократить срок хранения.</p>
+        </details>
+      </div>
+    </fieldset>
+  </form>
+  <section class="panel settings-directory" aria-labelledby="workplaces-heading">
+    <div class="panel-head"><h2 id="workplaces-heading">Рабочие места</h2><button type="button" class="btn" id="workplace-add">Добавить рабочее место</button></div>
+    <ul id="settings-workplaces" class="settings-workplaces"></ul>
+    <p id="workplace-status" class="form-status" role="status">Загрузка рабочих мест…</p>
+    <button type="button" class="btn" id="workplace-retry" hidden>Повторить загрузку рабочих мест</button>
   </section>
-  <section class="panel" id="setup-transfer" aria-labelledby="transfer-heading">
-    <h2 id="transfer-heading">Перенос на другой компьютер</h2>
-    <p>Камеры с паролями, группы и расписания записи, рабочие места, сотрудники и сохранённые образцы лиц. <strong>Без видео и истории.</strong> Исходные фотографии не хранятся — переносятся миниатюры лиц и данные распознавания.</p>
-    <p class="request-notice">Файл зашифрован вашим паролем. Храните его как секрет; забытый пароль восстановить нельзя. Импорт доступен только в пустую установку. Старые миниатюры подготавливаются для текущей модели; непригодные образцы потребуется заменить. Максимум 64 МиБ.</p>
-    <p id="transfer-status" class="form-status" role="status" aria-live="polite">Проверка доступности переноса…</p>
+  <details class="panel" id="setup-transfer">
+    <summary>Перенос на другой компьютер</summary>
+    <p class="muted">Зашифрованный файл настроек переноса без видео и истории. Импорт — только в пустую установку.</p>
+    <details class="settings-help">
+      <summary>Что входит и как хранить файл</summary>
+      <p class="muted small">Камеры с паролями, группы, расписания, рабочие места, сотрудники, миниатюры и данные распознавания. Исходные фотографии, настройки приложения и VPN не переносятся. Храните файл и пароль отдельно: забытый пароль не восстановить. Максимум 64 МиБ.</p>
+    </details>
+    <p id="transfer-status" class="form-status" role="status">Проверка доступности переноса…</p>
     <button class="btn" type="button" id="transfer-retry" hidden>Повторить проверку</button>
     <fieldset class="plain-fieldset" id="transfer-controls" disabled>
       <div class="settings-grid">
@@ -25,7 +76,7 @@
           <h3>Экспорт с этого компьютера</h3>
           <label class="field" for="transfer-export-password">Пароль файла<input id="transfer-export-password" type="password" autocomplete="new-password" required maxlength="1024" aria-describedby="transfer-password-help"></label>
           <label class="field" for="transfer-export-confirm">Повторите пароль<input id="transfer-export-confirm" type="password" autocomplete="new-password" required maxlength="1024"></label>
-          <p class="field-help" id="transfer-password-help">Не менее 12 байт UTF-8. Рекомендуется длинная уникальная парольная фраза.</p>
+          <p class="field-help" id="transfer-password-help">Не менее 12 байт UTF-8. Лучше использовать длинную парольную фразу.</p>
           <button class="btn primary" type="submit">Скачать файл переноса</button>
         </form>
         <form id="transfer-import-form" autocomplete="off">
@@ -36,68 +87,14 @@
         </form>
       </div>
       <div id="transfer-preview" hidden>
-        <h3>Будет импортировано</h3>
+        <h3 id="transfer-preview-heading" tabindex="-1">Состав файла переноса</h3>
         <ul id="transfer-counts"></ul>
         <ul id="transfer-warnings"></ul>
-        <p>Настройки приложения, VPN, история и видео не переносятся.</p>
         <button class="btn primary" type="button" id="transfer-import-button">Подтвердить импорт</button>
       </div>
     </fieldset>
-    <p id="transfer-message" class="form-status" role="status" aria-live="polite"></p>
-  </section>
-  <p id="settings-connection" class="muted small" role="status" aria-live="polite">Загрузка настроек…</p>
-  <div id="settings-conflict" class="request-notice" hidden>
-    <p>На сервере появилась другая версия настроек. Ваш черновик и исходная версия сохранены в этой вкладке. Перед повторной отправкой сверьте изменения.</p>
-    <button type="button" class="btn" id="settings-review">Сверить с сервером</button>
-    <div id="settings-review-panel" hidden>
-      <ul id="settings-review-list" class="settings-diff"></ul>
-      <button type="button" class="btn" id="settings-rebase">Применить мой черновик к новой версии</button>
-    </div>
-  </div>
-  <form id="settings-form" autocomplete="off">
-    <fieldset id="settings-controls" class="plain-fieldset" disabled>
-      <section class="panel" aria-labelledby="ai-heading">
-        <h2 id="ai-heading">Распознавание</h2>
-        <p class="muted">При смене устройства модели AI загружаются заново. Камеры и запись продолжают работать.</p>
-        <div id="settings-ai" class="settings-grid"></div>
-      </section>
-      <section class="panel" aria-labelledby="attendance-heading">
-        <h2 id="attendance-heading">Учёт рабочего времени</h2>
-        <p id="settings-offset" class="muted"></p>
-        <div id="settings-attendance" class="settings-grid"></div>
-      </section>
-      <section class="panel" aria-labelledby="video-heading">
-        <h2 id="video-heading">Видео и хранение</h2>
-        <p class="muted">Срок хранения видео может сократиться при заполнении лимита.</p>
-        <div id="settings-video" class="settings-grid"></div>
-      </section>
-      <section class="panel" aria-labelledby="notifications-heading">
-        <h2 id="notifications-heading">Уведомления Telegram</h2>
-        <p class="muted">Сохранённый токен не показывается. Пустое поле оставляет его без изменений.</p>
-        <div id="settings-notifications" class="settings-grid"></div>
-        <p id="settings-token-state" class="muted small"></p>
-        <div class="form-actions">
-          <button type="button" class="btn" id="settings-clear-token">Очистить токен</button>
-          <button type="button" class="btn" id="settings-test-telegram" aria-describedby="settings-telegram-help">Отправить тестовое сообщение</button>
-        </div>
-        <p id="settings-telegram-help" class="muted small">Тест использует сохранённые настройки, не черновик.</p>
-        <p id="settings-telegram-message" class="form-status" role="status"></p>
-      </section>
-      <div class="settings-save panel">
-        <p class="muted">Поля с источником «Окружение» заблокированы администратором. «Сбросить переопределение» удаляет только выбранное значение из операторского файла, возвращая настройку развёртывания или значение по умолчанию.</p>
-        <div class="form-actions"><button class="btn primary" type="submit" id="settings-save">Сохранить</button><button class="btn" type="button" id="settings-cancel">Отменить черновик</button></div>
-      </div>
-    </fieldset>
-  </form>
-  <p id="settings-message" class="form-status" role="status" aria-live="polite"></p>
-  <button type="button" class="btn" id="settings-retry" hidden>Повторить загрузку</button>
-  <section class="panel" aria-labelledby="workplaces-heading">
-    <div class="panel-head"><h2 id="workplaces-heading">Рабочие места</h2><button type="button" class="btn" id="workplace-add">Добавить рабочее место</button></div>
-    <p class="muted">Необязательные метки магазинов и офисов, не геозоны и не правила учёта. Архивирование не удаляет существующие связи с сотрудниками или историю.</p>
-    <ul id="settings-workplaces" class="settings-workplaces"></ul>
-    <p id="workplace-status" class="form-status" role="status" aria-live="polite">Загрузка рабочих мест…</p>
-    <button type="button" class="btn" id="workplace-retry" hidden>Повторить загрузку рабочих мест</button>
-  </section>
+    <p id="transfer-message" class="form-status" role="status"></p>
+  </details>
   <dialog id="token-clear-dialog" class="modal" aria-labelledby="token-clear-heading">
     <h2 id="token-clear-heading">Очистить токен Telegram?</h2><p>После сохранения уведомления прекратятся, если новый токен не задан.</p>
     <div class="form-actions"><button class="btn" type="button" data-dialog-cancel>Отмена</button><button class="btn primary" type="button" id="token-clear-confirm">Добавить очистку в черновик</button></div>

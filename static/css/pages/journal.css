@@ -1,31 +1,60 @@
-.attendance-evidence { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.attendance-evidence figure { margin: 0; min-width: 0; }
-.attendance-evidence figcaption { font-size: 14px; font-weight: 500; margin-bottom: 8px; }
-.attendance-evidence img { display: block; width: 100%; max-height: 360px; object-fit: contain; background: var(--md-surface-container-low); border-radius: 12px; }
-.attendance-evidence-image { position: relative; overflow: hidden; border-radius: 12px; }
+.journal-workspace h2 { margin: 0; font-size: 1.125rem; }
+.journal-filters { gap: var(--space-2) var(--space-3); margin: var(--space-2) 0 0; }
+.journal-filters > .field { flex-basis: 9rem; }
+.journal-filters > .field:has(input[type="datetime-local"]) { flex-basis: 14rem; }
+.journal-filter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); }
+.journal-filter-actions .form-actions { margin: 0; }
+.journal-results { margin-block-start: var(--space-4); }
+.journal-results > .panel-head { margin-block-end: var(--space-3); }
+.journal-results > .card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr)); }
+.journal-results > .card-grid:has(.skeleton) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.journal-results .skeleton, #visit-loading { min-height: 10rem; }
+.journal-pagination { justify-content: center; margin-block-start: var(--space-3); }
+.journal-pagination:has(button[hidden]) { display: none; }
 
-/* Reserve the same media space while a journal image is loading or expired. */
-.visit-thumbnail { min-inline-size: 10rem; }
-.visit-thumbnail-frame {
-  inline-size: 96px; block-size: 120px; display: grid; place-items: center;
-  background: var(--md-surface); border: 1px solid var(--md-outline-variant); border-radius: 4px;
+.visit-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(6.5rem, 37%); gap: var(--space-2); min-height: 10rem; }
+.visit-card-info { min-width: 0; overflow-wrap: anywhere; }
+.visit-card h3 { margin: 0; font-size: 1rem; }
+.visit-card p, .visit-card time { display: block; margin: var(--space-1) 0; font-size: var(--text-small); }
+.visit-card .status { margin-block-start: var(--space-2); }
+.visit-thumbnail { display: grid; grid-template-rows: 7rem auto; align-content: start; min-width: 0; }
+.visit-thumbnail-frame { min-width: 0; background: var(--md-surface-container); border-radius: var(--radius-control); }
+.visit-thumbnail-frame img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
+.visit-thumbnail-status { margin-block-start: var(--space-1); font-size: var(--text-small); line-height: 1.35; }
+.visit-thumbnail-retry { margin-block-start: var(--space-1); max-width: 100%; padding-inline: var(--space-1); white-space: normal; }
+.visit-thumbnail:has(.visit-thumbnail-frame:empty) .visit-thumbnail-status {
+  grid-row: 1; grid-column: 1; align-self: center; text-align: center; padding: var(--space-1); overflow-wrap: anywhere;
 }
-.visit-thumbnail-frame a, .visit-thumbnail-frame img {
-  display: block; inline-size: 96px; block-size: 120px; object-fit: contain;
+.visit-thumbnail-frame { grid-row: 1; grid-column: 1; }
+
+.visit-detail-layout {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: var(--space-4);
+  margin-block-start: var(--space-3);
 }
-.visit-thumbnail-status { margin-block-start: 6px; line-height: 1.35; }
-.visit-thumbnail-retry { display: block; margin-block-start: 6px; white-space: normal; }
+.visit-detail-layout .panel { margin: 0; }
+.visit-detail-layout > :last-child { grid-column: 1 / -1; }
+.visit-facts {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: var(--space-2) var(--space-3); margin: var(--space-3) 0 0; font-variant-numeric: tabular-nums;
+}
+.visit-facts dt { color: var(--md-on-surface-variant); }
+.visit-facts dd { margin: 0; overflow-wrap: anywhere; }
+.journal-help { margin-block-start: var(--space-3); border-top: 1px solid var(--md-outline-variant); }
+.journal-help summary { cursor: pointer; padding-block: var(--space-2); color: var(--md-primary); }
+.visit-evidence { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); margin-block-start: var(--space-3); }
+.visit-evidence figure { margin: 0; padding: var(--space-2); background: var(--md-surface-container-low); border-radius: var(--radius-control); }
+.visit-evidence figcaption { font-weight: 600; font-size: var(--text-small); }
+.visit-evidence img { display: block; width: 100%; max-height: 16rem; object-fit: contain; margin-block-start: var(--space-2); }
+.visit-evidence .form-status { font-size: var(--text-small); margin-block: var(--space-2) 0; }
+.visit-events { list-style: none; margin: var(--space-3) 0 0; padding: 0; }
+.visit-events li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); padding-block: var(--space-2); border-top: 1px solid var(--md-outline-variant); }
+.visit-events time { color: var(--md-on-surface-variant); font-variant-numeric: tabular-nums; }
 
-/* Journal decisions, recognition samples and accounting remain separate actions. */
-#visit-detail [hidden] { display: none !important; }
-#visit-detail .panel > p { max-width: 75ch; }
-#visit-detail .plain-fieldset { display: grid; gap: 16px; min-width: 0; }
-#visit-detail .field input, #visit-detail .field select, #visit-detail .field textarea { min-width: 0; width: 100%; }
-#visit-detail .btn { max-width: 100%; white-space: normal; }
-#visit-detail .form-actions { flex-wrap: wrap; }
-#visit-detail .setup-check { white-space: normal; line-height: 1.5; align-items: start; }
-#visit-detail details { margin-block: 20px; }
-#visit-detail summary { cursor: pointer; padding-block: 12px; }
-#visit-detail .attendance-audit p { overflow-wrap: anywhere; }
-
-@media (max-width: 650px) { .attendance-evidence { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 850px) {
+  .visit-detail-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 420px) {
+  .journal-filter-actions { width: 100%; }
+  .journal-results > .card-grid:has(.skeleton) { grid-template-columns: minmax(0, 1fr); }
+  .journal-results .skeleton:not(:first-child) { display: none; }
+}

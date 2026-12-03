@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -13,7 +13,8 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
-from app.database.models import Camera, Employee, HumanVisit, HumanVisitEvent
+from app.database.models import Camera, CameraProfile, Employee, HumanVisit, HumanVisitEvent
+from app.database.operator_schema import MAX_GROUP_ID
 from app.time_utils import utcnow
 
 router = APIRouter(prefix="/visits", tags=["human-visits"])
@@ -126,6 +127,7 @@ def _public_scalars(value, allowed):
 @router.get("")
 def api_list_visits(
     camera_id: Annotated[int | None, Query(gt=0)] = None,
+    group_id: Annotated[int, Query(ge=1, le=MAX_GROUP_ID)] | Literal["none"] | None = None,
     employee_id: Annotated[int | None, Query(gt=0)] = None,
     unknown_only: bool = False,
     from_time: Annotated[str | None, Query(alias="from", max_length=64)] = None,
@@ -141,6 +143,9 @@ def api_list_visits(
     query = _query(db)
     if camera_id is not None:
         query = query.filter(HumanVisit.camera_id == camera_id)
+    if group_id is not None:
+        query = query.outerjoin(CameraProfile, CameraProfile.camera_id == HumanVisit.camera_id)
+        query = query.filter(CameraProfile.group_id.is_(None) if group_id == "none" else CameraProfile.group_id == group_id)
     if employee_id is not None:
         query = query.filter(HumanVisit.employee_id == employee_id)
     if unknown_only:

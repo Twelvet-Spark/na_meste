@@ -24,10 +24,10 @@ function fixture(pages) {
     if (!ids.has(id)) ids.set(id, new Element(id));
     return ids.get(id);
   };
-  const body = new Element('tbody');
-  get('visits-table').append(body);
+  const body = get('visits-grid');
   const form = get('visits-filters');
-  form.elements = Object.fromEntries(['camera_id', 'employee_id', 'from', 'to', 'unknown_only'].map(id => [id, { value: '', checked: false }]));
+  form.elements = Object.fromEntries(['group_id', 'camera_id', 'employee_id', 'from', 'to', 'unknown_only'].map(id =>
+    [id, Object.assign(new Element('input'), { value: '', checked: false })]));
   const document = Object.assign(new EventTarget(), {
     getElementById: get, querySelector: () => new Element('tabs'), createElement: tag => new Element(tag),
     createTextNode: text => ({ textContent: text }), hidden: false,
@@ -95,9 +95,9 @@ function item(n, photo = 'AVAILABLE', face = 'MISSING', expires = 5000) {
   await flush();
   assert.equal(test.requests.length, 6, 'Queued visible rows use slots as requests finish');
   assert.ok(test.find(test.thumb(0), 'img').alt.includes('Снимок человека'));
-  assert.ok(test.find(test.thumb(0), 'a').href.endsWith('/visit-1'));
   assert.ok(test.thumb(1).textContent.includes('Лицо'));
   assert.ok(test.find(test.thumb(1), 'img').alt.includes('Лицо'));
+  assert.ok(test.find(test.body.children[0], 'a').href.endsWith('/visit-1'));
   assert.ok(test.thumb(2).textContent.includes('Снимок не сохранён'));
   assert.ok(!test.find(test.thumb(2), 'img'));
   assert.ok(test.thumb(3).textContent.includes('Не удалось загрузить'));
@@ -133,6 +133,7 @@ function item(n, photo = 'AVAILABLE', face = 'MISSING', expires = 5000) {
   await flush();
   assert.equal(test.urls.size, 1);
   test.get('visits-filters').elements.unknown_only.checked = true;
+  test.get('visits-filters').elements.group_id.value = '4';
   test.get('visits-filters').dispatchEvent(new Event('submit', { cancelable: true }));
   await flush();
   assert.equal(test.observers[0].targets.size, 0);
@@ -145,6 +146,7 @@ function item(n, photo = 'AVAILABLE', face = 'MISSING', expires = 5000) {
   assert.equal(test.urls.size, 1, 'Only filtered generation can publish');
   assert.ok(test.metadata[1].url.includes('unknown_only=true'));
   test.document.hidden = true;
+  assert.ok(test.metadata[1].url.includes('group_id=4') && !test.metadata[1].url.includes('cursor='));
   test.clock(16000, { timersRun: false });
   test.document.hidden = false;
   test.document.dispatchEvent(new Event('visibilitychange'));

@@ -203,6 +203,11 @@ class DiagnosticRing(logging.Handler):
 
 
 class DiagnosticsService:
+    _EMPTY_AI_LOAD = {
+        "worker_available": None, "eligible_cameras": None, "target_fps": None, "measured_cameras": None,
+        "processing_cameras": None, "processed_fps_10s": None, "pending_cameras": None, "oldest_pending_seconds": None,
+    }
+
     def __init__(self, state, engine, active):
         self.state, self.engine, self.active = state, engine, active
         self.ring = DiagnosticRing()
@@ -299,14 +304,33 @@ class DiagnosticsService:
 
     def _cameras(self):
         from sqlalchemy.orm import Session
-        from app.database.models import Camera
+        from app.database.models import Camera, CameraProfile
         with Session(self.engine) as db:
-            cameras = db.query(Camera.id, Camera.enabled).order_by(Camera.id).all()
+            cameras = db.query(Camera.id, Camera.enabled, CameraProfile.ai_enabled, CameraProfile.ai_fps).outerjoin(
+                CameraProfile, CameraProfile.camera_id == Camera.id).order_by(Camera.id).all()
         manager = getattr(self.state, "manager", None)
         worker = getattr(self.state, "ai_worker", None)
-        inference = self._isolated(worker.inference_snapshot, {}) if worker is not None else {}
+        available = worker is not None and worker.is_alive()
+        inference = self._isolated(worker.inference_snapshot, {}) if available else {}
         result = []
-        for camera_id, enabled in cameras:
+        eligible = measured = processing = pending = 0
+        target = actual = 0.
+        oldest_pending = None
+        for camera_id, enabled, ai_enabled, ai_fps in cameras:
+            eligible_for_ai = bool(enabled and ai_enabled)
+            if eligible_for_ai:
+                eligible += 1
+                target += ai_fps or self.active.ai_fps
+                measurement = inference.get(camera_id, {})
+                fps = number(measurement.get("processed_fps_10s"))
+                if fps is not None:
+                    measured += 1
+                    processing += fps > 0
+                    actual += fps
+                age = number(measurement.get("pending_age_seconds"))
+                if age is not None:
+                    pending += 1
+                    oldest_pending = age if oldest_pending is None else max(age, oldest_pending)
             try:
                 raw = manager.status(camera_id)
                 row = {"id": camera_id, "enabled": bool(enabled),
@@ -337,8 +361,28 @@ class DiagnosticsService:
                         providers=provider_summary(measurement.get("providers")))
             except Exception:
                 row = {"id": camera_id, "enabled": bool(enabled), "status": "ERROR", "error": "DIAGNOSTICS_UNAVAILABLE"}
+            row["ai_eligible"] = eligible_for_ai
             result.append(row)
-        return result
+        return result, {
+            "worker_available": available, "eligible_cameras": eligible, "target_fps": round(target, 3),
+            "measured_cameras": measured if available and "error_code" not in inference else None,
+            "processing_cameras": processing if measured else None,
+            "processed_fps_10s": round(actual, 3) if measured else None,
+            "pending_cameras": pending if measured else None, "oldest_pending_seconds": oldest_pending,
+        }
+
+    def _telegram(self):
+        from app.operator_settings import valid_telegram_chat
+        if not self.active.telegram_enabled:
+            return {"state": "DISABLED"}
+        if not self.active.telegram_bot_token.strip():
+            return {"state": "TOKEN_REQUIRED"}
+        notifier = getattr(self.state, "telegram", None)
+        if notifier is None:
+            return {"state": "UNAVAILABLE"}
+        chat, _version = notifier.delivery_route()
+        # Only configuration is known. Do not expose the route or probe Telegram here.
+        return {"state": "CONFIGURED" if chat and valid_telegram_chat(chat) else "CHAT_REQUIRED"}
 
     def _recordings(self):
         manager = getattr(self.state, "recordings", None)
@@ -397,15 +441,16 @@ class DiagnosticsService:
         startup_error = getattr(self.state, "ai_startup_error", None)
         def tools():
             manager = self.state.manager
-            return {"ffmpeg_available": bool(manager.ffmpeg), "ffprobe_available": bool(manager.ffprobe)}
+            return {"ffmpeg_available": bool(manager.ffmpeg), "ffprobe_available": bool(manager.ffprobe),
+                    "frame_stall_seconds": number(self.active.frame_stall_timeout)}
         try:
-            cameras = self._cameras()
+            cameras, ai_load = self._cameras()
             camera_error = None
         except Exception:
-            cameras, camera_error = [], "DIAGNOSTICS_UNAVAILABLE"
+            cameras, ai_load, camera_error = [], self._EMPTY_AI_LOAD, "DIAGNOSTICS_UNAVAILABLE"
         return {"updated_at": now_iso(),
                 "tools": self._isolated(tools, {"ffmpeg_available": False, "ffprobe_available": False}),
-                "ai": {"enabled": self.active.ai_enabled,
+                "ai": {"enabled": self.active.ai_enabled, **ai_load,
                        "providers": provider_summary(getattr(self.state, "ai_providers", None)),
                        "error_code": safe_code(startup_error) if startup_error else None},
                 "models": self._isolated(self._models, {"bundle_id": None, "face_model_id": None,
@@ -413,7 +458,8 @@ class DiagnosticsService:
                 "time_tracking": time_tracking, "cameras": cameras, "camera_error": camera_error,
                 "journal": self._isolated(self._journal, {"state": "UNAVAILABLE", "error_code": "DIAGNOSTICS_UNAVAILABLE"}),
                 "recordings": self._isolated(self._recordings, {"sessions": [], "storage": None}),
-                "processes": self._isolated(self._processes, {"recorders": [], "playbacks": []})}
+                "processes": self._isolated(self._processes, {"recorders": [], "playbacks": []}),
+                "telegram": self._isolated(self._telegram, {"state": "UNAVAILABLE"})}
 
     def export(self):
         return {"status": self.status(), "events": self.ring.export(),

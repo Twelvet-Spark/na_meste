@@ -27,6 +27,8 @@
     OPERATOR_SETTINGS_INVALID_EFFECTIVE_CONFIG: 'Проверьте настройки: итоговый перерыв не должен быть короче перерыва внутри дня; все числа должны быть конечными.',
     OPERATOR_SETTINGS_WRITE_FAILED: 'Не удалось записать настройки. Предыдущий файл сохранён. Проверьте доступ к диску и повторите.',
     OPERATOR_SETTINGS_READ_FAILED: 'Файл настроек недоступен или повреждён. Обратитесь к администратору; черновик остаётся в этой вкладке.',
+    OPERATOR_SETTINGS_SOURCES_UNAVAILABLE: 'Не удалось прочитать источники настроек. Проверьте настройки развёртывания.',
+    OPERATOR_SETTINGS_INVALID_REQUEST: 'Некорректный запрос настроек. Проверьте введённые значения.',
     OPERATOR_SETTINGS_AI_BUSY: 'AI занят. Настройки не изменены; попробуйте ещё раз.',
     OPERATOR_SETTINGS_AI_UNAVAILABLE: 'Не удалось загрузить модели AI. Предыдущие настройки сохранены.',
     OPERATOR_SETTINGS_GALLERY_UNAVAILABLE: 'Не удалось загрузить совместимую галерею лиц. Предыдущие настройки сохранены.',
@@ -92,12 +94,12 @@
       }
       const note = document.createElement('p'); note.className = 'muted small'; note.id = `${input.id}-source`;
       input.setAttribute('aria-describedby', note.id);
-      const resetLabel = document.createElement('label'); resetLabel.className = 'setup-check settings-reset';
+      const resetLabel = document.createElement('label'); resetLabel.className = 'checkbox-field settings-reset';
       const reset = document.createElement('input'); reset.type = 'checkbox';
       const resetText = document.createElement('span'); resetText.textContent = 'Сбросить переопределение';
       resetLabel.append(reset, resetText);
       wrap.append(label, note, resetLabel); $(`settings-${info.category}`).append(wrap);
-      controls.set(key, { input, note, reset });
+      controls.set(key, { input, note, reset, resetLabel });
       input.addEventListener('input', () => {
         if (key === 'telegram_bot_token') {
           clearToken = false;
@@ -118,7 +120,9 @@
     for (const [key, row] of controls) {
       const info = baseline.fields[key];
       row.input.disabled = busy || info.locked || resets.has(key);
-      row.reset.disabled = busy || info.locked || (!info.overridden && info.source !== 'operator' && !resets.has(key));
+      const canReset = !info.locked && (info.overridden || info.source === 'operator' || resets.has(key));
+      row.reset.disabled = busy || !canReset;
+      row.resetLabel.hidden = !canReset;
     }
     $('settings-clear-token').disabled = busy || baseline.fields.telegram_bot_token.locked || resets.has('telegram_bot_token');
     $('settings-test-telegram').disabled = busy || testingTelegram || telegramRoute === undefined;
@@ -154,11 +158,10 @@
     syncDisabled();
   }
 
-  function connectivity(offline = false) {
-    $('settings-connection').textContent = offline ? `Нет связи с сервером. ${lastUpdated ? `Последнее обновление: ${lastUpdated.toLocaleTimeString('ru-RU')}. Данные устарели.` : 'Настройки ещё не загружены.'}` :
+  function connectivity(unavailable = false) {
+    $('settings-connection').textContent = unavailable ? (lastUpdated ? 'Показаны последние полученные настройки.' : 'Настройки ещё не загружены.') :
       `Обновлено ${lastUpdated.toLocaleTimeString('ru-RU')}. ${latest.disk_drift
-        ? 'Внешние изменения не применены. Показаны действующие настройки.'
-        : 'Черновик не заменяется при обновлении.'}`;
+        ? 'Внешние изменения не применены.' : 'Показаны действующие настройки и изменения этой вкладки.'}`;
   }
   async function refresh() {
     if (busy || loading) return;
@@ -170,11 +173,12 @@
       if (!baseline || (!dirty() && !form.contains(document.activeElement))) fill(view);
       else if (baseline.version !== view.version) $('settings-conflict').hidden = false;
       $('settings-retry').hidden = true;
-    } catch (error) {
+      message($('settings-load-error'), '');
+    } catch {
       if (request !== generation) return;
       observeTelegram(null);
       connectivity(true); $('settings-retry').hidden = false;
-      message($('settings-message'), errorText(error), 'error');
+      message($('settings-load-error'), 'Не удалось загрузить настройки. Нажмите «Повторить загрузку».', 'error');
     } finally { loading = false; }
   }
   function values() {
@@ -193,6 +197,7 @@
     event.preventDefault(); if (busy || !baseline) return;
     if (!dirty()) { message($('settings-message'), 'Нет изменений для сохранения.'); return; }
     busy = true; ++generation; setBusy(form, true); syncDisabled();
+    message($('settings-message'), 'Применяем настройки…');
     try {
       const view = await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expected_version: baseline.version, values: values(), reset_keys: [...resets] }) });
@@ -200,8 +205,8 @@
       latest = view; observeTelegram(view);
       fill(view); $('settings-conflict').hidden = true; $('settings-review-panel').hidden = true;
       lastUpdated = new Date(); connectivity();
-      message($('settings-message'), 'Настройки сохранены и применены.');
-      if (view.applied_keys.includes('ai_device') || view.applied_keys.includes('ai_fps')) refreshRuntime();
+      message($('settings-message'), view.applied_keys.length ? 'Настройки сохранены и применены без перезапуска.' :
+        'Настройки сохранены. Действующие значения не изменились.', 'success');
     } catch (error) {
       if (error.status === 409) $('settings-conflict').hidden = false;
       message($('settings-message'), errorText(error), 'error');
@@ -242,6 +247,7 @@
     fill(reviewed, true); reviewed = null;
     $('settings-conflict').hidden = true; $('settings-review-panel').hidden = true;
     message($('settings-message'), 'Черновик перенесён на просмотренную версию. Проверьте поля и сохраните; ничего ещё не записано.');
+    $('settings-save').focus({ preventScroll: true });
   });
   $('settings-cancel').addEventListener('click', () => {
     if (busy || !latest) return;
@@ -315,40 +321,6 @@
     } catch (error) { message($('workplace-dialog-status'), errorText(error), 'error'); }
     finally { workplaceBusy = false; setBusy($('workplace-form'), false); }
   });
-  let runtimeBusy = false;
-  async function refreshRuntime() {
-    if (runtimeBusy) return;
-    runtimeBusy = true; $('runtime-refresh').disabled = true;
-    try {
-      const view = await api('/api/debug/status');
-      const model = view.models || {}, migration = model.gallery_migration || {}, journal = view.journal || {};
-      const show = (value) => value == null ? 'нет данных' : String(value);
-      const facts = [
-        ['Файлы моделей', Object.entries(model.component_status || {}).map(([key, state]) => `${key}: ${state}`).join('; ') || 'нет данных'],
-        ['Галерея лиц', model.gallery_current ? 'Актуальна' : 'Недоступна / устарела — лица не сопоставляются'],
-        ['Миграция образцов', `Пересчитано: ${show(migration.faces_reencoded)}; нужны новые фото: ${show(migration.faces_need_reenrollment)}`],
-        ['Журнал людей', journal.state === 'OK' ? 'Сохранение работает' : journal.state === 'JOURNAL_DEGRADED' ? 'Есть разрыв сохранения — полнота не гарантирована' : 'Состояние недоступно'],
-      ];
-      $('runtime-facts').replaceChildren();
-      for (const [label, value] of facts) {
-        const dt = document.createElement('dt'), dd = document.createElement('dd');
-        dt.textContent = label; dd.textContent = value; $('runtime-facts').append(dt, dd);
-      }
-      $('runtime-cameras').replaceChildren();
-      for (const camera of view.cameras || []) {
-        const li = document.createElement('li'), metric = camera.inference;
-        li.textContent = `№${camera.id}: соединение ${camera.status}; ` + (metric
-          ? `обработка ${metric.processed_fps_10s?.toFixed(1) ?? '—'} / ${metric.target_fps} кадров/с, p95 ${metric.completion_age_p95_seconds?.toFixed(3) ?? '—'} с. ${metric.reason_codes.join(', ')}`
-          : 'анализ не выполняется / нет данных.');
-        $('runtime-cameras').append(li);
-      }
-      $('runtime-status').textContent = `Состояние на ${new Date(view.updated_at).toLocaleString('ru-RU')}. Обновляется кнопкой, не меняет черновик.`;
-    } catch (_) {
-      $('runtime-status').textContent = 'Состояние AI не обновлено. Показанные ранее данные устарели; настройки доступны независимо.';
-    } finally { runtimeBusy = false; $('runtime-refresh').disabled = false; }
-  }
-  $('runtime-refresh').addEventListener('click', refreshRuntime);
-  refreshRuntime();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refresh(); }, 5000);
   refresh(); workplaces();

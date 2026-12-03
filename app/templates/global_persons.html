@@ -1,50 +1,48 @@
 {% extends "base.html" %}
 {% set active_page = 'global' %}
 
-{% block title %}Журнал людей{% endblock %}
-
+{% block title %}Журнал — На месте{% endblock %}
 {% block page_title %}Журнал{% endblock %}
-{% block page_actions %}<span id="summary" class="muted"></span>{% endblock %}
+{% block page_actions %}<button class="btn" type="button" id="visits-refresh">Обновить</button>{% endblock %}
 {% block page_styles %}
-  <link rel="stylesheet" href="/static/css/pages/presence.css">
   <link rel="stylesheet" href="/static/css/pages/journal.css">
 {% endblock %}
 
 {% block content %}
-  <div class="container attendance-workspace">
-    <section class="panel attendance-tabpanel" id="panel-visits">
+  <div class="container journal-workspace">
+    <section class="panel" aria-labelledby="journal-filters-title">
       <div class="panel-head">
-        <h2>Наблюдения на камерах</h2>
-        <div class="page-actions">
-          <button class="btn" type="button" id="visits-refresh">Обновить список</button>
-          <span class="hint">
-            <button class="btn icon" type="button" aria-label="О наблюдениях" aria-describedby="visits-help">?</button>
-            <span id="visits-help" class="hint-text" role="tooltip">Одно наблюдение — один трек на одной камере. Снимки хранятся ограниченное время. Журнал не заменяет учёт рабочего времени.</span>
-          </span>
-        </div>
+        <h2 id="journal-filters-title">Фильтры наблюдений</h2>
+        <span class="hint">
+          <button class="btn icon" type="button" aria-label="О журнале наблюдений" aria-describedby="visits-help">?</button>
+          <span id="visits-help" class="hint-text" role="tooltip">Одно наблюдение — один трек на камере. Период отбирает по последнему кадру, в UTC. Срок хранения снимков ограничен; журнал не заменяет учёт часов.</span>
+        </span>
       </div>
-      <form id="visits-filters" class="attendance-filters">
+      <form id="visits-filters" class="filters journal-filters" role="search" aria-label="Поиск наблюдений">
+        <label class="field">Группа камер<select id="visits-group" name="group_id"><option value="">Все группы</option><option value="none">Без группы</option></select></label>
         <label class="field">Камера<select id="visits-camera" name="camera_id"><option value="">Все камеры</option></select></label>
         <label class="field">Сотрудник<select id="visits-employee" name="employee_id"><option value="">Все сотрудники</option></select></label>
-        <label class="field">Последнее наблюдение от (UTC)<input type="datetime-local" name="from" step="1"></label>
-        <label class="field">Последнее наблюдение до (UTC)<input type="datetime-local" name="to" step="1"></label>
-        <label class="field checkbox-field"><input type="checkbox" name="unknown_only"> Только неизвестные</label>
-        <div class="attendance-actions"><button class="btn primary" type="submit">Показать</button><button class="btn" type="reset">Сбросить</button></div>
+        <label class="field">Наблюдение от (UTC)<input type="datetime-local" name="from" step="1" aria-describedby="visits-range-error"></label>
+        <label class="field">Наблюдение до (UTC)<input type="datetime-local" name="to" step="1" aria-describedby="visits-range-error"></label>
+        <div class="journal-filter-actions">
+          <label class="checkbox-field"><input type="checkbox" name="unknown_only">Только неизвестные</label>
+          <div class="form-actions"><button class="btn primary" type="submit">Применить</button><button class="btn" type="reset">Сбросить</button></div>
+        </div>
       </form>
-      <p id="visits-filter-status" class="form-status" role="status" aria-live="polite"></p>
-      <p id="visits-status" class="form-status" role="status" aria-live="polite">Загружаем наблюдения…</p>
-      <div class="table-wrap sticky-table" tabindex="0" role="region" aria-label="Список наблюдений">
-        <table class="table" id="visits-table">
-          <caption>Свежие наблюдения сверху. Время указано в UTC.</caption>
-          <thead><tr><th>Наблюдение</th><th>Камера</th><th>Личность</th><th>Первое / последнее наблюдение</th><th>Длительность</th><th>Состояние / завершение</th><th>Снимок наблюдения</th></tr></thead>
-          <tbody></tbody>
-        </table>
+      <p id="visits-range-error" class="field-error form-status" role="status"></p>
+      <p id="visits-filter-status" class="form-status" role="status"></p>
+      <button class="btn" id="visits-retry-filters" type="button" hidden>Повторить загрузку фильтров</button>
+    </section>
+    <section id="panel-visits" class="journal-results" aria-labelledby="journal-results-title" aria-busy="true">
+      <div class="panel-head">
+        <h2 id="journal-results-title">Наблюдения</h2>
+        <span id="visits-count" role="status" class="heading-count"></span>
       </div>
-      <p id="visits-empty" class="empty" hidden>Наблюдений по этим фильтрам нет. Проверьте выбранный период или настройки анализа камер.</p>
-      <div class="pagination">
-        <button class="btn" type="button" id="visits-more" hidden>Показать ещё</button>
-        <span id="visits-count" class="muted"></span>
-      </div>
+      <p id="visits-status" class="form-status" role="status">Загружаем наблюдения…</p>
+      <div id="visits-loading" class="card-grid" aria-hidden="true"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div>
+      <div id="visits-grid" class="card-grid"></div>
+      <div id="visits-empty" class="empty" hidden><strong class="empty-title">Нет наблюдений по фильтрам</strong><p>Выберите другой период или сбросьте фильтры.</p></div>
+      <div class="pagination journal-pagination"><button class="btn" type="button" id="visits-more" hidden>Показать ещё</button></div>
     </section>
   </div>
 {% endblock %}

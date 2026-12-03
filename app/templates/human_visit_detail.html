@@ -3,42 +3,50 @@
 
 {% block title %}Наблюдение человека{% endblock %}
 {% block page_title %}Наблюдение человека{% endblock %}
-{% block page_actions %}<button class="btn" id="visit-refresh" type="button">Обновить данные и изображения</button>{% endblock %}
+{% block page_actions %}<button class="btn" id="visit-refresh" type="button">Обновить</button>{% endblock %}
 {% block page_styles %}
-  <link rel="stylesheet" href="/static/css/pages/presence.css">
   <link rel="stylesheet" href="/static/css/pages/journal.css">
 {% endblock %}
 
 {% block content %}
-  <div class="container attendance-workspace" id="visit-detail" data-visit-id="{{ visit_id }}">
-    <a class="back-link" href="/global">К журналу людей</a>
+  <div class="container journal-workspace" id="visit-detail" data-visit-id="{{ visit_id }}" aria-busy="true">
+    <a class="back-link" href="/global">К журналу</a>
     <p id="visit-status" class="form-status" role="status" aria-live="polite">Загружаем наблюдение…</p>
+    <div id="visit-loading" class="skeleton" aria-hidden="true"></div>
+    <div id="visit-content" class="visit-detail-layout" hidden>
     <section class="panel" aria-labelledby="visit-info-title">
       <div class="panel-head"><h2 id="visit-info-title">Сведения</h2><span id="visit-state" class="status"></span></div>
-      <dl class="attendance-facts" id="visit-facts"></dl>
-      <p class="muted">Наблюдение не является рабочим временем. <a href="/presence">Перейти к рабочему времени</a>.</p>
+      <dl class="visit-facts" id="visit-facts"></dl>
+      <details class="journal-help">
+        <summary>Технические сведения</summary>
+        <dl class="visit-facts" id="visit-technical-facts"></dl>
+      </details>
     </section>
     <section class="panel" aria-labelledby="visit-images-title">
-      <div class="panel-head"><h2 id="visit-images-title">Сохранённые изображения</h2><span class="muted">После срока хранения остаются только данные</span></div>
-      <div class="attendance-evidence">
+      <div class="panel-head"><h2 id="visit-images-title">Снимки</h2></div>
+      <div class="visit-evidence">
         <figure>
           <figcaption>Представительный снимок человека</figcaption>
           <img id="visit-photo" alt="Сохранённый снимок человека" hidden>
-          <p class="muted" id="visit-photo-status">Загружаем…</p>
+          <p class="muted form-status" id="visit-photo-status" role="status">Загружаем…</p>
         </figure>
         <figure>
           <figcaption>Выровненное лицо</figcaption>
           <img id="visit-face" alt="Сохранённое выровненное лицо" hidden>
-          <p class="muted" id="visit-face-status">Загружаем…</p>
+          <p class="muted form-status" id="visit-face-status" role="status">Загружаем…</p>
         </figure>
       </div>
-      <dl class="attendance-facts" id="visit-image-facts"></dl>
+      <details class="journal-help">
+        <summary>Хранение и данные снимков</summary>
+        <dl class="visit-facts" id="visit-image-facts"></dl>
+      </details>
     </section>
     <section class="panel" aria-labelledby="visit-events-title">
-      <div class="panel-head"><h2 id="visit-events-title">События наблюдения</h2><span class="muted">Время в UTC</span></div>
+      <div class="panel-head"><h2 id="visit-events-title">События</h2><span class="muted small">Время в UTC</span></div>
       <p id="visit-events-status" class="form-status" role="status" aria-live="polite"></p>
-      <ol id="visit-events" class="attendance-audit"></ol>
+      <ol id="visit-events" class="visit-events"></ol>
     </section>
+    </div>
   </div>
 {% endblock %}
 

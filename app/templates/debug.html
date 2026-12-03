@@ -3,38 +3,73 @@
 {% block title %}Диагностика — На месте{% endblock %}
 {% block page_title %}Диагностика{% endblock %}
 {% block page_actions %}
-  <a class="btn" href="/settings">Настройки</a><a class="btn primary" href="/api/debug/export" download="operator-support.json">Скачать отчёт поддержки</a>
+  <button type="button" id="debug-refresh" class="btn">Обновить</button>
+  <a class="btn primary" id="debug-export" href="/api/debug/export" download="operator-support.json">Скачать отчёт поддержки</a>
 {% endblock %}
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/debug.css">{% endblock %}
 {% block content %}
 <div class="container diagnostics-workspace">
-  <div class="directory-summary"><p id="debug-updated" class="muted small" role="status" aria-live="polite">Загрузка состояния…</p><button type="button" id="debug-refresh" class="btn">Обновить сейчас</button></div>
-  <p id="debug-error" class="form-status" role="status" aria-live="polite"></p>
-  <section class="panel" aria-labelledby="debug-attendance-heading"><h2 id="debug-attendance-heading">Учёт рабочего времени</h2>
-    <dl id="debug-attendance" class="attendance-facts"></dl>
-    <a class="back-link" href="/presence">Рабочее время</a>
-  </section>
-  <section class="panel" aria-labelledby="debug-tools-heading"><h2 id="debug-tools-heading">Инструменты и модели AI</h2>
-    <dl id="debug-tools" class="attendance-facts"></dl><div id="debug-providers" class="diagnostic-rows"></div>
-    <dl id="debug-models" class="attendance-facts"></dl>
-    <dl id="debug-journal" class="attendance-facts"></dl>
-    <p class="muted small">Перечислены только фактически загруженные провайдеры. Наличие CPU или CUDA само по себе не означает готовность автоматического учёта.</p>
-  </section>
-  <section class="panel" aria-labelledby="debug-cameras-heading"><h2 id="debug-cameras-heading">Камеры</h2>
-    <p id="debug-cameras-message" class="muted">Загрузка…</p><div id="debug-cameras" class="diagnostic-rows"></div>
-    <a class="back-link" href="/">Подключить или проверить камеру</a>
-  </section>
-  <section class="panel" aria-labelledby="debug-media-heading"><h2 id="debug-media-heading">Запись, процессы и хранилище</h2>
-    <p id="debug-media-message"></p><dl id="debug-storage" class="attendance-facts"></dl>
-    <div id="debug-sessions" class="diagnostic-rows"></div><div id="debug-processes" class="diagnostic-rows"></div>
-    <p class="muted small">Время локального видео — приблизительное серверное время записи. Квота может сокращать срок хранения; открытые и используемые файлы не удаляются.</p>
-    <a class="back-link" href="/recordings">Открыть записи</a>
-  </section>
-  <section class="panel" aria-labelledby="debug-events-heading"><h2 id="debug-events-heading">Последние диагностические события</h2>
-    <p class="muted small">До 200 записей в памяти текущего запуска. Только безопасные коды и номера камер; произвольные сообщения исключены до сохранения в буфер.</p>
-    <p id="debug-events-status" class="muted" role="status" aria-live="polite">Загрузка…</p>
+  <dl id="debug-systems" class="panel diagnostics-systems" aria-label="Состояние подсистем" aria-busy="true">
+    {% for key, label in (('cameras', 'Камеры'), ('ai', 'AI'), ('face', 'Распознавание лиц'), ('journal', 'Журнал'), ('recording', 'Запись'), ('disk', 'Диск'), ('telegram', 'Telegram')) %}
+    <div><dt>{{ label }}</dt><dd><span id="debug-system-{{ key }}" class="status">Загрузка…</span></dd></div>
+    {% endfor %}
+  </dl>
+  <p id="debug-updated" class="muted small">Запрашиваем состояние…</p>
+  <p id="debug-error" class="form-status" role="status"></p>
+  <div class="diagnostics-grid">
+    <section class="panel" aria-labelledby="debug-cameras-heading">
+      <div class="panel-head"><h2 id="debug-cameras-heading">Проблемные камеры</h2><a href="/">К каталогу камер</a></div>
+      <p id="debug-cameras-message" class="form-status" role="status">Загрузка…</p>
+      <div id="debug-problem-table" class="table-wrap sticky-table" tabindex="0" role="region" aria-label="Проблемные камеры" hidden>
+        <table class="table"><thead><tr><th scope="col">Камера</th><th scope="col">Что проверить</th><th scope="col">К/с потока</th><th scope="col">AI, факт / цель</th></tr></thead>
+          <tbody id="debug-cameras"></tbody>
+        </table>
+      </div>
+      <details id="debug-other-cameras" hidden>
+        <summary id="debug-other-camera-count">Остальные камеры</summary>
+        <div class="table-wrap sticky-table" tabindex="0" role="region" aria-label="Остальные камеры">
+          <table class="table"><thead><tr><th scope="col">Камера</th><th scope="col">Состояние</th><th scope="col">К/с потока</th><th scope="col">AI, факт / цель</th></tr></thead>
+            <tbody id="debug-other-camera-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+    <section class="panel" aria-labelledby="debug-ai-heading">
+      <div class="panel-head"><h2 id="debug-ai-heading">Нагрузка AI</h2><a href="/settings">Настройки AI</a></div>
+      <p id="debug-ai-message" class="muted small">Загрузка…</p>
+      <dl id="debug-ai-load" class="diagnostic-facts"></dl>
+    </section>
+  </div>
+  <section class="panel" aria-labelledby="debug-events-heading">
+    <h2 id="debug-events-heading">Последние события</h2>
+    <p id="debug-events-status" class="form-status" role="status">Загрузка…</p>
     <ol id="debug-events" class="diagnostic-events"></ol>
+    <details id="debug-older-events" hidden>
+      <summary id="debug-older-count">Более ранние события</summary>
+      <ol id="debug-older-list" class="diagnostic-events"></ol>
+    </details>
   </section>
+  <details class="panel" id="debug-technical">
+    <summary>Технические подробности</summary>
+    <p class="muted small">Отчёт включает только безопасные поля, без адресов потоков, паролей и снимков.</p>
+    <div class="diagnostics-technical-grid">
+      <div><h2>Инструменты и модели</h2>
+        <dl id="debug-tools" class="diagnostic-facts"></dl>
+        <dl id="debug-providers" class="diagnostic-facts"></dl>
+        <dl id="debug-models" class="diagnostic-facts"></dl>
+      </div>
+      <div><h2>Журнал и учёт времени</h2>
+        <dl id="debug-journal" class="diagnostic-facts"></dl>
+        <dl id="debug-attendance" class="diagnostic-facts"></dl>
+      </div>
+      <div><h2>Запись и диск</h2>
+        <p id="debug-media-message" class="form-status"></p>
+        <dl id="debug-storage" class="diagnostic-facts"></dl>
+        <div id="debug-sessions" class="diagnostic-rows"></div>
+      </div>
+      <div><h2>Процессы видео</h2><div id="debug-processes" class="diagnostic-rows"></div></div>
+    </div>
+  </details>
 </div>
 {% endblock %}
 {% block scripts %}<script src="/static/js/debug.js"></script>{% endblock %}

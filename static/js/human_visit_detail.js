@@ -14,7 +14,8 @@
     PURGED: 'Изображение удалено по сроку хранения. Данные наблюдения сохранены.',
     FIRST_SEEN: 'Первое наблюдение', IDENTIFIED: 'Личность подтверждена лицом',
     IDENTITY_CONFLICT: 'Конфликт личности', LOST: 'Трек потерян', RECOVERED: 'Трек восстановлен',
-    LINKED: 'Прежняя межкамерная связь',
+    LINKED: 'Сохранённая связь наблюдений', TRACK_LOST: 'Трек потерян',
+    STREAM_CHANGED: 'Поток изменился', SOURCE_CHANGED: 'Источник изменился', SHUTDOWN: 'Обработка остановлена',
   };
   let visit = null;
   let faceDigest = null;
@@ -22,8 +23,10 @@
   let version = 0;
   const urls = new Map();
   let loading = false;
+  const imageKinds = ['photo', 'face'];
+  const expiryAt = () => Date.parse(visit.image_expires_at);
 
-  function time(value) { return value ? value.replace('T', ' ').replace(/Z$/, ' UTC') : '—'; }
+  function time(value) { return value ? value.replace('T', ' ').replace(/(?:\.\d+)?Z$/, ' UTC') : '—'; }
   function duration(value) {
     const seconds = Math.floor(Math.max(0, value));
     return `${Math.floor(seconds / 60)} мин ${seconds % 60} с`;
@@ -52,10 +55,14 @@
       ? link(`/employees/${visit.employee_id}`, visit.employee_name || `Сотрудник #${visit.employee_id}`)
       : labels[visit.identity_state] || visit.identity_state;
     facts($('visit-facts'), [
-      ['Анонимный ID наблюдения', visit.id], ['Камера', visit.camera_name || `Камера #${visit.camera_id}`],
+      ['Личность', identity],
+      ['Камера', link(`/cameras/${visit.camera_id}`, visit.camera_name || `Камера №${visit.camera_id}`)],
       ['Первое наблюдение', time(visit.started_at)], ['Последнее наблюдение', time(visit.last_seen_at)],
-      ['Длительность наблюдений', duration(visit.duration_seconds)], ['Состояние', labels[visit.status] || visit.status],
-      ['Личность', identity], ['Завершено', time(visit.ended_at)], ['Причина завершения', visit.end_reason || '—'],
+      ['Длительность', duration(visit.duration_seconds)], ['Завершено', time(visit.ended_at)],
+      ['Причина завершения', labels[visit.end_reason] || visit.end_reason || '—'],
+    ]);
+    facts($('visit-technical-facts'), [
+      ['ID наблюдения', visit.id],
       ['Поколение трекера / трек', `${visit.tracking_generation} / ${visit.track_id}`],
       ['Версия источника / поток', `${visit.source_revision} / ${visit.stream_id}`],
     ]);
@@ -75,32 +82,38 @@
   async function loadImage(kind, ticket) {
     clearImage(kind);
     const state = visit[`${kind}_status`];
-    UI.message($(`visit-${kind}-status`), labels[state] || state);
+    const status = $(`visit-${kind}-status`);
+    UI.message(status, labels[state] || state);
     if (state !== 'AVAILABLE') return;
+    const expired = () => expiryAt() <= Date.now();
+    const current = () => ticket === version && !expired();
+    if (expired()) { UI.message(status, labels.EXPIRED); return; }
     try {
       const response = await fetch(`${endpoint}/${kind}`, { cache: 'no-store' });
-      if (!response.ok) {
-        const error = new Error(response.status === 410 ? labels.EXPIRED : response.status === 404 ? labels.MISSING : 'Не удалось загрузить изображение. Обновите наблюдение.');
-        throw error;
+      if (!current()) return;
+      if (response.status === 404 || response.status === 410) {
+        UI.message(status, response.status === 410 ? labels.EXPIRED : labels.MISSING);
+        return;
       }
+      if (!response.ok) throw new Error('Не удалось загрузить изображение. Обновите наблюдение.');
       const digest = response.headers.get('ETag')?.replace(/^"|"$/g, '');
       if (digest !== visit[`${kind}_sha256`]) {
         throw new Error('Изображение изменилось после загрузки данных. Обновите наблюдение и проверьте новый снимок.');
       }
       const blob = await response.blob();
-      if (ticket !== version) return;
+      if (!current()) return;
       const url = URL.createObjectURL(blob); urls.set(kind, url);
       const image = $(`visit-${kind}`); image.src = url;
       await image.decode();
-      if (ticket !== version) return;
+      if (!current()) return;
       image.hidden = false;
       if (kind === 'face') faceDigest = digest;
-      UI.message($(`visit-${kind}-status`), 'Сохранённый снимок · ' + time(visit.image_expires_at) + ' — срок хранения');
+      UI.message(status, 'Хранится до ' + time(visit.image_expires_at));
     } catch (error) {
-      if (ticket !== version) return;
+      if (!current()) return;
       clearImage(kind);
       if (kind === 'face') faceDigest = null;
-      UI.message($(`visit-${kind}-status`), error.message, 'error');
+      UI.message(status, error.message, 'error');
     }
   }
   async function loadEvents(ticket) {
@@ -112,57 +125,65 @@
       for (const event of events) {
         const row = document.createElement('li');
         const payload = event.payload || {};
-        row.textContent = [time(event.occurred_at), labels[event.type] || event.type,
-          payload.reason,
-          payload.employee_id ? `Сотрудник #${payload.employee_id}` : ''].filter(Boolean).join(' · ');
+        const stamp = document.createElement('time');
+        stamp.dateTime = event.occurred_at; stamp.textContent = time(event.occurred_at);
+        const description = document.createElement('span');
+        description.textContent = [labels[event.type] || event.type, labels[payload.reason] || payload.reason,
+          payload.employee_id ? `Сотрудник №${payload.employee_id}` : ''].filter(Boolean).join(' · ');
+        row.append(stamp, description);
         $('visit-events').append(row);
       }
       UI.message($('visit-events-status'), events.length ? (events.length === 1000 ? 'Показаны последние 1000 событий.' : '') : 'Событий пока нет.');
-    } catch (error) {
-      if (ticket === version) UI.message($('visit-events-status'), 'События не загружены. ' + error.message + ' Обновите наблюдение для повторной загрузки.', 'error');
+    } catch {
+      if (ticket === version) UI.message($('visit-events-status'), 'Не удалось загрузить события. Нажмите «Обновить», чтобы повторить.', 'error');
     }
   }
   function scheduleExpiry() {
     clearTimeout(expiryTimer);
-    const remaining = Date.parse(visit.image_expires_at) - Date.now();
+    if (!imageKinds.some(kind => visit[`${kind}_status`] === 'AVAILABLE')) return;
+    const remaining = expiryAt() - Date.now();
     if (remaining > 0) {
       expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 2147483647));
       return;
     }
     faceDigest = null;
-    for (const kind of ['photo', 'face']) {
+    for (const kind of imageKinds) if (visit[`${kind}_status`] === 'AVAILABLE') {
       clearImage(kind); UI.message($(`visit-${kind}-status`), labels.EXPIRED);
     }
-    renderVisit(); controls();
+    renderVisit();
   }
 
   async function loadVisit() {
     if (loading) return;
     const ticket = ++version;
-    clearTimeout(expiryTimer);
-    loading = true; faceDigest = null; controls();
+    loading = true; controls();
     UI.message($('visit-status'), 'Загружаем наблюдение…');
     try {
       const result = await UI.api(endpoint, { cache: 'no-store' });
       if (ticket !== version) return;
       visit = result;
+      faceDigest = null;
       renderVisit();
-      await Promise.all([loadImage('photo', ticket), loadImage('face', ticket), loadEvents(ticket)]);
+      $('visit-loading').hidden = true;
+      $('visit-content').hidden = false;
+      scheduleExpiry();
+      await Promise.all([...imageKinds.map(kind => loadImage(kind, ticket)), loadEvents(ticket)]);
       if (ticket !== version) return;
       renderVisit();
-      scheduleExpiry();
       UI.message($('visit-status'), '');
     } catch (error) {
       if (ticket === version) UI.message($('visit-status'), error.status === 404
-        ? 'Наблюдение не найдено. Вернитесь к журналу.' : 'Не удалось загрузить наблюдение. ' + error.message + ' Повторите загрузку.', 'error');
+        ? 'Наблюдение не найдено. Вернитесь к журналу.' : 'Не удалось загрузить наблюдение. Нажмите «Обновить», чтобы повторить.', 'error');
     } finally {
       if (ticket === version) {
         loading = false;
+        $('visit-loading').hidden = true;
         controls();
       }
     }
   }
   $('visit-refresh').addEventListener('click', loadVisit);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && visit) scheduleExpiry(); });
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {
       clearTimeout(expiryTimer);

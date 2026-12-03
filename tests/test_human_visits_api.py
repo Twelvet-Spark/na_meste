@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.api.human_visits import router
 from app.database.database import get_db
-from app.database.models import Camera, Employee, HumanVisit, HumanVisitEvent
+from app.database.models import Camera, CameraGroup, CameraProfile, Employee, HumanVisit, HumanVisitEvent
 from app.time_utils import utcnow
 from operator_test_support import Client
 from test_operator_storage import database, schema
@@ -126,8 +126,34 @@ def test_camera_employee_unknown_and_offset_normalized_time_filters():
 
 
 @test
+def test_group_cursor_includes_hidden_disabled_cameras_and_skips_other_groups():
+    with api() as (client, engine):
+        with Session(engine) as db:
+            db.add(CameraGroup(id=7, name="Склад"))
+            db.flush()
+            db.get(Camera, 1).enabled = False
+            db.add(CameraProfile(camera_id=1, group_id=7, hidden=True, ai_enabled=False, time_tracking=False))
+            db.commit()
+        first = visit(engine, 4)
+        older = visit(engine, 1)
+        ungrouped = visit(engine, 5, camera_id=2)
+        visit(engine, 3, camera_id=2)
+        query = "/api/global-persons/visits?"
+        page = client.json("GET", query + "limit=1&group_id=7")
+        assert [item["id"] for item in page["items"]] == [first]
+        assert page["next_cursor"]
+        page = client.json("GET", query + urlencode({"limit": 1, "group_id": 7, "cursor": page["next_cursor"]}))
+        assert [item["id"] for item in page["items"]] == [older]
+        assert page["next_cursor"] is None
+        assert client.json("GET", query + "group_id=7&camera_id=2")["items"] == []
+        page = client.json("GET", query + "limit=1&group_id=none")
+        assert [item["id"] for item in page["items"]] == [ungrouped]
+
+
+@test
 def test_invalid_filters_uuid_ranges_and_opaque_cursors_are_rejected():
     invalid = [
+        {"group_id": 0}, {"group_id": 2**53}, {"group_id": "invalid"},
         {"camera_id": 0}, {"employee_id": -1}, {"limit": 0}, {"limit": 201},
         {"from": "2026-11-12T12:00:00"}, {"to": "not-a-date"},
         {"from": "2026-11-12T13:00:00Z", "to": "2026-11-12T12:00:00Z"},

@@ -42,7 +42,7 @@
     PREPARING: 'Подготовка', READY: 'Готово', ENDED: 'Завершено', CANCELLED: 'Отменено', EXPIRED: 'Истекло' };
   const providerNames = { person_detection: 'Детектор людей', live_face_detection: 'Детектор лиц в потоке', live_face_recognition: 'Распознавание лиц в потоке',
     enroll_face_detection: 'Детектор лиц при добавлении фото', enroll_face_recognition: 'Распознавание при добавлении фото' };
-  let loading = false, sequence = 0, lastUpdate = null, generation = 0;
+  let loading = false, sequence = 0, lastUpdate = null, currentView = null, otherCameras = [];
   const events = [];
   const text = (value) => value === null || value === undefined ? 'Нет данных' : String(value);
   const measure = (value, digits = 3) => value === null || value === undefined ? 'Нет данных' : value.toLocaleString('ru-RU', { maximumFractionDigits: digits });
@@ -57,31 +57,134 @@
       dt.textContent = label; dd.textContent = text(value); target.append(dt, dd);
     }
   }
-  function row(target, heading, description, links = []) {
+  function row(target, heading, description) {
     const article = document.createElement('article'), title = document.createElement('h3'), p = document.createElement('p');
     title.textContent = heading; p.textContent = description; article.append(title, p);
-    if (links.length) {
-      const actions = document.createElement('div'); actions.className = 'form-actions';
-      for (const [label, url] of links) { const a = document.createElement('a'); a.className = 'btn'; a.textContent = label; a.href = url; actions.append(a); }
-      article.append(actions);
-    }
     target.append(article);
   }
+  function indicator(key, [tone, title]) {
+    const el = $(`debug-system-${key}`);
+    el.className = `status ${tone}`;
+    el.textContent = title;
+  }
+  const missing = ['offline', 'Нет данных'];
+  const unavailable = ['error', 'Недоступно'];
+  const on = title => ['online', title];
+  const warn = title => ['connecting', title];
+  const off = title => ['offline', title];
+  const error = title => ['error', title];
+  const rate = value => value == null ? 'Нет измерений' : `${measure(value)} к/с`;
+
+  function streamIssue(camera, stall) {
+    if (!camera.enabled) return '';
+    if (camera.error === 'DIAGNOSTICS_UNAVAILABLE') return 'Нет данных о потоке';
+    if (camera.status !== 'ONLINE') return stateNames[camera.status] || 'Состояние неизвестно';
+    if (camera.seconds_since_last_frame == null) return 'Нет данных о кадрах';
+    if (stall != null && camera.seconds_since_last_frame >= stall) return 'Кадры не поступают';
+    return camera.error ? why(camera.error) : '';
+  }
+  function aiIssue(camera) {
+    if (!camera.ai_eligible) return '';
+    const codes = camera.inference?.reason_codes || [];
+    return codes.includes('CAPACITY_DEGRADED') ? 'AI отстаёт' : codes.length ? 'Ошибка обработки AI' : '';
+  }
+  function cameraTable(body, rows) {
+    const active = document.activeElement;
+    const href = body.contains(active) ? active.getAttribute('href') : null;
+    const fragment = document.createDocumentFragment();
+    for (const [camera, issue] of rows) {
+      const tr = document.createElement('tr'), head = document.createElement('th'), link = document.createElement('a');
+      head.scope = 'row';
+      link.href = `/cameras/${camera.id}`; link.textContent = `№${camera.id}`;
+      head.append(link); tr.append(head);
+      const ai = camera.inference;
+      const values = [issue || (camera.enabled ? stateNames[camera.status] : 'Выключена'), measure(camera.current_fps),
+        !camera.ai_eligible ? 'Отключён' : ai?.processed_fps_10s != null ? `${measure(ai.processed_fps_10s)} / ${measure(ai.target_fps)}` : 'Нет измерений'];
+      for (const value of values) { const cell = document.createElement('td'); cell.textContent = value; tr.append(cell); }
+      fragment.append(tr);
+    }
+    body.replaceChildren(fragment);
+    if (href) body.querySelector(`a[href="${href}"]`)?.focus({ preventScroll: true });
+  }
   function render(view) {
+    currentView = view;
+    const { ai, cameras, camera_error: cameraError, tools, models, journal, recordings, processes, telegram } = view;
+    const issues = [];
+    otherCameras = [];
+    let enabled = 0, badStreams = 0, unknownStreams = 0, badAI = 0;
+    for (const camera of cameras) {
+      if (camera.enabled) enabled++;
+      const stream = streamIssue(camera, tools.frame_stall_seconds), inference = aiIssue(camera);
+      if (stream) {
+        if (camera.error === 'DIAGNOSTICS_UNAVAILABLE' || (camera.status === 'ONLINE' && camera.seconds_since_last_frame == null)) unknownStreams++;
+        else badStreams++;
+      }
+      if (inference) badAI++;
+      const issue = [stream, inference].filter(Boolean).join(' · ');
+      (issue ? issues : otherCameras).push([camera, issue]);
+    }
+    const storage = recordings.storage;
+    const runningRecordings = recordings.sessions.filter(session => session.status === 'RECORDING').length;
+    const recordingIssues = recordings.sessions.some(session => ['FAILED', 'INTERRUPTED', 'RECONNECTING'].includes(session.status));
+    indicator('cameras', cameraError ? unavailable : !cameras.length ? off('Не добавлены') : !enabled ? off('Выключены') :
+      badStreams ? error(`Сбои: ${badStreams} из ${enabled}`) : unknownStreams ? warn(`Нет данных: ${unknownStreams} из ${enabled}`) : on(`В сети: ${enabled}`));
+    indicator('ai', !ai.enabled ? off('Отключён') : ai.error_code || ai.worker_available === false ? unavailable :
+      ai.worker_available == null ? missing : !ai.eligible_cameras ? off('Нет камер') : badAI ? warn(`Сбои: ${badAI}`) :
+      ai.processed_fps_10s == null ? missing : ai.measured_cameras < ai.eligible_cameras ? warn('Замер частичный') :
+      ai.processed_fps_10s < .9 * ai.target_fps ? warn('Ниже цели') : on('Работает'));
+    indicator('face', models.error_code === 'DIAGNOSTICS_UNAVAILABLE' ? missing : !ai.enabled ? off('AI отключён') :
+      ai.worker_available === false || models.component_status.face_detection !== 'READY' || models.component_status.face_recognition !== 'READY' ? unavailable :
+      !models.gallery_current ? warn('Галерея не готова') :
+      ai.providers.live_face_recognition?.length ? on('Готово') : missing);
+    indicator('journal', journal.state === 'OK' && journal.writer_alive && journal.accepting ? on('Сохраняет') :
+      journal.state === 'JOURNAL_DEGRADED' ? warn('С разрывами') : unavailable);
+    indicator('recording', recordings.error_code || processes.containment_available === false || tools.ffmpeg_available === false ||
+      tools.ffprobe_available === false ? unavailable : processes.error_code || tools.error_code ? missing :
+      recordingIssues ? warn('Есть сбои') : runningRecordings ? on(`Пишется: ${runningRecordings}`) : off('Нет активных'));
+    const diskMeasured = [storage?.free_bytes, storage?.min_free_bytes, storage?.bytes_used, storage?.reserve_bytes, storage?.max_bytes].every(Number.isFinite);
+    indicator('disk', !storage ? unavailable : storage.full ? error('Нет места') :
+      !diskMeasured ? missing : storage.quota_shortened_retention ? warn('Срок сокращён') : on(`Свободно ${gb(storage.free_bytes)}`));
+    indicator('telegram', ({ DISABLED: off('Отключён'), TOKEN_REQUIRED: warn('Нет токена'), CHAT_REQUIRED: warn('Нет чата'),
+      CONFIGURED: off('Доставка не проверена'), UNAVAILABLE: unavailable })[telegram?.state] || missing);
+    $('debug-systems').setAttribute('aria-busy', 'false');
+    message($('debug-cameras-message'), cameraError ? why(cameraError) : !cameras.length ? 'Камеры не добавлены.' :
+      issues.length ? `Требуют внимания: ${issues.length} из ${cameras.length}` : 'Нет обнаруженных проблем.', cameraError ? 'error' : '');
+    $('debug-problem-table').hidden = !issues.length;
+    cameraTable($('debug-cameras'), issues);
+    const other = $('debug-other-cameras');
+    $('debug-other-camera-count').textContent = `Остальные камеры: ${otherCameras.length}`;
+    other.hidden = !otherCameras.length;
+    if (other.open) cameraTable($('debug-other-camera-rows'), otherCameras);
+    $('debug-ai-message').textContent = !ai.enabled ? 'AI выключен.' : ai.worker_available === false ? 'Воркер не запущен.' :
+      ai.measured_cameras != null ? `Метрики за 10 с: ${ai.measured_cameras} из ${ai.eligible_cameras} камер.` : 'Метрики недоступны.';
+    facts($('debug-ai-load'), [
+      ['Камеры в обработке / с AI', ai.processing_cameras != null ? `${ai.processing_cameras} / ${ai.eligible_cameras}` :
+        `Нет измерений / ${text(ai.eligible_cameras)}`],
+      ['Фактическая частота', rate(ai.processed_fps_10s)],
+      ['Целевая частота', ai.target_fps != null ? `${measure(ai.target_fps)} к/с` : 'Нет данных'],
+      ['Ждут обработки', ai.pending_cameras == null ? 'Нет измерений' : `Камер с кадром: ${ai.pending_cameras}`],
+      ['Самое долгое ожидание', ai.oldest_pending_seconds != null ? `${measure(ai.oldest_pending_seconds)} с` :
+        ai.pending_cameras === 0 ? (ai.measured_cameras < ai.eligible_cameras ? 'Нет ожидания в замере' : 'Очередь пуста') : 'Нет измерений'],
+    ]);
+    if ($('debug-technical').open) renderTechnical(view);
+  }
+  function renderTechnical(view) {
     const tracking = view.time_tracking, recorder = tracking.recorder || {};
-    facts($('debug-attendance'), [['Камер с учётом времени', tracking.time_tracking_cameras], ['Из них онлайн', tracking.time_tracking_online],
-      ['Узнавание по лицу', tracking.face_available ? 'Доступно' : 'Недоступно'],
+    facts($('debug-attendance'), [['Камер с учётом времени', tracking.error_code ? null : tracking.time_tracking_cameras],
+      ['Из них онлайн', tracking.error_code ? null : tracking.time_tracking_online],
+      ['Узнавание по лицу', tracking.error_code ? 'Нет данных' : tracking.face_available ? 'Доступно' : 'Недоступно'],
       ['Открытых сегментов', recorder.open_segments],
-      ['Последняя запись', time(recorder.last_flush_at)], ['Ошибка записи', recorder.last_error ? why(recorder.last_error) : 'Нет']]);
+      ['Последняя запись учёта', time(recorder.last_flush_at)], ['Ошибка учёта', tracking.error_code ? why(tracking.error_code) : recorder.last_error ? why(recorder.last_error) : 'Не зарегистрирована']]);
     facts($('debug-tools'), [['FFmpeg', view.tools.error_code ? 'Нет данных' : view.tools.ffmpeg_available ? 'Найден' : 'Не найден'], ['ffprobe', view.tools.error_code ? 'Нет данных' : view.tools.ffprobe_available ? 'Найден' : 'Не найден'],
       ['AI в настройках текущего запуска', view.ai.enabled ? 'Включён' : 'Отключён'],
-      ['Защита медиапроцессов', view.processes.containment_available ? 'Доступна' : 'Недоступна / нет данных']]);
-    const providers = $('debug-providers'); providers.replaceChildren();
-    if (view.ai.error_code) row(providers, 'Провайдеры AI', why(view.ai.error_code));
-    else for (const [key, names] of Object.entries(view.ai.providers || {})) row(providers, providerNames[key] || key, names.length ? names.join(', ') : 'Не загружен');
+      ['Ошибка запуска AI', view.ai.error_code ? why(view.ai.error_code) : 'Не зарегистрирована'],
+      ['Защита медиапроцессов', view.processes.error_code ? 'Нет данных' : view.processes.containment_available ? 'Доступна' : 'Недоступна']]);
+    facts($('debug-providers'), Object.entries(view.ai.providers || {}).map(([key, names]) => [
+      providerNames[key] || key, names.length ? names.join(', ') : 'Не загружен',
+    ]));
     const models = view.models || {}, migration = models.gallery_migration || {};
     facts($('debug-models'), [['Модель набора', models.bundle_id], ['Модель лиц', models.face_model_id],
-      ['Состояние файлов моделей', Object.entries(models.component_status || {}).map(([key, state]) => `${key}: ${state}`).join('; ')],
+      ['Состояние файлов моделей', Object.entries(models.component_status || {}).map(([key, state]) => `${key}: ${state}`).join('; ') || 'Нет данных'],
       ['Галерея текущего запуска', models.gallery_current ? 'Актуальна' : 'Недоступна / устарела'],
       ['Версия галереи: база / память', `${text(models.gallery_revision)} / ${text(models.loaded_gallery_revision)}`],
       ['Пригодных / сохранённых образцов', `${text(migration.usable_faces_count)} / ${text(migration.stored_faces_count)}`],
@@ -91,20 +194,8 @@
       ['Ожидают команды / обновления / закрытия', `${text(journal.pending_commands)} / ${text(journal.pending_updates)} / ${text(journal.pending_barriers)}`],
       ['Заблокированные поколения', journal.blocked_generations], ['Активные визиты', journal.active_visits],
       ['Поток записи', journal.writer_alive ? 'Работает' : 'Недоступен']]);
-    const cameras = $('debug-cameras'); cameras.replaceChildren();
-    $('debug-cameras-message').textContent = view.camera_error ? why(view.camera_error) : view.cameras.length ? `${view.cameras.length} камер` : 'Камер пока нет. Добавьте камеру для проверки потоков.';
-    for (const camera of view.cameras) {
-      row(cameras, `Камера №${camera.id} — ${stateNames[camera.status] || camera.status}${camera.enabled ? '' : ' (выключена)'}`,
-        `Кадров/с: ${text(camera.current_fps)}. Возраст кадра: ${text(camera.seconds_since_last_frame)} с. Переподключений: ${text(camera.reconnect_count)}. ${camera.resolution || ''} ${camera.codec || ''}. ${camera.error ? why(camera.error) : ''}`,
-        [['Подключение и тест', `/cameras/${camera.id}`]]);
-      row(cameras, `Декодирование №${camera.id}`,
-        `Режим: ${{ cuda: 'CUDA', software: 'программный' }[camera.decoder_mode] || 'нет данных'}. Запрошено: ${camera.decoder_requested || 'нет данных'}.${camera.decoder_warning ? ' ' + why(camera.decoder_warning) : ''}`);
-      const inference = camera.inference;
-      if (inference) row(cameras, `AI №${camera.id}`,
-        `За 10 с: ${measure(inference.processed_fps_10s)} / ${measure(inference.target_fps)} кадров/с. Задержка p95 за 60 с: ${measure(inference.completion_age_p95_seconds)} с. Ожидает: ${measure(inference.pending_age_seconds)} с. Пропущено кадров: ${text(inference.skipped_frames)}, слотов: ${text(inference.skipped_slots)}; отложено лиц: ${text(inference.face_deferred)}. ${inference.reason_codes.map(why).join(' ')} Этапы, мс: ${Object.entries(inference.stage_times_ms).map(([key, value]) => `${({ person: 'люди', tracking: 'треки', face_detection: 'детектор лиц', face_recognition: 'эмбеддинг лиц' })[key] || key}: ${measure(value, 2)}`).join('; ')}.`);
-    }
     const media = view.recordings, storage = media.storage;
-    $('debug-media-message').textContent = media.error_code ? why(media.error_code) : 'Хранилище доступно. Запись запускается только вручную.';
+    $('debug-media-message').textContent = media.error_code ? why(media.error_code) : '';
     facts($('debug-storage'), storage ? [['Использовано', gb(storage.bytes_used)], ['Лимит', gb(storage.max_bytes)], ['Свободно на диске', gb(storage.free_bytes)],
       ['Резерв свободного места', gb(storage.min_free_bytes)], ['Резерв завершения записей', gb(storage.reserve_bytes)], ['Политика хранения', `${storage.retention_days} дней`],
       ['Самое старое доступное видео', time(storage.oldest_available)], ['Срок сокращён квотой', storage.quota_shortened_retention ? 'Да' : 'Нет']] : [['Хранилище', 'Нет данных']]);
@@ -118,44 +209,78 @@
     for (const process of view.processes.playbacks || []) row(processes, `Просмотр камеры №${process.camera_id} — ${stateNames[process.state] || process.state}`,
       `PID ${text(process.pid)}. ${process.running ? 'Процесс работает.' : 'Процесс не работает.'} ${process.error_code ? why(process.error_code) : ''}`);
   }
-  function renderEvents(result) {
-    let skipped = false;
-    if (sequence && result.oldest_sequence > sequence + 1) skipped = true;
-    for (const event of result.events) {
-      if (event.sequence > sequence) { events.push(event); sequence = event.sequence; }
+  function showEvents(target, rows) {
+    const fragment = document.createDocumentFragment();
+    for (const event of rows) {
+      const item = document.createElement('li'), stamp = document.createElement('time'), summary = document.createElement('span');
+      stamp.dateTime = event.at; stamp.textContent = time(event.at);
+      summary.textContent = (event.camera_id ? `Камера №${event.camera_id} · ` : '') + why(event.code);
+      summary.title = `${event.level} · ${event.source} · ${event.code}`;
+      item.append(stamp, summary); fragment.append(item);
+    }
+    target.replaceChildren(fragment);
+  }
+  async function refreshEvents() {
+    let result = await api(`/api/debug/events?after=${sequence}&limit=100`);
+    if (result.latest_sequence < sequence) {
+      sequence = 0; events.length = 0;
+      result = await api('/api/debug/events?limit=100');
+    }
+    const skipped = sequence && result.oldest_sequence > sequence + 1;
+    const latest = result.latest_sequence;
+    for (;;) {
+      for (const event of result.events) if (event.sequence > sequence) {
+        events.push(event); sequence = event.sequence;
+      }
+      if (!result.events.length || sequence >= latest) break;
+      result = await api(`/api/debug/events?after=${sequence}&limit=100`);
     }
     if (events.length > 200) events.splice(0, events.length - 200);
-    const list = $('debug-events'); list.replaceChildren();
-    for (const event of [...events].reverse()) {
-      const li = document.createElement('li');
-      li.textContent = `№${event.sequence} · ${time(event.at)} · ${event.level} · ${event.source}${event.camera_id ? ` · камера №${event.camera_id}` : ''}: ${why(event.code)}`;
-      list.append(li);
-    }
-    $('debug-events-status').textContent = skipped ? 'Часть старых событий уже вышла из буфера. Показаны доступные записи.' : events.length ? `Показано ${events.length} событий` : 'Событий текущего запуска пока нет.';
+    const newest = events.slice(-6).reverse();
+    showEvents($('debug-events'), newest);
+    $('debug-older-events').hidden = events.length <= newest.length;
+    $('debug-older-count').textContent = `Более ранние события: ${events.length - newest.length}`;
+    if ($('debug-older-events').open) showEvents($('debug-older-list'), events.slice(0, -6).reverse());
+    message($('debug-events-status'), skipped ? 'Часть событий уже вышла из буфера.' : events.length ? '' : 'Событий текущего запуска пока нет.');
   }
   async function refresh() {
     if (loading) return;
-    loading = true; $('debug-refresh').disabled = true; const request = ++generation;
-    try {
-      const [status, eventResult] = await Promise.allSettled([api('/api/debug/status'), api(`/api/debug/events?after=${sequence}&limit=100`)]);
-      if (request !== generation) return;
-      if (status.status === 'fulfilled') {
-        render(status.value); lastUpdate = new Date();
-        $('debug-updated').textContent = `Обновлено ${lastUpdate.toLocaleTimeString('ru-RU')}. Проверка каждые 5 секунд, пока вкладка видима.`;
-        message($('debug-error'), '');
-      } else {
-        $('debug-updated').textContent = lastUpdate ? `Данные устарели. Последнее обновление ${lastUpdate.toLocaleTimeString('ru-RU')}.` : 'Состояние ещё не получено.';
-        message($('debug-error'), 'Нет связи с диагностикой. Последние данные оставлены на экране. Повторите обновление.', 'error');
-      }
-      if (eventResult.status === 'fulfilled') {
-        // A normal server restart starts a new ring, not a continuation of old IDs.
-        if (eventResult.value.latest_sequence < sequence) { sequence = 0; events.length = 0; }
-        renderEvents(eventResult.value);
-      } else message($('debug-events-status'), 'Журнал временно недоступен. Остальные данные продолжают обновляться.', 'error');
-    } catch {
-      message($('debug-error'), 'Не удалось отобразить состояние. Повторите обновление.', 'error');
-    } finally { loading = false; $('debug-refresh').disabled = false; }
+    const button = $('debug-refresh');
+    const focused = document.activeElement === button;
+    loading = true; button.disabled = true;
+    await Promise.all([
+      (async () => {
+        try {
+          const view = await api('/api/debug/status');
+          render(view); lastUpdate = new Date();
+          $('debug-updated').textContent = `Обновлено ${lastUpdate.toLocaleTimeString('ru-RU')}`;
+          $('debug-systems').classList.remove('is-stale');
+          message($('debug-error'), '');
+        } catch (e) {
+          $('debug-systems').setAttribute('aria-busy', 'false');
+          $('debug-systems').classList.toggle('is-stale', !!lastUpdate);
+          if (!lastUpdate) for (const key of ['cameras', 'ai', 'face', 'journal', 'recording', 'disk', 'telegram']) indicator(key, missing);
+          $('debug-updated').textContent = lastUpdate ? `Последние данные на ${lastUpdate.toLocaleTimeString('ru-RU')}` : 'Состояние не получено';
+          if (!lastUpdate) {
+            message($('debug-cameras-message'), 'Состояние камер не получено.');
+            $('debug-ai-message').textContent = 'Состояние AI не получено.';
+          }
+          message($('debug-error'), lastUpdate ? 'Не удалось обновить диагностику. Показаны предыдущие данные.' :
+            'Не удалось загрузить диагностику. Нажмите «Обновить», чтобы повторить.', 'error');
+        }
+      })(),
+      refreshEvents().catch(() => message($('debug-events-status'), 'Не удалось обновить ленту событий.', 'error')),
+    ]);
+    loading = false; button.disabled = false;
+    if (focused && document.activeElement === document.body) button.focus({ preventScroll: true });
   }
+  $('debug-technical').addEventListener('toggle', event => { if (event.target.open && currentView) renderTechnical(currentView); });
+  $('debug-other-cameras').addEventListener('toggle', event => {
+    if (event.target.open) cameraTable($('debug-other-camera-rows'), otherCameras);
+  });
+  $('debug-older-events').addEventListener('toggle', event => {
+    if (event.target.open) showEvents($('debug-older-list'), events.slice(0, -6).reverse());
+  });
   $('debug-refresh').addEventListener('click', refresh);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refresh(); }, 5000);

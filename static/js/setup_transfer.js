@@ -66,8 +66,8 @@
     try {
       const view = await api('/api/setup-transfer/status', { headers: { 'X-Operator-Request': '1' }, cache: 'no-store' });
       controls.disabled = false;
-      message($('transfer-status'), view.restart_required ? 'Перенос сохранён. Перезапустите приложение обычным способом; ручная запись не включится автоматически.' :
-        view.destination_empty ? 'Пустая установка: можно импортировать файл с другого компьютера.' : 'Данные уже есть: экспорт доступен, новый импорт запрещён.');
+      message($('transfer-status'), view.restart_required ? 'Для запуска импортированных камер требуется перезапуск приложения.' :
+        view.destination_empty ? 'Установка пуста. Импорт и экспорт доступны.' : 'Экспорт доступен. Импорт заблокирован: в установке уже есть данные.');
     } catch (error) {
       controls.disabled = true;
       message($('transfer-status'), explain(error), 'error');
@@ -135,7 +135,8 @@
       ]);
       list($('transfer-warnings'), result.warnings.map((code) => warnings[code]).filter(Boolean));
       $('transfer-preview').hidden = false;
-      message(output, result.destination_empty ? 'Проверка завершена. Сверьте состав и подтвердите импорт.' : errors.TRANSFER_DESTINATION_NOT_EMPTY, result.destination_empty ? '' : 'error');
+      message(output, result.destination_empty ? 'Файл проверен. Сверьте состав и подтвердите импорт.' : errors.TRANSFER_DESTINATION_NOT_EMPTY, result.destination_empty ? '' : 'error');
+      $('transfer-preview-heading').focus();
     });
   });
   $('transfer-import-button').addEventListener('click', () => {

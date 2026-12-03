@@ -1104,6 +1104,42 @@ def test_diagnostics_reports_actual_ai_off_camera_off_and_time_tracking_state():
 
 
 @test
+def test_diagnostics_distinguishes_unmeasured_ai_from_measured_zero_and_preserves_queue():
+    from app.ai.inference_metrics import InferenceMetrics
+    from app.database.models import CameraProfile
+    with diagnostics() as f:
+        state = f.app.state
+        f.active.ai_enabled = True
+        with Session(f.engine) as db:
+            db.get(Camera, 1).enabled = True
+            db.add(CameraProfile(camera_id=1, ai_enabled=True, ai_fps=4, time_tracking=False, hidden=True))
+            db.commit()
+        missing = f.client.json("GET", "/api/debug/status")["ai"]
+        assert missing["worker_available"] is False
+        assert missing["processed_fps_10s"] is None and missing["pending_cameras"] is None
+        metrics = InferenceMetrics()
+        metrics.configure(1, 4, 100.)
+        state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: metrics.snapshots(101.))
+        zero = f.client.json("GET", "/api/debug/status")["ai"]
+        assert (zero["processed_fps_10s"], zero["processing_cameras"], zero["pending_cameras"]) == (0, 0, 0)
+        metrics.complete(1, 100., 100.5)
+        metrics.pending(1, 100.75)
+        view = f.client.json("GET", "/api/debug/export")["status"]
+        assert (view["ai"]["target_fps"], view["ai"]["processed_fps_10s"], view["ai"]["measured_cameras"]) == (4, .1, 1)
+        assert (view["ai"]["processing_cameras"], view["ai"]["pending_cameras"]) == (1, 1)
+        assert view["ai"]["oldest_pending_seconds"] == .25
+        assert view["telegram"] == {"state": "DISABLED"}
+        no_secrets(view)
+        from app.services.telegram_service import TelegramNotifier
+        f.active.telegram_enabled = True
+        assert f.client.json("GET", "/api/debug/status")["telegram"] == {"state": "TOKEN_REQUIRED"}
+        f.active.telegram_bot_token = TOKEN
+        state.telegram = TelegramNotifier(TOKEN, "-123456789")  # no sender or outbound request
+        telegram = f.client.json("GET", "/api/debug/export")["status"]["telegram"]
+        assert telegram == {"state": "CONFIGURED"}
+
+
+@test
 def test_diagnostics_reports_missing_models_without_constructing_sessions():
     with diagnostics() as f:
         view = f.client.json("GET", "/api/debug/status")
