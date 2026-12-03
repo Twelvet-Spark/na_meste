@@ -445,7 +445,13 @@ def api_delete_camera(
         return ((journal is not None and journal.has_camera_work(key))
                 or (presence is not None and presence.has_camera_work(key)))
 
-    deletion = service.delete_camera(db, camera, has_pending=has_pending)
+    # An import into the newly empty DB can reuse this exact id/timestamp.
+    # Publish the tombstone before any import/CRUD transaction can proceed.
+    with publication_guard(db.get_bind().engine):
+        deletion = service.delete_camera(db, camera, has_pending=has_pending)
+        recordings = getattr(request.app.state, "recordings", None) if request is not None else None
+        if recordings is not None:
+            recordings.source_deleted(deletion)
     if request is not None:
         _invalidate_analysis(request, camera_id)
         _setup(request).deleted(camera_id)

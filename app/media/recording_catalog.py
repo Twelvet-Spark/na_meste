@@ -2,7 +2,7 @@
 from datetime import date, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import func, literal, or_, select, union_all
+from sqlalchemy import DateTime, func, literal, or_, select, type_coerce, union_all
 
 from app.config import settings
 from app.database.models import Camera, RecordingGap, RecordingSegment, RecordingSession
@@ -26,10 +26,47 @@ def _selected(db, camera_ids):
     return names
 
 
-def _ready(db, start, end, camera_ids):
-    query = db.query(RecordingSegment).select_from(RecordingSegment).filter(RecordingSegment.state == "READY",
-        RecordingSegment.started_at < end, RecordingSegment.ended_at > start)
-    return query.filter(RecordingSegment.camera_id.in_(camera_ids)) if camera_ids else query
+def _stamp(column):
+    # Compare SQLite TEXT instants exactly, including older rows without the
+    # ORM's six fractional digits. strftime would round away microseconds.
+    fraction = func.substr(func.substr(column, 21).concat("000000"), 1, 6)
+    return type_coerce(func.substr(column, 1, 19).concat(".").concat(fraction), DateTime)
+
+
+def _coverage(start, end, camera_ids):
+    """Sweep clipped endpoints per camera: playable iff READY count > 0 and gap count == 0.
+
+    Sum all changes at the same instant before opening the next half-open
+    span. Overlapping/adjacent/open gaps need no special cases or segment × gap join.
+    """
+    segment, gap = RecordingSegment, RecordingGap
+    spans = select(segment.camera_id.label("camera_id"), func.max(_stamp(segment.started_at), start).label("lo"),
+                   func.min(_stamp(segment.ended_at), end).label("hi")).where(
+        segment.state == "READY", segment.started_at < end, segment.ended_at > start,
+        segment.started_at < segment.ended_at)
+    gaps = select(RecordingSession.camera_id.label("camera_id"), func.max(_stamp(gap.started_at), start).label("lo"),
+                  func.min(func.coalesce(_stamp(gap.ended_at), end), end).label("hi")).join(
+        RecordingSession, RecordingSession.id == gap.session_id).where(gap.started_at < end,
+        or_(gap.ended_at.is_(None), (gap.ended_at > start) & (gap.ended_at > gap.started_at)))
+    if camera_ids:
+        spans = spans.where(segment.camera_id.in_(camera_ids))
+        gaps = gaps.where(RecordingSession.camera_id.in_(camera_ids))
+
+    def edges(intervals, ready, missing):
+        row = intervals.cte().c
+        return (select(row.camera_id, point.label("at"), literal(sign * ready).label("ready"),
+                       literal(sign * missing).label("missing")) for point, sign in ((row.lo, 1), (row.hi, -1)))
+
+    event = union_all(*edges(spans, 1, 0), *edges(gaps, 0, 1)).subquery().c
+    delta = select(event.camera_id, event.at, func.sum(event.ready).label("ready"),
+                   func.sum(event.missing).label("missing")).group_by(event.camera_id, event.at).subquery().c
+    window = {"partition_by": delta.camera_id, "order_by": delta.at}
+    span = select(delta.camera_id, delta.at.label("lo"),
+        type_coerce(func.lead(delta.at).over(**window), DateTime).label("hi"),
+        func.sum(delta.ready).over(**window).label("ready"),
+        func.sum(delta.missing).over(**window).label("missing")).subquery().c
+    return select(span.camera_id, span.lo, span.hi).where(
+        span.ready > 0, span.missing == 0, span.hi.is_not(None)).subquery()
 
 
 def timeline(db, camera_ids, start, end, *, grouped, limit, offset):
@@ -82,10 +119,10 @@ def days(db, camera_ids, start, end, *, limit, offset):
     # Group every local start-date once. The latest ending segment in that group
     # covers any days it crosses. Floor SQL's input to seconds; SQLite's rounded
     # fractional seconds could otherwise move a segment into the next date.
-    started = func.date(func.substr(RecordingSegment.started_at, 1, 19), f"{utc_offset:+d} minutes")
-    values = _ready(db, start, end, camera_ids).with_entities(
-        RecordingSegment.camera_id, started, func.max(RecordingSegment.ended_at),
-    ).group_by(RecordingSegment.camera_id, started).order_by(RecordingSegment.camera_id, started)
+    coverage = _coverage(start, end, camera_ids)
+    started = func.date(func.substr(coverage.c.lo, 1, 19), f"{utc_offset:+d} minutes")
+    values = db.query(coverage.c.camera_id, started, func.max(coverage.c.hi)).group_by(
+        coverage.c.camera_id, started).order_by(coverage.c.camera_id, started)
     by_camera = {}
     first_day, one_day = local_date(start), timedelta(days=1)
     cursor, previous_id, last_day = 0, None, None
@@ -114,8 +151,9 @@ def days(db, camera_ids, start, end, *, limit, offset):
 def cameras(db, camera_ids, start, end, *, limit, offset):
     start, end = _range(start, end)
     _selected(db, camera_ids)
-    page = _ready(db, start, end, camera_ids).with_entities(Camera.id, Camera.name).join(
-        Camera, Camera.id == RecordingSegment.camera_id).distinct().order_by(Camera.id).offset(offset).limit(limit + 1).all()
+    coverage = _coverage(start, end, camera_ids)
+    page = db.query(Camera.id, Camera.name).filter(Camera.id.in_(select(coverage.c.camera_id))).order_by(
+        Camera.id).offset(offset).limit(limit + 1).all()
     more = len(page) > limit
     if more:
         page.pop()

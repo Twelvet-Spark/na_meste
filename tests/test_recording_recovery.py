@@ -1,0 +1,210 @@
+"""Focused recording review regressions: SQLite, fake wall/monotonic time, no devices."""
+from contextlib import contextmanager
+from datetime import timedelta
+from hashlib import sha256
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from sqlalchemy.orm import Session
+
+from test_recordings import (ACTIVE, BASE, SECRET, automatic_session, current, eventually, playback_rig,
+                             rejects, rig, rows, set_recording_profile, start, utc)
+from app.database.database import immediate_session
+from app.services import camera_service, recording_service, setup_transfer_service
+from test_setup_transfer import PASSWORD, service as transfer_service
+
+
+class RecordingRecovery(unittest.TestCase):
+    def test_unreadable_old_connection_does_not_block_startup_of_other_camera(self):
+        with rig() as r:
+            saved = start(r, seconds=60)
+            old_directory = r.factory.processes[0].pattern.parent
+            r.factory.processes[0].final_seconds = 60
+            r.manager.stop(saved['id'])
+            other = r.client.json('POST', '/api/cameras', {'name': 'Second', 'nvr_host': 'second.invalid',
+                'username': 'op', 'password': SECRET}, status=201)
+            r.manager.shutdown()
+            r.client.json('PUT', f"/api/cameras/{other['id']}/profile", {'expected_revision': 0, 'continuous_recording': True})
+            path_type = type(old_directory)
+            iterdir = path_type.iterdir
+
+            def unreadable(directory):
+                if directory == old_directory:
+                    raise PermissionError('fixture connection temporarily unreadable')
+                return iterdir(directory)
+
+            with patch.object(path_type, 'iterdir', unreadable):
+                r.manager = r.make_manager()
+                eventually(lambda: any(s['camera_id'] == other['id'] and s['status'] in ACTIVE
+                                       for s in rows(r.engine, 'recording_sessions')))
+            self.assertEqual({s['state'] for s in rows(r.engine, 'recording_segments')}, {'MISSING'})
+
+    def test_newer_update_delivered_before_creation_is_not_lost(self):
+        with rig() as r:
+            with Session(r.engine) as db:
+                source = camera_service.create_camera(db, camera_service.CameraCreate(
+                    name="New", nvr_host="initial.invalid", username="op", password=SECRET))
+                newer, _ = camera_service.update_camera(db, source, camera_service.CameraUpdate(channel=3))
+            r.manager.source_changed(newer)
+            rejects(409, lambda: r.manager.start(source.id, uuid4(), 60), 'CAMERA_RESTART_REQUIRED')
+            r.manager.source_changed(source)
+            self.assertEqual(r.manager.start(source.id, uuid4(), 60).source_revision, newer.source_revision)
+
+    def test_transfer_is_inert_at_commit_even_with_reused_camera_id_until_restart(self):
+        with rig(start_manager=False) as r:
+            set_recording_profile(r, continuous_recording=True)
+            transfer = transfer_service(r.engine)
+            blob = transfer.export(PASSWORD)
+            set_recording_profile(r, continuous_recording=False)
+            r.manager = r.make_manager()
+            self.assertEqual(r.client.request('DELETE', f'/api/cameras/{r.source.id}')[0], 204)
+
+            @contextmanager
+            def after_commit(*args, **kwargs):
+                with immediate_session(*args, **kwargs) as db:
+                    yield db
+                # On the far side of the actual commit, BEFORE restart_required flips.
+                self.assertFalse(transfer.restart_required)
+                r.manager._reconcile_automatic()
+                self.assertEqual(rows(r.engine, 'recording_sessions'), [])
+                rejects(409, lambda: start(r), 'CAMERA_RESTART_REQUIRED')
+
+            with patch.object(setup_transfer_service, 'immediate_session', after_commit):
+                transfer.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=sha256(blob).hexdigest())
+            self.assertEqual(r.factory.processes, [])
+            # New CRUD-published cameras still work during this run.
+            created = r.client.json('POST', '/api/cameras', {'name': 'New', 'nvr_host': 'new.invalid',
+                'username': 'operator', 'password': SECRET}, status=201)
+            manual = r.manager.start(created['id'], uuid4(), 60)
+            self.assertNotEqual(manual.camera_id, r.source.id)
+            self.assertEqual(len(r.factory.processes), 1)
+            r.manager.shutdown()
+            r.manager = r.make_manager()
+            automatic_session(r)
+            eventually(lambda: len(r.factory.processes) == 2)
+
+    def test_manual_owner_that_dies_after_stop_allows_scheduled_successor(self):
+        with rig() as r:
+            manual = start(r, seconds=60)
+            proc = r.factory.processes[0]
+            set_recording_profile(r, continuous_recording=True)
+            with patch('app.media.recorder.stop_process', side_effect=OSError('still running')):
+                r.clock.advance(60)
+                eventually(lambda: current(r, manual['id'])['reason_code'] == 'MEDIA_STOP_PENDING')
+                self.assertIsNone(proc.poll())
+                self.assertEqual(len(r.factory.processes), 1)
+            proc.finish()
+            automatic_session(r, after=manual['id'])
+            self.assertEqual(current(r, manual['id'])['status'], 'COMPLETED')
+
+    def test_unavailable_directory_in_late_finalizer_cannot_stop_other_cameras(self):
+        with rig() as r:
+            set_recording_profile(r, continuous_recording=True)
+            auto = automatic_session(r)
+            proc = eventually(lambda: r.factory.processes and r.factory.processes[0])
+            with patch('app.media.recorder.stop_process', side_effect=OSError('still running')):
+                set_recording_profile(r, continuous_recording=False)
+                eventually(lambda: current(r, auto['id'])['reason_code'] == 'MEDIA_STOP_PENDING')
+            with r.manager.lock:
+                proc.pattern.parent.rename(proc.pattern.parent.with_name('moved-fixture'))
+                proc.finish()
+            other = r.client.json('POST', '/api/cameras', {'name': 'Second', 'nvr_host': 'second.invalid',
+                'username': 'op', 'password': SECRET}, status=201)
+            r.client.json('PUT', f"/api/cameras/{other['id']}/profile", {'expected_revision': 0, 'continuous_recording': True})
+            eventually(lambda: any(s['camera_id'] == other['id'] and s['status'] in ACTIVE
+                                   for s in rows(r.engine, 'recording_sessions')))
+            self.assertEqual(current(r, auto['id'])['reason_code'], 'MEDIA_FINALIZATION_FAILED')
+
+    def test_failed_terminal_commit_preserves_original_intent_and_admission_slot(self):
+        with rig() as r:
+            manual = start(r, seconds=60)
+            proc = r.factory.processes[0]
+            set_recording_profile(r, continuous_recording=True)
+            with r.engine.begin() as db:
+                db.exec_driver_sql("""CREATE TRIGGER reject_terminal BEFORE UPDATE OF status ON recording_sessions
+                    WHEN NEW.status IN ('FAILED','COMPLETED','INTERRUPTED','STOPPED')
+                    BEGIN SELECT RAISE(ABORT, 'fixture write unavailable'); END""")
+            r.clock.advance(60)
+            eventually(lambda: proc.poll() is not None)
+            r.manager._reconcile_automatic()
+            self.assertEqual(len(rows(r.engine, 'recording_sessions')), 1)
+            # Persisting the intent is delayed, not the end of the footage.
+            r.manager.jobs[manual['id']].thread.join(2)
+            r.clock.advance(20)
+            with r.engine.begin() as db:
+                db.exec_driver_sql('DROP TRIGGER reject_terminal')
+            automatic_session(r, after=manual['id'])
+            old = current(r, manual['id'])
+            self.assertEqual((old['status'], old['reason_code']), ('COMPLETED', None))
+            self.assertEqual(utc(old['ended_at']), BASE + timedelta(seconds=60))
+            self.assertEqual(len(rows(r.engine, 'recording_sessions')), 2)
+
+    def test_catalog_subtracts_overlapping_adjacent_and_open_gaps_at_midnight(self):
+        with playback_rig(duration=60, policy={'attendance_utc_offset_minutes': 839}) as r:
+            # BASE 10:00 UTC + 13:59 = 23:59 local; extend across midnight.
+            with r.engine.begin() as db:
+                session = db.exec_driver_sql('SELECT id FROM recording_sessions').scalar_one()
+                db.exec_driver_sql('UPDATE recording_segments SET ended_at=?',
+                    ((BASE + timedelta(seconds=120)).isoformat(' '),))
+                # Older SQLite rows can omit trailing fractional zeros. A gap
+                # ending exactly at a six-digit API bound must not leak an instant.
+                for a, b in [(30, 50), (40, 60), (60, 75), (90, None)]:
+                    db.exec_driver_sql('INSERT INTO recording_gaps(id,session_id,started_at,ended_at,reason_code) VALUES(?,?,?,?,?)',
+                        (str(uuid4()), session, (BASE + timedelta(seconds=a)).isoformat(' '),
+                         (BASE + timedelta(seconds=b)).isoformat(' ') if b else None, 'CONNECTION_LOST'))
+
+            def check(a, b, dates):
+                lower, upper = (BASE + timedelta(seconds=s) for s in (a, b))
+                query = f'?from={lower.isoformat()}Z&to={upper.isoformat()}Z'
+                days = r.client.json('GET', '/api/recordings/days' + query)['cameras']
+                cameras = r.client.json('GET', '/api/recordings/cameras' + query)['cameras']
+                self.assertEqual([d for row in days for d in row['days']], dates)
+                self.assertEqual([row['camera_id'] for row in cameras], [r.source.id] if dates else [])
+
+            check(30, 75, [])
+            check(59, 60, [])
+            check(0, 30, ['2026-11-12'])
+            check(25, 70, ['2026-11-12'])
+            check(75, 90, ['2026-11-13'])
+            check(89, 120, ['2026-11-13'])
+            check(90, 120, [])
+            check(0, 120, ['2026-11-12', '2026-11-13'])
+
+    def test_offline_slice_rotation_keeps_retry_deadline_and_exponent(self):
+        with rig(start_manager=False) as r, patch.object(recording_service, 'AUTOMATIC_SLICE_SECONDS', 60):
+            set_recording_profile(r, continuous_recording=True)
+            r.factory.failure = True
+            r.manager = r.make_manager()
+            first = automatic_session(r)
+            def closed_connections():
+                return sum(row['closed_at'] is not None for row in rows(r.engine, 'recording_connections'))
+
+            eventually(lambda: current(r, first['id'])['reason_code'] == 'MEDIA_LAUNCH_FAILED')
+            r.clock.advance(1)
+            eventually(lambda: closed_connections() == 2)
+            r.clock.advance(58)
+            eventually(lambda: closed_connections() == 3)
+            r.clock.advance(1)
+            eventually(lambda: current(r, first['id'])['status'] == 'COMPLETED')
+            r.manager._reconcile_automatic()
+            self.assertEqual(len(rows(r.engine, 'recording_sessions')), 1)
+            r.clock.advance(4)
+            following = automatic_session(r, after=first['id'])
+            eventually(lambda: current(r, following['id'])['reason_code'] == 'MEDIA_LAUNCH_FAILED')
+            r.clock.advance(3)
+            r.factory.failure = False
+
+            def tick():
+                if r.factory.processes:
+                    return True
+                r.clock.advance(.25)
+
+            eventually(tick)
+            created = sorted(utc(c['created_at']) for c in rows(r.engine, 'recording_connections'))
+            self.assertGreaterEqual(created[3] - created[2], timedelta(seconds=4))
+            self.assertGreaterEqual(created[4] - created[3], timedelta(seconds=8))
+
+
+if __name__ == '__main__':
+    unittest.main()

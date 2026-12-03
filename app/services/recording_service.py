@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database.database import immediate_session
-from app.database.models import (OperatorRequest, RecordingConnection, RecordingGap,
+from app.database.models import (CameraProfile, OperatorRequest, RecordingConnection, RecordingGap,
                                  RecordingSegment, RecordingSession)
 from app.media.process_guard import MediaProcessGuard
 from app.media.recorder import SegmentRecorder
@@ -53,6 +54,14 @@ class SessionView(BaseModel):
     _replayed: bool = PrivateAttr(default=False)
 
 
+@dataclass(slots=True)
+class _SourcePublication:
+    deleted_at: int = 0
+    sequence: int = 0
+    revision: int | None = None
+    activated: bool = False
+
+
 @dataclass
 class _Job:
     session_id: str
@@ -64,12 +73,14 @@ class _Job:
     duration: int
     automatic: bool = False
     backoff: Backoff = field(default_factory=lambda: Backoff(settings.rtsp_reconnect_max_delay))
+    retry_at: float | None = None
     recorder: SegmentRecorder | None = None
     thread: threading.Thread | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
     final_status: str = "STOPPED"
     reason: str | None = None
     stop_requested_at: datetime | None = None
+    ended_at: datetime | None = None
     gap_id: str | None = None
 
 
@@ -85,7 +96,12 @@ class RecordingManager:
         self._automatic_retry = {}  # camera -> (source revision, monotonic retry time, backoff)
         self.storage = RecordingStorage(engine, root, now=now, monotonic=monotonic)
         self._maintenance_stop = threading.Event()
+        # Boot is the only bulk activation. Importing a setup commits profiles,
+        # not permission to connect; new incarnations require a CRUD publication.
         try:
+            with Session(engine) as db:
+                self._published = {key: _SourcePublication(revision=rev, activated=True) for key, rev in
+                                   db.query(CameraProfile.camera_id, CameraProfile.source_revision)}
             self._recover()
             self._maintenance = threading.Thread(target=self._maintain, daemon=True, name="recording-storage")
             self._maintenance.start()
@@ -186,6 +202,8 @@ class RecordingManager:
                         raise HTTPException(404, "CAMERA_NOT_FOUND")
                     if not source.enabled:
                         raise HTTPException(409, "CAMERA_DISABLED")
+                    if not self._published_source(camera_id, source.source_revision):
+                        raise HTTPException(409, "CAMERA_RESTART_REQUIRED")
                     if db.query(RecordingSession.id).filter(RecordingSession.camera_id == camera_id,
                                                            RecordingSession.status.in_(ACTIVE)).first():
                         raise HTTPException(409, "RECORDING_ALREADY_ACTIVE")
@@ -196,12 +214,9 @@ class RecordingManager:
                 except Exception as exc:
                     reason = (exc.detail if isinstance(exc, HTTPException) and isinstance(exc.detail, str)
                               else "MEDIA_LAUNCH_FAILED")
-                    if self._alive(job):
+                    self._request_stop(job, "FAILED", reason)
+                    if not self._finalize(job):
                         reason = "MEDIA_STOP_PENDING"
-                        self._terminal(job, "STOPPING", reason)
-                    else:
-                        self._terminal(job, "FAILED", reason)
-                        self.jobs.pop(request_id, None)
                     status = 409 if reason in ("SOURCE_CHANGED", "CAMERA_DISABLED") else 503
                     raise HTTPException(status, reason) from None
                 job.thread = threading.Thread(target=self._run, args=(job,), daemon=True,
@@ -210,14 +225,8 @@ class RecordingManager:
                     job.thread.start()
                 except RuntimeError:
                     job.thread = None
-                    try:
-                        job.recorder.finish()
-                    finally:
-                        if self._alive(job):
-                            self._terminal(job, "STOPPING", "MEDIA_STOP_PENDING")
-                        else:
-                            self._terminal(job, "FAILED", "MEDIA_LAUNCH_FAILED")
-                            self.jobs.pop(request_id, None)
+                    self._request_stop(job, "FAILED", "MEDIA_LAUNCH_FAILED")
+                    self._finalize(job)
                     raise HTTPException(503, "MEDIA_LAUNCH_FAILED") from None
             except IntegrityError:
                 raise HTTPException(409, "RECORDING_ALREADY_ACTIVE") from None
@@ -264,6 +273,8 @@ class RecordingManager:
                 if current is None or not current.enabled:
                     raise HTTPException(409, "CAMERA_DISABLED")
                 if current.source_revision != job.source.source_revision:
+                    raise HTTPException(409, "SOURCE_CHANGED")
+                if not self._published_source(current.id, current.source_revision):
                     raise HTTPException(409, "SOURCE_CHANGED")
                 if job.stop_event.is_set():
                     raise HTTPException(409, job.reason or "RECORDING_STOPPED")
@@ -377,44 +388,66 @@ class RecordingManager:
             self._request_stop(job, "FAILED", "MEDIA_PROCESS_FAILED")
             logger.warning("Recording worker failed: MEDIA_PROCESS_FAILED")
         finally:
-            try:
+            if job.automatic and job.final_status == "COMPLETED":
+                job.retry_at = retry_at
+                if retry_at is None and job.recorder and job.recorder.first_output_mono is None:
+                    job.retry_at = self.monotonic() + backoff.next()
+            self._finalize(job)
+
+    def _finalize(self, job):
+        """Keep ownership and the original stop intent until death AND a durable terminal commit.
+
+        Called by the worker, or (only after the worker exits) under the manager lock.
+        """
+        try:
+            if self._alive(job):
                 try:
-                    with immediate_session(self.engine) as db:
-                        db.get(RecordingSession, job.session_id).status = "STOPPING"
-                finally:
-                    if job.recorder:
-                        job.recorder.finish(recovering=job.reason == "CLOCK_DISCONTINUITY")
-                if self._alive(job):
-                    self._terminal(job, "STOPPING", "MEDIA_STOP_PENDING")
-                else:
-                    self._terminal(job, job.final_status, job.reason)
-            except Exception:
-                logger.warning("Recording finalization failed: MEDIA_FINALIZATION_FAILED")
-                try:
-                    self._terminal(job, "STOPPING" if self._alive(job) else "FAILED",
-                                   "MEDIA_STOP_PENDING" if self._alive(job) else "MEDIA_FINALIZATION_FAILED")
+                    self._terminal(job, "STOPPING", None)
                 except SQLAlchemyError:
-                    pass  # Persisted active state is interrupted by next root owner.
-            finally:
-                with self.lock:
-                    if job.automatic and job.final_status == "FAILED":
-                        self._automatic_retry[job.source.id] = (
-                            job.source.source_revision, self.monotonic() + backoff.next(), backoff)
+                    # An unavailable DB must never prevent stopping an owned child.
+                    logger.warning("Recording stopping: MEDIA_DATABASE_UNAVAILABLE")
+            if job.recorder:
+                try:
+                    job.recorder.finish(recovering=job.reason == "CLOCK_DISCONTINUITY")
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, HTTPException):
                     if not self._alive(job):
-                        self.jobs.pop(job.session_id, None)
+                        job.final_status, job.reason = "FAILED", "MEDIA_FINALIZATION_FAILED"
+                    logger.warning("Recording finalization failed: MEDIA_FINALIZATION_FAILED")
+            if self._alive(job):
+                self._terminal(job, "STOPPING", "MEDIA_STOP_PENDING")
+                return False
+            if job.ended_at is None:
+                job.ended_at = self.now()
+            self._terminal(job, job.final_status, job.reason)
+        except SQLAlchemyError:
+            logger.warning("Recording finalization pending: MEDIA_DATABASE_UNAVAILABLE")
+            return False
+        with self.lock:
+            if job.automatic:
+                retry_at = job.retry_at
+                if job.final_status == "FAILED":
+                    retry_at = self.monotonic() + job.backoff.next()
+                if retry_at is not None:
+                    self._automatic_retry[job.source.id] = (job.source.source_revision, retry_at, job.backoff)
+            self.jobs.pop(job.session_id, None)
+        return True
 
     @staticmethod
     def _alive(job):
         return job.recorder is not None and job.recorder.process is not None and job.recorder.process.poll() is None
 
     def _terminal(self, job, status, reason):
-        ended = self.now()
+        ended = job.ended_at or self.now()
         with immediate_session(self.engine) as db:
             row = db.get(RecordingSession, job.session_id)
             row.status, row.reason_code, row.ended_at = status, reason, ended
             if status == "STOPPING":
                 row.ended_at = None
                 return
+            # Also covers a transient database failure after the recorder itself
+            # closed its pipes and executor but before marking the connection closed.
+            db.query(RecordingConnection).filter_by(session_id=job.session_id, closed_at=None).update(
+                {RecordingConnection.closed_at: ended}, synchronize_session=False)
             for gap in db.query(RecordingGap).filter_by(session_id=job.session_id, ended_at=None).all():
                 gap.ended_at = ended
             if reason in ("STORAGE_FULL", "MEDIA_PROCESS_FAILED", "MEDIA_LAUNCH_FAILED"):
@@ -436,19 +469,31 @@ class RecordingManager:
             job.thread.join(timeout=35)  # Never join while holding the lock its finally needs.
             if job.thread.is_alive():
                 raise HTTPException(503, "MEDIA_STOP_PENDING")
-        if job and (self._alive(job) or job.thread is None):
-            try:
-                if job.recorder:
-                    job.recorder.finish()
-            except Exception:
-                raise HTTPException(503, "MEDIA_STOP_PENDING") from None
-            self._terminal(job, job.final_status, job.reason)
-            with self.lock:
-                self.jobs.pop(session_id, None)
+        with self.lock:
+            if job and session_id in self.jobs and not self._finalize(job):
+                raise HTTPException(503, "MEDIA_STOP_PENDING")
         return self.get(session_id)
+
+    def _published_source(self, camera_id, revision):
+        current = self._published.get(camera_id)
+        return current is not None and current.activated and current.revision == revision
+
+    def source_deleted(self, deletion):
+        with self.lock:
+            self._published[deletion.id] = _SourcePublication(deleted_at=deletion.publication_sequence)
 
     def source_changed(self, snapshot) -> None:
         with self.lock:
+            publication = self._published.get(snapshot.id)
+            if publication is None:
+                publication = self._published[snapshot.id] = _SourcePublication()
+            if snapshot.publication_sequence > publication.deleted_at:
+                # CREATE can arrive after its first UPDATE. Keep the latest
+                # revision, but only an actual CREATE can activate an unknown ID.
+                if snapshot.is_creation:
+                    publication.activated = True
+                if snapshot.publication_sequence > publication.sequence:
+                    publication.sequence, publication.revision = snapshot.publication_sequence, snapshot.source_revision
             for job in self.jobs.values():
                 if snapshot.id != job.source.id or snapshot.publication_sequence <= job.admission:
                     continue
@@ -468,14 +513,8 @@ class RecordingManager:
                 del self._automatic_retry[camera_id]
             occupied = set()
             for job in tuple(self.jobs.values()):
-                if (job.automatic and job.thread is not None and not job.thread.is_alive()
-                        and not self._alive(job)):
-                    # The old process outlived its worker's bounded stop attempt.
-                    # Only release its slot after death and final segment indexing.
-                    if job.recorder:
-                        job.recorder.finish()
-                    self._terminal(job, job.final_status, job.reason)
-                    self.jobs.pop(job.session_id)
+                if ((job.thread is None or not job.thread.is_alive()) and not self._alive(job)
+                        and self._finalize(job)):
                     continue
                 camera_id = job.source.id
                 occupied.add(camera_id)
@@ -486,7 +525,8 @@ class RecordingManager:
                     self._request_stop(job, "STOPPED", "RECORDING_OUTSIDE_SCHEDULE")
                 elif revision != job.source.source_revision:
                     self._request_stop(job, "INTERRUPTED", "SOURCE_CHANGED")
-            pending = desired.keys() - occupied
+            pending = [key for key, revision in desired.items()
+                       if key not in occupied and self._published_source(key, revision)]
             if self.storage_error or not pending:
                 return
             if not self.ffmpeg or not self.ffprobe:
@@ -507,9 +547,8 @@ class RecordingManager:
                     previous = None
                 try:
                     with immediate_session(self.engine) as db:
-                        if not camera_service.scheduled_recording_sources(
-                            db, self.now(), camera_id=camera_id,
-                        ).first():
+                        scheduled = camera_service.scheduled_recording_sources(db, self.now(), camera_id=camera_id).first()
+                        if scheduled is None or not self._published_source(camera_id, scheduled.source_revision):
                             continue
                         if db.query(RecordingSession.id).filter(
                             RecordingSession.camera_id == camera_id, RecordingSession.status.in_(ACTIVE),
@@ -526,10 +565,9 @@ class RecordingManager:
                     try:
                         job.thread.start()
                     except RuntimeError:
-                        self.jobs.pop(job.session_id)
-                        self._terminal(job, "FAILED", "MEDIA_LAUNCH_FAILED")
-                        self._automatic_retry[camera_id] = (
-                            job.source.source_revision, self.monotonic() + job.backoff.next(), job.backoff)
+                        job.thread = None
+                        self._request_stop(job, "FAILED", "MEDIA_LAUNCH_FAILED")
+                        self._finalize(job)
                 except SQLAlchemyError:
                     logger.warning("Automatic recording admission failed: MEDIA_DATABASE_UNAVAILABLE")
 
@@ -566,15 +604,15 @@ class RecordingManager:
         for connection_id, directory in connections:
             try:
                 self.storage.path(directory, directory=True)
+                recorder = SegmentRecorder(self.engine, self.storage, connection_id, self.ffmpeg, self.ffprobe,
+                                           now=self.now, monotonic=self.monotonic)
+                recorder.finish(recovering=True)
             except (OSError, ValueError):
                 with immediate_session(self.engine) as db:
-                    for segment in db.query(RecordingSegment).filter_by(connection_id=connection_id).all():
-                        if segment.state not in ("EXPIRED", "DELETING"):
-                            segment.state = "MISSING"
-                continue
-            recorder = SegmentRecorder(self.engine, self.storage, connection_id, self.ffmpeg, self.ffprobe,
-                                       now=self.now, monotonic=self.monotonic)
-            recorder.finish(recovering=True)
+                    db.query(RecordingSegment).filter(
+                        RecordingSegment.connection_id == connection_id,
+                        RecordingSegment.state.notin_(("EXPIRED", "DELETING")),
+                    ).update({RecordingSegment.state: "MISSING"}, synchronize_session=False)
         self.storage.enforce()
 
     def snapshot(self) -> dict:
@@ -601,7 +639,7 @@ class RecordingManager:
                 job.thread.join(timeout=35)
                 if job.thread.is_alive():
                     raise RuntimeError("MEDIA_STOP_PENDING")
-            if self._alive(job) or job.thread is None:
+            if job.session_id in self.jobs:
                 self._stop(job.session_id, shutdown=True)
         if self._maintenance.is_alive():
             raise RuntimeError("MEDIA_STOP_PENDING")
