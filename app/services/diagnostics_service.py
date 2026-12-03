@@ -32,7 +32,7 @@ SAFE_CODES = frozenset({
     "JOURNAL_DEGRADED", "CAPACITY_DEGRADED", "DECODE_SOFTWARE_FALLBACK",
     "JOURNAL_WRITE_FAILED", "JOURNAL_CAPACITY_EXCEEDED", "JOURNAL_GAP", "JOURNAL_UNFLUSHED",
     "DECODE_HARDWARE_INIT_FAILED",
-    "ENROLLMENT_BUSY", "LEGACY_MODEL_SETTINGS_IGNORED",
+    "ENROLLMENT_BUSY",
 })
 PROVIDERS = frozenset({"CPUExecutionProvider", "CUDAExecutionProvider", "TensorrtExecutionProvider",
                       "DmlExecutionProvider", "OpenVINOExecutionProvider", "CoreMLExecutionProvider"})
@@ -42,7 +42,6 @@ SESSION_STATES = frozenset({"STARTING", "RECORDING", "RECONNECTING", "STOPPING",
 PLAYBACK_STATES = frozenset({"PREPARING", "READY", "ENDED", "FAILED", "CANCELLED", "EXPIRED"})
 MODEL_COMPONENTS = ("person", "face_detection", "face_recognition")
 MODEL_STATUSES = frozenset({"READY", "MODEL_MISSING", "MODEL_HASH_MISMATCH", "MODEL_CONTRACT_INVALID"})
-LEGACY_MODEL_SETTINGS = ("YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL")
 _URL = re.compile(r"\b(?:rtsp|rtsps|https?)://[^\s<>\"']+", re.IGNORECASE)
 _HEADERS = re.compile(r"\b(?:authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=][^\r\n]*", re.IGNORECASE)
 _CREDENTIAL = re.compile(r"\b(?:token|password|passwd|secret|telegram_bot_token)[\"']?\s*[:=][^\r\n]*", re.IGNORECASE)
@@ -270,9 +269,6 @@ class DiagnosticsService:
                 error_code=(safe_code(raw_migration["error_code"], "GALLERY_UNAVAILABLE")
                             if raw_migration.get("error_code") else None),
             )
-        ignored = getattr(self.state, "legacy_model_settings_ignored", ())
-        ignored = ignored if type(ignored) in (tuple, list) else ()
-        ignored = [name for name in LEGACY_MODEL_SETTINGS if name in ignored]
         return {
             "bundle_id": model_identifier(getattr(bundle, "bundle_id", None)),
             "face_model_id": model_identifier(getattr(bundle, "face_model_id", None)),
@@ -286,8 +282,6 @@ class DiagnosticsService:
                                 and getattr(store, "model_id", None) == getattr(bundle, "face_model_id", None)),
             "error_code": next((components[key] for key in MODEL_COMPONENTS if components[key] != "READY"), None),
             "gallery_migration": migration,
-            "legacy_model_settings_ignored": ignored,
-            "legacy_model_settings_code": "LEGACY_MODEL_SETTINGS_IGNORED" if ignored else None,
         }
 
     def _journal(self):
@@ -415,8 +409,7 @@ class DiagnosticsService:
                        "providers": provider_summary(getattr(self.state, "ai_providers", None)),
                        "error_code": safe_code(startup_error) if startup_error else None},
                 "models": self._isolated(self._models, {"bundle_id": None, "face_model_id": None,
-                    "alignment_id": None, "component_status": {}, "gallery_migration": None,
-                    "legacy_model_settings_ignored": [], "legacy_model_settings_code": None}),
+                    "alignment_id": None, "component_status": {}, "gallery_migration": None}),
                 "time_tracking": time_tracking, "cameras": cameras, "camera_error": camera_error,
                 "journal": self._isolated(self._journal, {"state": "UNAVAILABLE", "error_code": "DIAGNOSTICS_UNAVAILABLE"}),
                 "recordings": self._isolated(self._recordings, {"sessions": [], "storage": None}),

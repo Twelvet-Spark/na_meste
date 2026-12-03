@@ -50,16 +50,10 @@ COOKIE = "TEST_ONLY_cookie_sentinel"
 URL = f"rtsp://{USERNAME}:{PASSWORD}@127.0.0.1/private?token={TOKEN}"
 SECRETS = (TOKEN, OTHER_TOKEN, PASSWORD, USERNAME, AUTH, COOKIE)
 EDITABLE = {
-    "preview_fps", "rtsp_connect_timeout", "rtsp_reconnect_max_delay", "frame_stall_timeout",
-    "stream_output_fps", "stream_hwaccel",
-    "ai_enabled", "ai_device", "ai_fps",
-    "ai_batch_size", "ai_batch_wait_ms",
-    "min_recognition_confidence", "min_confirmations", "face_recognition_retry_interval",
-    "live_face_min_size", "live_face_margin", "live_face_window", "live_face_recheck_interval",
-    "journal_image_keep_days",
-    "attendance_live_gap_minutes", "attendance_day_gap_minutes",
-    "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
+    "ai_device", "ai_fps", "min_recognition_confidence", "live_face_min_size",
+    "attendance_live_gap_minutes", "attendance_day_gap_minutes", "journal_image_keep_days",
     "recording_retention_days", "recording_max_bytes",
+    "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
 }
 
 
@@ -99,7 +93,7 @@ def api(*, overrides=None, dotenv="", env=None):
         if overrides is not None:
             document(path, overrides)
         active = load(path, env_file)
-        service = settings_module.SettingsService(active, engine, path=path, env_file=env_file)
+        service = settings_module.SettingsService(active, path=path, env_file=env_file)
         app = FastAPI()
         app.state.settings_service = service
         app.include_router(settings_api.router)
@@ -148,14 +142,14 @@ def test_environment_lock_detection_handles_uppercase_and_aliaschoices():
         locked = module.environment_fields(config.Settings)
         assert "preview_fps" in locked and "min_recognition_confidence" in locked
         assert "ai_fps" not in locked
-    with api(overrides={"preview_fps": 8}, env={"PREVIEW_FPS": "19"}) as f:
+    with api(overrides={"min_recognition_confidence": .8}, env={"FACE_RECOGNITION_THRESHOLD": ".72"}) as f:
         view = get(f)
-        assert view["active"]["preview_fps"] == view["pending"]["preview_fps"] == 19
-        assert view["fields"]["preview_fps"]["locked"] is True
-        assert view["fields"]["preview_fps"]["source"] == "environment"
+        assert view["values"]["min_recognition_confidence"] == .72
+        assert view["fields"]["min_recognition_confidence"]["locked"] is True
+        assert view["fields"]["min_recognition_confidence"]["source"] == "environment"
         before = f.path.read_bytes()
-        save(f, {"preview_fps": 20}, status=409)
-        save(f, reset_keys=["preview_fps"], status=409)
+        save(f, {"min_recognition_confidence": .85}, status=409)
+        save(f, reset_keys=["min_recognition_confidence"], status=409)
         assert f.path.read_bytes() == before
 
 
@@ -168,29 +162,33 @@ def test_missing_file_defaults_and_base_relative_startup_path():
             assert module.settings_path() == config.BASE_DIR / "isolated" / "operator-settings.json"
     with api() as f:
         view = get(f)
-        assert not f.path.exists() and view["restart_required"] is False
-        assert view["active"]["recording_retention_days"] == 14
-        assert view["active"]["recording_max_bytes"] == 150000000000
+        assert not f.path.exists()
+        assert view["values"]["recording_retention_days"] == 14
+        assert view["values"]["recording_max_bytes"] == 150000000000
         assert view["version"] == hashlib.sha256(b"").hexdigest()
 
 
 @test
-def test_json_v1_save_is_durable_but_active_changes_only_on_next_startup():
-    with api(dotenv="PREVIEW_FPS=5\n") as f:
-        before = f.active.model_dump()
-        view = save(f, {"preview_fps": 12})
-        assert view["active"]["preview_fps"] == 5 and view["pending"]["preview_fps"] == 12
-        assert view["restart_required"] is True and "preview_fps" in view["changed_keys"]
-        assert f.active.model_dump() == before
-        persisted = json.loads(f.path.read_text(encoding="utf-8"))
-        assert persisted == {"version": 1, "values": {"preview_fps": 12}}
+def test_saved_gap_applies_to_imported_settings_and_work_time():
+    from datetime import datetime, timedelta
+    from app.services import work_time
+    day = datetime(2026, 1, 1)
+    hour = timedelta(hours=1)
+    marks = [work_time.Mark(day + hour, day + 2 * hour, 1),
+             work_time.Mark(day + 3 * hour, day + 4 * hour, 1)]
+    with api(dotenv="ATTENDANCE_LIVE_GAP_MINUTES=25\n") as f, patch.object(work_time, "settings", f.active):
+        def hours_worked():
+            return work_time.compute_day(segments=marks, lower=day, upper=day + 24 * hour,
+                                         as_of=day + 6 * hour).worked / hour
+        assert hours_worked() == 2
+        view = save(f, {"attendance_live_gap_minutes": 60})
+        assert view["values"]["attendance_live_gap_minutes"] == 60
+        assert hours_worked() == 3 and f.active.attendance_live_gap_minutes == 60
+        assert view["applied_keys"] == ["attendance_live_gap_minutes"]
+        assert json.loads(f.path.read_text(encoding="utf-8")) == {
+            "version": 1, "values": {"attendance_live_gap_minutes": 60}}
         assert view["version"] == hashlib.sha256(f.path.read_bytes()).hexdigest()
-        assert get(f)["restart_required"] is True
-        restarted = load(f.path, f.env_file)
-        assert restarted.preview_fps == 12 and f.active.preview_fps == 5
-        service = type(f.service)(restarted, f.engine, path=f.path, env_file=f.env_file)
-        assert service.snapshot()["restart_required"] is False
-        assert f.env_file.read_text(encoding="utf-8") == "PREVIEW_FPS=5\n"
+        assert f.env_file.read_text(encoding="utf-8") == "ATTENDANCE_LIVE_GAP_MINUTES=25\n"
 
 
 @test
@@ -238,15 +236,16 @@ def test_environment_cannot_hide_invalid_override_document_at_startup():
 def test_public_allowlist_constraints_and_deployment_fields_cannot_be_written():
     with api() as f:
         view = get(f)
-        assert set(view["fields"]) == EDITABLE
+        assert set(view["fields"]) == EDITABLE | {"attendance_utc_offset_minutes"}
         for key in EDITABLE:
-            assert {"constraints", "source", "locked"} <= view["fields"][key].keys()
-        assert view["read_only"]["recording_max_duration_seconds"] == 86400
-        assert view["read_only"]["attendance_utc_offset_minutes"] == 300
+            assert {"constraints", "source", "locked", "category"} <= view["fields"][key].keys()
+        timezone = view["fields"]["attendance_utc_offset_minutes"]
+        assert timezone["read_only"] is True and timezone["category"] == "attendance"
+        assert view["values"]["attendance_utc_offset_minutes"] == 300
         for key in ("database_url", "app_host", "app_port", "recording_root", "recording_min_free_bytes",
                     "recording_max_duration_seconds", "attendance_utc_offset_minutes", "ai_model_manifest",
                     "cuda_dll_path", "topology_config", "reid_similarity_threshold", "mc_debug",
-                    "telegram_notify_global_new",
+                    "telegram_notify_global_new", "preview_fps", "ai_batch_size",
                     "person_confidence", "unknown"):
             no_secrets(save(f, {key: TOKEN}, status=422))
             save(f, reset_keys=[key], status=422)
@@ -254,52 +253,39 @@ def test_public_allowlist_constraints_and_deployment_fields_cannot_be_written():
 
 
 @test
-def test_each_editable_field_accepts_valid_value_and_remains_pending():
+def test_each_editable_field_accepts_and_applies_valid_value():
     values = {
-        "preview_fps": 30, "rtsp_connect_timeout": 60, "rtsp_reconnect_max_delay": 300,
-        "frame_stall_timeout": 120, "ai_enabled": False, "ai_device": "cpu", "ai_fps": 30,
-        "stream_output_fps": 30, "stream_hwaccel": "none", "ai_batch_size": 8, "ai_batch_wait_ms": 50,
-        "min_recognition_confidence": .72, "min_confirmations": 4,
-        "face_recognition_retry_interval": .4, "live_face_min_size": 64,
-        "live_face_margin": .12, "live_face_window": 3., "live_face_recheck_interval": 3.,
-        "journal_image_keep_days": 45,
+        "ai_device": "cpu", "ai_fps": 30, "min_recognition_confidence": .72,
+        "live_face_min_size": 64, "journal_image_keep_days": 45,
         "attendance_live_gap_minutes": 30, "attendance_day_gap_minutes": 90,
         "telegram_enabled": False, "telegram_bot_token": TOKEN, "telegram_chat_id": "-100123456",
         "telegram_notify_presence": False, "recording_retention_days": 365,
         "recording_max_bytes": 100000000000000,
     }
     with api() as f:
-        before = f.active.model_dump()
         view = save(f, values)
         for key, value in values.items():
             if key != "telegram_bot_token":
-                assert view["pending"][key] == value, key
-        assert view["pending"]["has_telegram_bot_token"] is True
+                assert view["values"][key] == getattr(f.active, key) == value, key
+        assert view["values"]["has_telegram_bot_token"] is True
+        assert set(view["applied_keys"]) == EDITABLE
         no_secrets(view)
-        assert f.active.model_dump() == before
 
 
 @test
 def test_all_numeric_bounds_nonfinite_values_and_crossfield_day_gap_are_enforced():
     invalid = {
-        "preview_fps": [0, 31, 1.5, True], "rtsp_connect_timeout": [0, 61],
-        "rtsp_reconnect_max_delay": [0, 301], "frame_stall_timeout": [0, 121],
         "ai_fps": [0, -1, 30.1, float("nan"), float("inf"), float("-inf")],
         "ai_device": ["gpu", "", TOKEN],
-        "stream_output_fps": [4, 31, True], "stream_hwaccel": ["gpu", "", "software"],
-        "ai_batch_size": [0, 9, 1.5, True], "ai_batch_wait_ms": [-1, 51, 1.5, True],
         "min_recognition_confidence": [-.01, 1.01, float("nan")],
-        "min_confirmations": [0, 1.5, True], "face_recognition_retry_interval": [0, float("inf")],
-        "live_face_min_size": [0, 1.5, 4097], "live_face_margin": [-.01, 1.01, float("inf")],
-        "live_face_window": [0, 60.1, float("nan")],
-        "live_face_recheck_interval": [0, 60.1, float("inf")],
+        "live_face_min_size": [0, 1.5, 4097],
         "journal_image_keep_days": [0, 366, 1.5, True],
         "attendance_live_gap_minutes": [0, 241, 1.5, True], "attendance_day_gap_minutes": [0, 721, 1.5, True],
         "recording_retention_days": [0, 366], "recording_max_bytes": [9999999999, 100000000000001],
-        "ai_enabled": [None, "not-bool"], "telegram_enabled": [None],
+        "telegram_enabled": [None, "not-bool"],
     }
     with api(overrides={"preview_fps": 9}) as f:
-        before = f.path.read_bytes()
+        before, active = f.path.read_bytes(), f.active.model_dump()
         for key, values in invalid.items():
             for value in values:
                 no_secrets(save(f, {key: value}, status=422))
@@ -307,6 +293,7 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_day_gap_are_enforced
         # A finished day may never forgive less than a running day does.
         save(f, {"attendance_live_gap_minutes": 60, "attendance_day_gap_minutes": 30}, status=422)
         save(f, {"attendance_day_gap_minutes": 20}, status=422)  # below the default live gap of 35
+        assert f.path.read_bytes() == before and f.active.model_dump() == active
         save(f, {"attendance_live_gap_minutes": 20, "attendance_day_gap_minutes": 20})
 
 
@@ -314,10 +301,9 @@ def test_all_numeric_bounds_nonfinite_values_and_crossfield_day_gap_are_enforced
 def test_retired_reid_and_global_tracking_keys_are_ignored_on_read_and_absent_after_save():
     retired = {"mc_debug": True, "telegram_notify_global_new": True, "telegram_notify_global_transition": False}
     with api(overrides={"preview_fps": 9, **retired}) as f:
-        pending = get(f)["pending"]
-        assert all(key not in pending for key in retired) and pending["preview_fps"] == 9
-        save(f, {"frame_stall_timeout": 20})
-        assert json.loads(f.path.read_text())["values"] == {"preview_fps": 9, "frame_stall_timeout": 20}
+        assert not retired.keys() & get(f)["values"].keys()
+        save(f, {"ai_fps": 4})
+        assert json.loads(f.path.read_text())["values"] == {"preview_fps": 9, "ai_fps": 4}
         for key in retired:
             save(f, {key: True}, status=422)
 
@@ -325,7 +311,7 @@ def test_retired_reid_and_global_tracking_keys_are_ignored_on_read_and_absent_af
 @test
 def test_retired_ai_cameras_key_is_dropped_on_read_and_absent_after_save():
     with api(overrides={"preview_fps": 9, "ai_cameras": "1,3"}) as f:
-        assert get(f)["pending"].get("ai_cameras") is None
+        assert "ai_cameras" not in get(f)["values"]
         assert load(f.path, f.env_file).preview_fps == 9
         save(f, {"ai_fps": 4})
         assert json.loads(f.path.read_text(encoding="utf-8")) == {
@@ -337,7 +323,7 @@ def test_retired_ai_cameras_key_is_dropped_on_read_and_absent_after_save():
 @test
 def test_retired_evidence_keep_days_key_is_dropped_on_read_and_absent_after_save():
     with api(overrides={"preview_fps": 9, "attendance_evidence_keep_days": 45}) as f:
-        assert get(f)["pending"].get("attendance_evidence_keep_days") is None
+        assert "attendance_evidence_keep_days" not in get(f)["values"]
         assert load(f.path, f.env_file).preview_fps == 9
         save(f, {"ai_fps": 4})
         assert json.loads(f.path.read_text(encoding="utf-8")) == {
@@ -384,12 +370,13 @@ def test_legacy_ai_camera_selection_precedence_is_environment_then_document_then
 def test_partial_save_and_reset_preserve_unrelated_overrides_and_reveal_dotenv():
     with api(overrides={"preview_fps": 9, "ai_fps": 7, "journal_image_keep_days": 45},
              dotenv="PREVIEW_FPS=4\nAI_FPS=6\n") as f:
-        save(f, {"frame_stall_timeout": 20})
-        view = save(f, reset_keys=["preview_fps", "journal_image_keep_days"])
-        assert view["pending"]["preview_fps"] == 4 and view["pending"]["journal_image_keep_days"] == 30
-        assert view["active"]["preview_fps"] == 9 and view["active"]["journal_image_keep_days"] == 45
-        assert json.loads(f.path.read_text())["values"] == {"ai_fps": 7, "frame_stall_timeout": 20}
-        assert view["fields"]["preview_fps"]["source"] == "dotenv"
+        save(f, {"recording_retention_days": 20})
+        view = save(f, reset_keys=["ai_fps", "journal_image_keep_days"])
+        assert view["values"]["ai_fps"] == f.active.ai_fps == 6
+        assert view["values"]["journal_image_keep_days"] == f.active.journal_image_keep_days == 30
+        assert "preview_fps" not in view["fields"] and f.active.preview_fps == 9
+        assert json.loads(f.path.read_text())["values"] == {"preview_fps": 9, "recording_retention_days": 20}
+        assert view["fields"]["ai_fps"]["source"] == "dotenv"
         assert view["fields"]["journal_image_keep_days"]["source"] == "default"
 
 
@@ -401,15 +388,15 @@ def test_reset_validates_next_effective_settings_not_old_active_override():
         save(f, reset_keys=["attendance_live_gap_minutes"], status=422)
         assert f.path.read_bytes() == before
         view = save(f, reset_keys=["attendance_live_gap_minutes", "attendance_day_gap_minutes"])
-        assert view["pending"]["attendance_live_gap_minutes"] == 180
-        assert view["pending"]["attendance_day_gap_minutes"] == 240
+        assert view["values"]["attendance_live_gap_minutes"] == 180
+        assert view["values"]["attendance_day_gap_minutes"] == 240
 
 
 @test
 def test_stale_cas_and_external_byte_only_edit_cannot_overwrite_file():
     with api(overrides={"preview_fps": 9}) as f:
         old = get(f)["version"]
-        save(f, {"preview_fps": 12})
+        save(f, {"ai_fps": 12})
         before = f.path.read_bytes()
         save(f, {"ai_fps": 6}, version=old, status=409)
         assert f.path.read_bytes() == before
@@ -423,7 +410,7 @@ def test_stale_cas_and_external_byte_only_edit_cannot_overwrite_file():
 @test
 def test_concurrent_services_with_same_version_have_exactly_one_winner():
     with api(overrides={"preview_fps": 9}) as f:
-        peer = type(f.service)(f.active, f.engine, path=f.path, env_file=f.env_file)
+        peer = type(f.service)(f.active, path=f.path, env_file=f.env_file)
         other = FastAPI()
         other.state.settings_service = peer
         other.include_router(feature("app.api.settings").router)
@@ -433,14 +420,14 @@ def test_concurrent_services_with_same_version_have_exactly_one_winner():
         def writer(client, fps):
             barrier.wait(timeout=10)
             return client.request("PUT", "/api/settings", {
-                "expected_version": version, "values": {"preview_fps": fps}, "reset_keys": [],
+                "expected_version": version, "values": {"ai_fps": fps}, "reset_keys": [],
             })[0]
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(writer, client, value) for client, value in
                        ((f.client, 11), (Client(other), 12))]
             assert sorted(future.result(timeout=20) for future in futures) == [200, 409]
-        assert json.loads(f.path.read_text())["values"]["preview_fps"] in (11, 12)
+        assert json.loads(f.path.read_text())["values"]["ai_fps"] == f.active.ai_fps
 
 
 @test
@@ -448,9 +435,9 @@ def test_atomic_replace_failure_preserves_old_document_and_active_state():
     with api(overrides={"preview_fps": 9}) as f:
         before, active = f.path.read_bytes(), f.active.model_dump()
         with patch("os.replace", side_effect=OSError(TOKEN + URL)):
-            no_secrets(save(f, {"preview_fps": 11}, status=503))
+            no_secrets(save(f, {"ai_fps": 11}, status=503))
         assert f.path.read_bytes() == before and f.active.model_dump() == active
-        assert get(f)["pending"]["preview_fps"] == 9
+        assert get(f)["values"]["ai_fps"] == 5
         assert not list(f.root.glob("*.tmp")), "Failed write left an override temporary file"
 
 
@@ -459,7 +446,7 @@ def test_atomic_fsync_failure_preserves_old_document():
     with api(overrides={"preview_fps": 9}) as f:
         before = f.path.read_bytes()
         with patch("os.fsync", side_effect=OSError(AUTH)):
-            no_secrets(save(f, {"preview_fps": 11}, status=503))
+            no_secrets(save(f, {"ai_fps": 11}, status=503))
         assert f.path.read_bytes() == before
 
 
@@ -469,34 +456,39 @@ def test_secret_omission_replacement_clear_and_reset_never_expose_token():
              dotenv=f"TELEGRAM_BOT_TOKEN={OTHER_TOKEN}\n") as f:
         initial = get(f)
         no_secrets(initial)
-        assert "telegram_bot_token" not in initial["active"]
-        assert "telegram_bot_token" not in initial["pending"]
-        assert initial["active"]["has_telegram_bot_token"] is True
-        save(f, {"preview_fps": 13})
+        assert "telegram_bot_token" not in initial["values"]
+        assert initial["values"]["has_telegram_bot_token"] is True
+        save(f, {"ai_fps": 13})
         assert json.loads(f.path.read_text())["values"]["telegram_bot_token"] == TOKEN
         replaced = save(f, {"telegram_bot_token": OTHER_TOKEN})
-        assert replaced["active"]["has_telegram_bot_token"] is True
-        assert replaced["pending"]["has_telegram_bot_token"] is True
-        assert replaced["restart_required"] is True and "telegram_bot_token" in replaced["changed_keys"]
+        assert replaced["values"]["has_telegram_bot_token"] is True
+        assert replaced["applied_keys"] == ["telegram_bot_token"]
         no_secrets(replaced)
         cleared = save(f, {"telegram_bot_token": ""})
-        assert cleared["pending"]["has_telegram_bot_token"] is False
-        assert f.active.telegram_bot_token == TOKEN
+        assert cleared["values"]["has_telegram_bot_token"] is False
+        assert f.active.telegram_bot_token == ""
         reset = save(f, reset_keys=["telegram_bot_token"])
-        assert reset["pending"]["has_telegram_bot_token"] is True
+        assert reset["values"]["has_telegram_bot_token"] is True
         assert "telegram_bot_token" not in json.loads(f.path.read_text())["values"]
         assert load(f.path, f.env_file).telegram_bot_token == OTHER_TOKEN
         no_secrets(reset)
 
 
 @test
-def test_nonempty_token_replacement_alone_requires_restart_despite_same_presence():
+def test_nonempty_token_replacement_publishes_new_secret_even_with_same_presence():
     with api(overrides={"telegram_bot_token": TOKEN}) as f:
         changed = save(f, {"telegram_bot_token": OTHER_TOKEN})
-        assert changed["restart_required"] is True
-        assert changed["changed_keys"] == ["telegram_bot_token"]
-        assert get(f)["restart_required"] is True
+        assert changed["applied_keys"] == ["telegram_bot_token"]
+        assert f.active.telegram_bot_token == OTHER_TOKEN
         no_secrets(changed)
+
+@test
+def test_chat_id_cannot_reflect_a_token_even_after_clearing_it():
+    with api(overrides={"telegram_bot_token": TOKEN, "telegram_chat_id": TOKEN}) as f:
+        no_secrets(get(f))
+        no_secrets(save(f, {"telegram_chat_id": OTHER_TOKEN}, status=422))
+        no_secrets(save(f, {"telegram_bot_token": ""}))
+        no_secrets(get(f))
 
 
 @test
@@ -520,13 +512,206 @@ def test_api_validation_never_echoes_credentials_from_nested_or_malformed_payloa
 @test
 def test_operator_header_origin_and_no_http_restart_or_history_reset():
     with api() as f:
-        save(f, {"preview_fps": 12}, operator=False, status=403)
-        save(f, {"preview_fps": 12}, headers={"origin": "http://evil.test"}, status=403)
-        save(f, {"preview_fps": 12}, headers={"origin": "http://test"})
+        save(f, {"ai_fps": 12}, operator=False, status=403)
+        save(f, {"ai_fps": 12}, headers={"origin": "http://evil.test"}, status=403)
+        save(f, {"ai_fps": 12}, headers={"origin": "http://test"})
         for url in ("/api/settings/restart", "/api/debug/reset", "/api/debug/exec"):
             status, _headers, _body = f.client.request("POST", url, {"command": "ignored"})
             assert status in (404, 405)
-        assert f.active.preview_fps == 10
+        assert f.active.ai_fps == 12
+
+@contextmanager
+def live_settings(*, overrides=None):
+    from app.media.storage import RecordingStorage
+    from app.services.human_journal import HumanJournal
+    from app.services.presence_recorder import PresenceRecorder
+
+    with api(overrides={"telegram_enabled": False, "ai_enabled": False, **(overrides or {})}) as f, ExitStack() as stack:
+        from app.services.settings_runtime import SettingsRuntime
+        state = f.app.state
+        state.model_bundle = state.ai_worker = state.face_engine = state.setup_transfer = None
+        state.enrollment_lock = threading.BoundedSemaphore(1)
+        state.telegram = None
+        state.presence = PresenceRecorder(f.engine)
+        state.human_journal = HumanJournal(f.engine)
+        stack.callback(state.human_journal.close)
+        storage = RecordingStorage(f.engine, f.root / "media")
+        stack.callback(storage.close)
+        state.recordings = SimpleNamespace(storage=storage)
+        f.service.runtime = SettingsRuntime(state, lambda: Session(f.engine))
+        stack.callback(lambda: state.telegram and state.telegram.stop())
+        stack.callback(lambda: state.ai_worker and state.ai_worker.stop())
+        yield f
+
+
+@test
+def test_live_image_and_recording_retention_updates_existing_owners():
+    from datetime import timedelta
+    from uuid import uuid4
+    import numpy as np
+    from sqlalchemy import select
+    from app.ai.recognition_service import DetectionResult, FrameOutcome
+    from app.database.models import HumanVisit
+    from app.rtsp.reader import FramePacket
+    from app.time_utils import utcnow
+
+    with live_settings() as f:
+        with Session(f.engine) as db:
+            db.add(Camera(id=1, name="fixture", nvr_host="127.0.0.1", channel=1, username="u", password="p"))
+            db.commit()
+        state = f.app.state
+        save(f, {"recording_max_bytes": 12_000_000_000, "recording_retention_days": 7,
+                 "journal_image_keep_days": 5})
+        storage = state.recordings.storage.snapshot()
+        assert (storage["max_bytes"], storage["retention_days"]) == (12_000_000_000, 7)
+        now = utcnow()
+        packet = FramePacket("fixture", 1, 1, now, 1., np.zeros((32, 32, 3), np.uint8))
+        observation = DetectionResult(1, None, None, None, (0., 0., 1., 1.), "tracked", person_score=.99)
+        state.human_journal.observe(1, packet, FrameOutcome(
+            tracking_generation=str(uuid4()), observed_tracks=[observation]))
+        assert state.human_journal.close().drained
+        with Session(f.engine) as db:
+            visit = db.scalars(select(HumanVisit)).one()
+            assert visit.image_expires_at - visit.started_at == timedelta(days=5)
+
+
+@test
+def test_default_fps_releases_only_inherited_camera_deadlines_and_updates_next_batch_policy():
+    from app.ai import worker as inference
+    from app.database.models import CameraProfile
+    from attendance_test_support import Clock, FRAME, worker_for
+
+    with live_settings(overrides={"ai_fps": .01}) as f, patch.object(inference, "settings", f.active):
+        with Session(f.engine) as db:
+            for camera in (1, 2):
+                db.add(Camera(id=camera, name=f"fixture {camera}", nvr_host="127.0.0.1", channel=camera,
+                              username="u", password="p", enabled=True))
+            db.flush()
+            db.add_all([CameraProfile(camera_id=1, ai_enabled=True, source_revision=2, time_tracking=False),
+                        CameraProfile(camera_id=2, ai_enabled=True, source_revision=2, time_tracking=False,
+                                      ai_fps=.01)])
+            db.commit()
+        clock = Clock()
+        worker, manager, _ = worker_for(f.engine, f.app.state.presence, clock)
+        f.app.state.ai_worker = worker
+        def put_frames():
+            for reader in manager.readers.values():
+                reader.buffer.put(FRAME, stream_id="fixture", source_revision=2,
+                                  received_at=clock.utc, received_mono=clock.mono)
+        with patch.object(inference.time, "monotonic", side_effect=clock.monotonic):
+            put_frames()
+            assert worker.step()
+            clock.advance(1)
+            put_frames()
+            assert not worker.step()  # both cameras would otherwise wait another 99 s
+            save(f, {"ai_fps": 5, "live_face_min_size": 96, "min_recognition_confidence": .85})
+            assert worker.step() and f.app.state.ai_worker is worker
+            assert worker.state.camera(1)["frame_seq"] == 2 and worker.state.camera(2)["frame_seq"] == 1
+            assert worker.service.live_face_min_size == 96 and worker.service.min_confidence == .85
+
+
+@test
+def test_device_switch_replaces_live_and_enrollment_models_and_rolls_back_on_failure():
+    from app.ai import worker as inference
+    from attendance_test_support import model_bundle_fixture
+
+    class Engine:
+        def __init__(self, bundle, providers, **_kwargs):
+            self.model_id = bundle.face_model_id
+            self._providers = providers
+
+        def providers(self):
+            return {"detection": self._providers, "recognition": self._providers}
+
+    class Detector:
+        def __init__(self, _bundle, providers, _confidence):
+            self.session = SimpleNamespace(get_providers=lambda: providers)
+
+    with (
+        live_settings(overrides={"ai_device": "cpu", "ai_enabled": True}) as f,
+        patch.object(inference, "setup_cuda_dlls"),
+        patch.object(inference, "resolve_providers", side_effect=lambda device: [
+            "CPUExecutionProvider" if device == "cpu" else "CUDAExecutionProvider"]),
+        patch.object(inference, "FaceEngine", Engine),
+        patch("app.ai.detector.PersonDetector", Detector),
+    ):
+        state = f.app.state
+        state.manager = SimpleNamespace(reader_ids=lambda: [])
+        state.model_bundle = model_bundle_fixture()
+        state.embedding_store = None
+        state.setup_transfer = SimpleNamespace(face_engine=None)
+        initial = save(f, {"ai_device": "auto"})
+        worker = state.ai_worker
+        assert initial["applied_keys"] == ["ai_device"] and worker.is_alive()
+        assert state.face_engine is state.setup_transfer.face_engine
+        assert worker.service.faces.providers()["detection"] == ["CUDAExecutionProvider"]
+        before = f.path.read_bytes()
+        with patch.object(inference, "FaceEngine", side_effect=RuntimeError(TOKEN)):
+            no_secrets(save(f, {"ai_device": "cpu", "live_face_min_size": 96}, status=503))
+        with patch("os.replace", side_effect=OSError(TOKEN)):
+            no_secrets(save(f, {"ai_device": "cpu"}, status=503))
+        assert state.ai_worker is worker and worker.is_alive()
+        assert f.path.read_bytes() == before and f.active.live_face_min_size == 48
+        save(f, {"ai_device": "cpu", "live_face_min_size": 96, "min_recognition_confidence": .85})
+        assert not worker.is_alive() and state.ai_worker.is_alive()
+        assert state.ai_worker.service.live_face_min_size == 96
+        assert state.ai_worker.service.min_confidence == .85
+        assert state.face_engine.providers()["recognition"] == ["CPUExecutionProvider"]
+
+
+@test
+def test_telegram_uses_saved_target_and_never_returns_remote_error_text():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from queue import Queue
+    from app.services import telegram_service
+
+    requests = Queue()
+
+    class Telegram(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.put((self.path, payload))
+            ok = payload["chat_id"] != "-2"
+            self.send_response(200 if ok else 403)
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": ok, "description": self.path}).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with live_settings() as f, ThreadingHTTPServer(("127.0.0.1", 0), Telegram) as server:
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        url = "/api/settings/telegram/test"
+        try:
+            with (
+                patch.object(telegram_service, "_API", f"http://127.0.0.1:{server.server_port}/bot{{token}}/{{method}}"),
+                patch.object(telegram_service, "_STATE_FILE", f.root / "telegram_chat_id.txt"),
+            ):
+                state = f.app.state
+                assert f.client.json("POST", url)["ok"] is False
+                f.client.json("POST", url, operator=False, status=403)
+                f.client.json("POST", url, headers={"origin": "http://evil.test"}, status=403)
+                save(f, {"telegram_enabled": True, "telegram_bot_token": TOKEN, "telegram_chat_id": "-1"})
+                assert state.telegram is state.presence.notifier
+                state.presence.notifier.send_text("fixture notification")
+                assert requests.get(timeout=2) == (f"/bot{TOKEN}/sendMessage",
+                                                     {"chat_id": "-1", "text": "fixture notification"})
+                assert f.client.json("POST", url)["ok"] is True
+                path, payload = requests.get(timeout=2)
+                assert path == f"/bot{TOKEN}/sendMessage" and payload["chat_id"] == "-1"
+                save(f, {"telegram_bot_token": OTHER_TOKEN, "telegram_chat_id": "-2"})
+                failure = f.client.json("POST", url)
+                assert failure == {"ok": False, "code": "TELEGRAM_HTTP_403"}
+                no_secrets(failure)
+                assert requests.get(timeout=2)[0] == f"/bot{OTHER_TOKEN}/sendMessage"
+                save(f, {"telegram_enabled": False})
+                assert state.telegram is state.presence.notifier is None
+                assert f.client.json("POST", url)["ok"] is False and requests.empty()
+        finally:
+            server.shutdown()
+            server_thread.join()
+
 
 
 @contextmanager
@@ -548,7 +733,6 @@ def diagnostics():
         state.manager, state.ai_worker, state.face_engine = manager, None, None
         state.presence = PresenceRecorder(f.engine)
         state.model_bundle, state.gallery_migration = None, None
-        state.legacy_model_settings_ignored = ()
         state.recordings = RecordingManager(f.engine, f.root / "recordings", None, None)
         stack.callback(state.recordings.shutdown)
         state.recording_error, state.playbacks, state.playback_error = None, None, None
@@ -608,12 +792,11 @@ def test_diagnostics_reports_missing_models_without_constructing_sessions():
             key: "MODEL_MISSING" for key in ("person", "face_detection", "face_recognition")
         }
         assert models["gallery_migration"] is None
-        assert models["legacy_model_settings_ignored"] == []
         no_secrets(view)
 
 
 @test
-def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setting_names():
+def test_model_diagnostics_projects_only_safe_ids_and_codes():
     from attendance_test_support import model_bundle_fixture
     with diagnostics() as f:
         bundle = model_bundle_fixture()
@@ -628,10 +811,6 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
             "employee_names": [USERNAME], "source_url": URL, "embedding": PASSWORD,
             "error_code": "GALLERY_CHANGED",
         }
-        f.app.state.legacy_model_settings_ignored = (
-            "YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL",
-            "TELEGRAM_BOT_TOKEN", TOKEN, URL, "insightface_model",
-        )
         view = f.client.json("GET", "/api/debug/status")
         models = view["models"]
         assert models["bundle_id"] == "a" * 64 and models["face_model_id"] == "b" * 64
@@ -644,10 +823,6 @@ def test_model_diagnostics_projects_only_safe_ids_codes_counts_and_ignored_setti
             "faces_need_reenrollment": 2, "employees_needing_photos_count": 3,
             "error_code": "GALLERY_CHANGED",
         }
-        assert models["legacy_model_settings_ignored"] == [
-            "YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL",
-        ]
-        assert models["legacy_model_settings_code"] == "LEGACY_MODEL_SETTINGS_IGNORED"
         no_secrets(view)
         assert "employees_needing_photos" not in models["gallery_migration"]
         assert "metadata" not in models and "component_paths" not in models
@@ -756,7 +931,7 @@ def test_export_allowlists_status_events_and_settings_without_secret_values():
                                     "Authorization: %s Cookie: %s %s", (AUTH, COOKIE, URL), None))
         bundle = f.client.json("GET", "/api/debug/export")
         assert {"status", "events", "settings"} <= bundle.keys()
-        assert bundle["settings"]["pending"]["has_telegram_bot_token"] is True
+        assert bundle["settings"]["values"]["has_telegram_bot_token"] is True
         assert bundle["status"]["time_tracking"]["recorder"]["open_segments"] == 0
         no_secrets(bundle)
         assert f.active.database_url not in json.dumps(bundle)

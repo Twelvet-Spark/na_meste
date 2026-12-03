@@ -96,7 +96,7 @@ Work time uses only face-confirmed presence segments. Legacy appearance-only seg
 
 **Human journal** at `/global` remains separate: generation-bound visits, including people without usable faces. UUID detail pages are `/global/visits/{uuid}`; links appear only after durable acknowledgement. The journal is not work-time authority. Restart closes open visits at their last real observation.
 
-`JOURNAL_DEGRADED`/`JOURNAL_GAP` mean completeness is not established. Accepted work is retried in order; saturated generations close at the admitted cutoff before continuity resets. Shutdown reports unresolved work honestly. Disable cameras with history or pending journal generations instead of deleting them. `JOURNAL_IMAGE_KEEP_DAYS` defaults to30, range1–365, applied on next startup. Hourly purge removes visit images, never visit/event metadata, employee samples or the legacy archive; maintenance runs even with live AI disabled.
+`JOURNAL_DEGRADED`/`JOURNAL_GAP` mean completeness is not established. Accepted work is retried in order; saturated generations close at the admitted cutoff before continuity resets. Shutdown reports unresolved work honestly. Disable cameras with history or pending journal generations instead of deleting them. `JOURNAL_IMAGE_KEEP_DAYS` defaults to 30 (1–365); new captures use the saved limit without restarting. Hourly purge removes visit images, never visit/event metadata, employee samples or the legacy archive; maintenance runs even with live AI disabled.
 
 A visit shows its details, saved person image, aligned face and events. The employee name comes only from face recognition and cannot be edited there.
 
@@ -118,9 +118,9 @@ Windows storage ownership and Job containment fail closed. Unsupported/unavailab
 
 ## 6. Settings, diagnostics and Telegram
 
-Settings precedence is **process environment > operator JSON > root `.env` > defaults**. They are loaded at startup, not hot-reloaded.
+Settings precedence is **process environment > operator JSON > root `.env` > defaults**. Deployment-only settings (such as port, DB path and stream options) still require an ordinary restart; existing operator overrides for hidden fields keep their priority. Editing files outside the UI does not itself hot-reload the running process.
 
-`/settings` edits only allowed next-start values and shows active/pending values. Save does not interrupt cameras/recording or restart the app; restart normally afterwards. Enabled camera readers restore, manual recording does not. Recheck recognition after threshold changes; there is no attendance commissioning step. Gap-setting changes alter report calculation from stored observations. Environment-controlled fields are locked; reset removes only the selected operator override.
+`/settings` applies the exposed fields on save. A device change replaces the AI worker and enrollment models within the running process; cameras, local recording and the evidence writers keep running. If the new models cannot load or explicit CUDA cannot be used, the save is rejected and the old settings and worker are retained. The usual launchers need no special restart behavior. Recheck recognition after threshold changes. Gap changes recalculate reports from stored observations. Environment-controlled fields are locked; reset removes only the selected operator override.
 
 The default file is `data/operator-settings.json`; `OPERATOR_SETTINGS_PATH` can place it elsewhere. Version conflicts return 409 and retain the draft for explicit reconciliation. Invalid/unknown operator JSON settings fail startup safely; unknown `.env` keys are ignored. Telegram token fields are write-only: blank keeps the secret, explicit confirmed clearing removes it. Protect the file with OS permissions.
 
@@ -139,7 +139,7 @@ GET /api/recordings/status
 
 The support export contains allowlisted diagnostic/settings projections, not a DB backup or raw log/file viewer. The in-memory ring retains up to 200 current-run coded events, without original exceptions, secrets, stream URLs or process arguments.
 
-**Telegram:** explicitly enable `TELEGRAM_ENABLED`, configure a BotFather bot, add it to the intended group and preferably set `TELEGRAM_CHAT_ID`. Otherwise `/start` discovery caches a chat in `data/telegram_chat_id.txt`, which can also be a private chat. Blank token or `TELEGRAM_ENABLED=false` disables notifications; settings changes need restart. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
+**Telegram:** enable notifications, configure a BotFather bot, add it to the intended group and preferably save the chat ID explicitly. Otherwise `/start` discovery caches a chat for that bot in `data/telegram_chat_id.txt`. Blank token or disabled Telegram stops new delivery; already-started requests may finish. Use the test button to check the saved settings without revealing the token. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
 
 ## 7. API safety and troubleshooting
 

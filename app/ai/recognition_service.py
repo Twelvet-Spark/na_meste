@@ -179,6 +179,13 @@ class RecognitionService:
         self._face_recognition_failed = False
         self._lock = threading.Lock()
 
+    def configure_live_faces(self, minimum_confidence: float, minimum_size: int):
+        with self._lock:
+            self.min_confidence = minimum_confidence
+            self.live_face_min_size = minimum_size
+            # Do not combine partial votes gathered under different thresholds.
+            self._face_runs.clear()
+
     def set_expected_gallery_revision(self, revision: int) -> None:
         """Set the durable admission token read by the worker before a batch.
 

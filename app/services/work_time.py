@@ -43,10 +43,13 @@ def _clip(mark: Mark, lower: datetime, upper: datetime) -> Mark | None:
     return clipped if clipped.start < clipped.end else None
 
 
-def compute_day(*, segments: list[Mark], lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
+def compute_day(*, segments: list[Mark], lower: datetime, upper: datetime, as_of: datetime,
+                gap_minutes: int | None = None) -> DayResult:
     final = as_of >= upper
-    bridge = timedelta(minutes=settings.attendance_day_gap_minutes if final
-                       else settings.attendance_live_gap_minutes)
+    if gap_minutes is None:
+        gap_minutes = (settings.attendance_day_gap_minutes if final else
+                       settings.attendance_live_gap_minutes)
+    bridge = timedelta(minutes=gap_minutes)
     marks = [c for c in (_clip(mark, lower, upper) for mark in segments) if c is not None]
 
     method = "FINAL" if final else "LIVE"

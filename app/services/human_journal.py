@@ -178,6 +178,10 @@ class HumanJournal:
         self._thread = threading.Thread(target=self._run, name='human-journal-writer', daemon=True)
         self._thread.start()
 
+    def configure_image_retention(self, days: int):
+        with self._condition:
+            self.image_keep_days = days
+
     def _next_order(self):
         self._order += 1
         return self._order

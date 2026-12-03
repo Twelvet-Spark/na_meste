@@ -48,3 +48,8 @@ def get_settings(service=Depends(get_service)):
 @router.put("", dependencies=[Depends(require_operator_request)])
 def update_settings(payload: SettingsUpdate, service=Depends(get_service)):
     return service.save(payload.expected_version, payload.values, payload.reset_keys)
+
+
+@router.post("/telegram/test", dependencies=[Depends(require_operator_request)])
+def send_telegram_test(service=Depends(get_service)):
+    return service.test_telegram()

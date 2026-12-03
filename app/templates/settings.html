@@ -4,11 +4,11 @@
 {% block content %}
 <main class="container settings-workspace">
   <header class="page-heading">
-    <div><h1>Настройки</h1><p class="muted">Изменения применятся только после обычного перезапуска приложения. Текущая работа камер и записи не прерывается при сохранении.</p></div>
+    <div><h1>Настройки</h1><p class="muted">Изменения применяются при сохранении, без перезапуска сервера.</p></div>
     <a class="btn" href="/debug">Открыть диагностику</a>
   </header>
   <section class="panel" aria-labelledby="runtime-heading">
-    <div class="panel-head"><h2 id="runtime-heading">AI текущего запуска</h2><button type="button" class="btn" id="runtime-refresh">Обновить состояние AI</button></div>
+    <div class="panel-head"><h2 id="runtime-heading">Состояние AI</h2><button type="button" class="btn" id="runtime-refresh">Обновить состояние AI</button></div>
     <p id="runtime-status" class="muted small" role="status">Загрузка состояния…</p>
     <dl id="runtime-facts" class="attendance-facts"></dl>
     <details><summary>Обработка камер</summary><ul id="runtime-cameras"></ul></details>
@@ -47,14 +47,6 @@
     <p id="transfer-message" class="form-status" role="status" aria-live="polite"></p>
   </section>
   <p id="settings-connection" class="muted small" role="status" aria-live="polite">Загрузка настроек…</p>
-  <div id="settings-restart" class="request-notice" role="status" hidden>
-    <strong>Сохранено. Требуется перезапуск</strong>
-    <p>Попросите администратора выполнить обычный перезапуск приложения. Здесь нет команды перезапуска. Локальная запись после запуска сама не возобновляется.</p>
-  </div>
-  <section id="settings-diff-panel" class="panel" hidden aria-labelledby="settings-diff-heading">
-    <h2 id="settings-diff-heading">Сейчас и после перезапуска</h2>
-    <ul id="settings-diff" class="settings-diff"></ul>
-  </section>
   <div id="settings-conflict" class="request-notice" hidden>
     <p>На сервере появилась другая версия настроек. Ваш черновик и исходная версия сохранены в этой вкладке. Перед повторной отправкой сверьте изменения.</p>
     <button type="button" class="btn" id="settings-review">Сверить с сервером</button>
@@ -65,36 +57,36 @@
   </div>
   <form id="settings-form" autocomplete="off">
     <fieldset id="settings-controls" class="plain-fieldset" disabled>
-      <section class="panel" aria-labelledby="streams-heading"><h2 id="streams-heading">Потоки и превью</h2><div id="settings-streams" class="settings-grid"></div></section>
       <section class="panel" aria-labelledby="ai-heading">
         <h2 id="ai-heading">Распознавание</h2>
-        <p class="muted">Отключение AI блокирует автоматический учёт рабочего времени. Пустой список камер означает все камеры; используйте существующие номера через запятую.</p>
+        <p class="muted">При смене устройства модели AI загружаются заново. Камеры и запись продолжают работать.</p>
         <div id="settings-ai" class="settings-grid"></div>
       </section>
       <section class="panel" aria-labelledby="attendance-heading">
         <h2 id="attendance-heading">Учёт рабочего времени</h2>
         <p id="settings-offset" class="muted"></p>
-        <details><summary>Допустимые перерывы</summary>
-          <p class="request-notice">Новые значения применяются после перезапуска и меняют расчёт отчётов по сохранённым наблюдениям.</p>
-          <div id="settings-attendance" class="settings-grid"></div>
-        </details>
+        <div id="settings-attendance" class="settings-grid"></div>
+      </section>
+      <section class="panel" aria-labelledby="video-heading">
+        <h2 id="video-heading">Видео и хранение</h2>
+        <p class="muted">Срок хранения видео может сократиться при заполнении лимита.</p>
+        <div id="settings-video" class="settings-grid"></div>
       </section>
       <section class="panel" aria-labelledby="notifications-heading">
         <h2 id="notifications-heading">Уведомления Telegram</h2>
-        <p class="muted">Токен не возвращается в браузер. Пустое поле оставляет его без изменений. Отправка тестовых сообщений здесь не выполняется.</p>
+        <p class="muted">Сохранённый токен не показывается. Пустое поле оставляет его без изменений.</p>
         <div id="settings-notifications" class="settings-grid"></div>
         <p id="settings-token-state" class="muted small"></p>
-        <button type="button" class="btn" id="settings-clear-token">Очистить токен после перезапуска</button>
-      </section>
-      <section class="panel" aria-labelledby="video-heading">
-        <h2 id="video-heading">Локальное видео</h2>
-        <p class="muted">Только ручная запись, максимум 24 часа за один запрос. Срок хранения может сократиться при заполнении лимита. Оригиналы и кеш просмотра учитываются вместе.</p>
-        <div id="settings-video" class="settings-grid"></div>
-        <p id="settings-reserve" class="muted small"></p>
+        <div class="form-actions">
+          <button type="button" class="btn" id="settings-clear-token">Очистить токен</button>
+          <button type="button" class="btn" id="settings-test-telegram" aria-describedby="settings-telegram-help">Отправить тестовое сообщение</button>
+        </div>
+        <p id="settings-telegram-help" class="muted small">Тест использует сохранённые настройки, не черновик.</p>
+        <p id="settings-telegram-message" class="form-status" role="status"></p>
       </section>
       <div class="settings-save panel">
         <p class="muted">Поля с источником «Окружение» заблокированы администратором. «Сбросить переопределение» удаляет только выбранное значение из операторского файла, возвращая настройку развёртывания или значение по умолчанию.</p>
-        <div class="form-actions"><button class="btn primary" type="submit" id="settings-save">Сохранить для следующего запуска</button><button class="btn" type="button" id="settings-cancel">Отменить черновик</button></div>
+        <div class="form-actions"><button class="btn primary" type="submit" id="settings-save">Сохранить</button><button class="btn" type="button" id="settings-cancel">Отменить черновик</button></div>
       </div>
     </fieldset>
   </form>
@@ -108,7 +100,7 @@
     <button type="button" class="btn" id="workplace-retry" hidden>Повторить загрузку рабочих мест</button>
   </section>
   <dialog id="token-clear-dialog" class="modal">
-    <h2>Очистить токен Telegram?</h2><p>После сохранения и обычного перезапуска уведомления не смогут отправляться с этим токеном. Сейчас ничего не меняется.</p>
+    <h2>Очистить токен Telegram?</h2><p>После сохранения уведомления прекратятся, если новый токен не задан.</p>
     <div class="form-actions"><button class="btn" type="button" data-dialog-cancel>Отмена</button><button class="btn primary" type="button" id="token-clear-confirm">Добавить очистку в черновик</button></div>
   </dialog>
   <dialog id="workplace-dialog" class="modal">

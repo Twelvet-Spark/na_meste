@@ -43,6 +43,7 @@ from app.media.process_guard import MediaProcessGuard
 from app.services.recording_service import RecordingManager
 from app.media.playback import PlaybackManager
 from app.services.settings_service import SettingsService
+from app.services.settings_runtime import SettingsRuntime
 from app.services.diagnostics_service import DiagnosticsService, SafeLogFilter
 from app.services.setup_transfer_service import SetupTransferService
 from app.services.gallery_migration import rebuild_gallery
@@ -83,10 +84,6 @@ async def lifespan(app: FastAPI):
     bundle = app.state.model_bundle
     app.state.face_model_id = bundle.face_model_id if bundle is not None else None
     app.state.gallery_migration = None
-    # Policy names, never deployment values: these selectors cannot choose weights.
-    app.state.legacy_model_settings_ignored = (
-        "YOLO_MODEL", "INSIGHTFACE_MODEL", "INSIGHTFACE_ROOT", "REID_MODEL")
-    app.state.settings_service = SettingsService(settings, engine)
     app.state.setup_transfer = None
     app.state.diagnostics = DiagnosticsService(app.state, engine, settings)
     app.state.manager = ReaderManager()
@@ -115,7 +112,7 @@ async def lifespan(app: FastAPI):
     app.state.telegram = None
     notifier = None
     if settings.telegram_enabled and settings.telegram_bot_token:
-        notifier = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
+        notifier = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id, allow_legacy_chat=True)
         notifier.start()
         app.state.telegram = notifier
     else:
@@ -185,6 +182,7 @@ async def lifespan(app: FastAPI):
         app.state.manager.start(camera)
     app.state.presence_flusher = PresenceFlusher(app.state.presence)
     app.state.presence_flusher.start()
+    app.state.settings_service = SettingsService(settings, runtime=SettingsRuntime(app.state, SessionLocal))
 
     logger.info(
         "Приложение запущено: http://localhost:%d (API docs: /docs)", settings.app_port

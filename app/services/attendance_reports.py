@@ -15,9 +15,9 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import attendance_gaps, settings
 from app.database.models import Camera, Employee, EmployeeWorkplace, PresenceSegment, Workplace
-from app.services.work_time import DayResult, Mark, compute_day
+from app.services.work_time import Mark, compute_day
 from app.time_utils import attendance_iso, day_bounds, local_date
 
 MAX_REPORT_DAYS = 366
@@ -40,10 +40,6 @@ def _inputs(db: Session, lower: datetime, upper: datetime, employee_id: int | No
     return result
 
 
-def _day(segments: list[Mark], lower: datetime, upper: datetime, as_of: datetime) -> DayResult:
-    return compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of)
-
-
 def _ms(value: timedelta) -> int:
     return value // timedelta(milliseconds=1)
 
@@ -61,10 +57,11 @@ def active_view(db: Session, as_of: datetime) -> dict:
     inputs = _inputs(db, lower, upper)
     names = _names(db, inputs)
     cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
-    threshold = as_of - timedelta(minutes=settings.attendance_live_gap_minutes)
+    live_gap, _ = attendance_gaps()
+    threshold = as_of - timedelta(minutes=live_gap)
     items = []
     for employee_id, segments in inputs.items():
-        result = _day(segments, lower, upper, as_of)
+        result = compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of, gap_minutes=live_gap)
         if not result.sessions or result.sessions[-1].end < threshold:
             continue
         session, mark = result.sessions[-1], result.last_mark
@@ -114,14 +111,17 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
     inputs = _inputs(db, lower, upper, employee_ids=ids) if ids else {}
     names = {employee.id: employee.name for employee in selected}
     rows, totals = [], {}
+    live_gap, day_gap = attendance_gaps()
     for offset in range(days):
         day = from_date + timedelta(days=offset)
         day_lower, day_upper = day_bounds(day)
         if day_lower > as_of:
             break
+        gap = day_gap if as_of >= day_upper else live_gap
         for current, segments in inputs.items():
             overlapping = [m for m in segments if m.start < day_upper and m.end >= day_lower]
-            result = _day(overlapping, day_lower, day_upper, as_of)
+            result = compute_day(segments=overlapping, lower=day_lower, upper=day_upper, as_of=as_of,
+                                 gap_minutes=gap)
             if result.first is None:
                 continue
             rows.append({
@@ -138,8 +138,7 @@ def build_report(db: Session, from_date: date, to_date: date, employee_id: int |
     rows.sort(key=lambda row: (row["date"], row["employee_name"], row["employee_id"]))
     return {"from_date": from_date.isoformat(), "to_date": to_date.isoformat(),
             "utc_offset_minutes": settings.attendance_utc_offset_minutes, "as_of": attendance_iso(as_of),
-            "live_gap_minutes": settings.attendance_live_gap_minutes,
-            "day_gap_minutes": settings.attendance_day_gap_minutes,
+            "live_gap_minutes": live_gap, "day_gap_minutes": day_gap,
             "employees": employees,
             "filters": {"employee_id": employee_id, "workplace_id": workplace_id,
                         "workplace_name": workplace.name if workplace is not None else None,
@@ -244,7 +243,7 @@ def timeline(db: Session, employee_id: int, day: date, as_of: datetime) -> dict:
     lower, upper = day_bounds(day)
     cameras = {row.id: row.name for row in db.query(Camera.id, Camera.name)}
     segments = _inputs(db, lower, upper, employee_id).get(employee_id, [])
-    result = _day(segments, lower, upper, as_of)
+    result = compute_day(segments=segments, lower=lower, upper=upper, as_of=as_of)
     return {"date": day.isoformat(), "method": result.method, "worked_ms": _ms(result.worked),
             "sessions": [{"started_at": attendance_iso(s.start), "ended_at": attendance_iso(s.end)}
                          for s in result.sessions],

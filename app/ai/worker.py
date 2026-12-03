@@ -184,6 +184,11 @@ class AIWorker(threading.Thread):
         self._visit_bindings = OrderedDict()
         self._identities = OrderedDict()
         self._stop_event = threading.Event()
+        self._start_gate = threading.Event()
+        self._start_gate.set()
+        self.batch_boundary = threading.Lock()
+        self._retiring = False
+        self._processed_before_reload = None
         self._last_seq = {}
         self._streams, self._configurations = {}, {}
         self._reset_epochs, self._retry_after = {}, {}
@@ -196,20 +201,50 @@ class AIWorker(threading.Thread):
 
     def stop(self, timeout=None):
         self._stop_event.set()
+        self._start_gate.set()
         if self.ident is not None:
             # The producer must stop before its durable consumers drain.
             self.join()
         else:
             self.flush("SHUTDOWN")
 
+    def start_paused(self):
+        self._start_gate.clear()
+        self.start()
+
+    def activate(self, previous=None):
+        if previous is not None and previous._processed_before_reload is not None:
+            self._last_seq, self._streams = previous._processed_before_reload
+        self._start_gate.set()
+
+    def retire_at_boundary(self):
+        """Caller holds batch_boundary; no admitted inference is interrupted."""
+        self._retiring = True
+        self._stop_event.set()
+
+    def rebase_default_fps(self):
+        now = time.monotonic()
+        for camera_id, config in self._configurations.items():
+            if config.ai_fps is None and camera_id in self.scheduler.deadlines:
+                self.scheduler.deadlines[camera_id] = now
+
     def run(self):
+        self._start_gate.wait()
+        if self._stop_event.is_set() and not self._retiring:
+            return
         logger.info("AI worker started")
         try:
             while not self._stop_event.is_set():
-                if not self.step():
+                with self.batch_boundary:
+                    if self._stop_event.is_set():
+                        break
+                    worked = self.step()
+                if not worked:
                     self._stop_event.wait(self._idle_delay(time.monotonic()))
         finally:
-            self.flush("SHUTDOWN")
+            if self._retiring:
+                self._processed_before_reload = self._last_seq.copy(), self._streams.copy()
+            self.flush("AI_DEVICE_CHANGED" if self._retiring else "SHUTDOWN")
             logger.info("AI worker stopped")
 
     def _idle_delay(self, now):
@@ -549,13 +584,13 @@ class AIWorker(threading.Thread):
 
 # ------------------------------------------------------------- инициализация
 
-def build_enroll_engine(bundle: ModelBundle | None) -> Optional[FaceEngine]:
+def build_enroll_engine(bundle: ModelBundle | None, *, config=settings) -> Optional[FaceEngine]:
     """One shared enrollment owner; missing face components never load a fallback."""
     if bundle is None:
         return None
     setup_cuda_dlls()
     try:
-        return FaceEngine(bundle, resolve_providers(settings.ai_device), det_size=640)
+        return FaceEngine(bundle, resolve_providers(config.ai_device), det_size=640)
     except Exception as exc:
         logger.error("Enrollment face model unavailable: %s", getattr(exc, "code", type(exc).__name__))
         return None
@@ -563,21 +598,21 @@ def build_enroll_engine(bundle: ModelBundle | None) -> Optional[FaceEngine]:
 
 def build_ai_worker(
     manager: ReaderManager, presence, store: EmbeddingStore | None,
-    *, bundle: ModelBundle | None, session_factory, journal,
+    *, bundle: ModelBundle | None, session_factory, journal, config=settings, require_faces=False,
 ) -> Optional[AIWorker]:
     """Require people and journal storage, not face/gallery availability."""
     if bundle is None or session_factory is None:
         logger.error("Person model or journal database unavailable")
         return None
     setup_cuda_dlls()
-    providers = resolve_providers(settings.ai_device)
+    providers = resolve_providers(config.ai_device)
     try:
         from app.database.operator_schema import preflight, VERSION
         with session_factory() as db:
             if preflight(db.connection()) != VERSION:
                 raise RuntimeError("Journal schema unavailable")
         from app.ai.detector import PersonDetector
-        detector = PersonDetector(bundle, providers, settings.person_confidence)
+        detector = PersonDetector(bundle, providers, config.person_confidence)
     except Exception as exc:
         logger.error("Person inference unavailable: %s", getattr(exc, "code", type(exc).__name__))
         return None
@@ -587,13 +622,16 @@ def build_ai_worker(
         face_engine = FaceEngine(bundle, providers, det_size=640)
     except Exception as exc:
         logger.error("Live face model unavailable: %s", getattr(exc, "code", type(exc).__name__))
+        if require_faces:
+            return None
     service = RecognitionService(
         detector, face_engine, store,
-        min_confidence=settings.min_recognition_confidence,
-        min_confirmations=settings.min_confirmations,
-        retry_interval=settings.face_recognition_retry_interval,
-        track_lost_timeout=settings.track_lost_timeout,
-        tracker_high_threshold=settings.tracker_new_track_threshold)
+        min_confidence=config.min_recognition_confidence,
+        min_confirmations=config.min_confirmations,
+        retry_interval=config.face_recognition_retry_interval,
+        track_lost_timeout=config.track_lost_timeout,
+        tracker_high_threshold=config.tracker_new_track_threshold,
+        live_face_min_size=config.live_face_min_size)
     state = DetectionState()
     logger.info("AI Provider: %s", provider_label(detector.session.get_providers()))
     worker = AIWorker(manager, service, presence, state, journal=journal)

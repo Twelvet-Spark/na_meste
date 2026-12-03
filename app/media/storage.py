@@ -86,6 +86,11 @@ class RecordingStorage:
         self._rate = 0.
         self.quota_shortened = False
 
+    def configure_limits(self, retention_days, max_bytes):
+        with self.lock:
+            self.retention_days = retention_days
+            self.max_bytes = max_bytes
+
     def path(self, key, *, exists=True, directory=False):
         if not isinstance(key, str) or "\\" in key or ":" in key:
             raise ValueError("MEDIA_PATH_UNSAFE")

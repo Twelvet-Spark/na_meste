@@ -6,7 +6,7 @@ from fastapi.responses import Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.attendance_types import AttendanceDate, milliseconds
-from app.config import settings
+from app.config import attendance_gaps, settings
 from app.database.database import read_snapshot
 from app.database.models import Camera, CameraProfile
 from app.services import attendance_reports as reports
@@ -49,9 +49,9 @@ def attendance_status(request: Request):
                  "status": manager.status(camera.id)["status"] if manager is not None else "OFFLINE"}
                 for camera, profile in rows]
     cameras = _read(request, read)
+    live_gap, day_gap = attendance_gaps()
     return {"as_of": attendance_iso(_now()), "utc_offset_minutes": settings.attendance_utc_offset_minutes,
-            "live_gap_minutes": settings.attendance_live_gap_minutes,
-            "day_gap_minutes": settings.attendance_day_gap_minutes,
+            "live_gap_minutes": live_gap, "day_gap_minutes": day_gap,
             "ai_enabled": settings.ai_enabled, "worker_alive": worker is not None and worker.is_alive(),
             "face_available": getattr(state, "embedding_store", None) is not None,
             "cameras": cameras, "recorder": presence.snapshot()}

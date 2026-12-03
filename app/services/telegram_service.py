@@ -1,21 +1,21 @@
 """Telegram-уведомления: очередь + фоновая отправка, авто-определение chat_id.
 
-Токен задаётся в .env и никогда не логируется. Если chat_id не указан,
-нотификатор опрашивает getUpdates: достаточно отправить боту /start
-(или упомянуть его) в группе — chat_id подхватится и сохранится в
-data/telegram_chat_id.txt. Отправка сообщений никогда не блокирует
-вызывающий поток (AI-воркер, API) и не роняет приложение.
+Токен никогда не логируется. При пустом chat_id, /start в группе позволяет
+запомнить чат для этого бота. Фоновая отправка не блокирует учёт присутствия.
 """
+import hashlib
 import json
 import logging
 import queue
+import re
 import threading
-import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from app.config import BASE_DIR
+from app.operator_settings import valid_telegram_chat
 
 logger = logging.getLogger("app.services.telegram")
 
@@ -24,9 +24,12 @@ _STATE_FILE = BASE_DIR / "data" / "telegram_chat_id.txt"
 
 
 class TelegramNotifier:
-    def __init__(self, token: str, chat_id: str = ""):
+    def __init__(self, token: str, chat_id: str = "", *, allow_legacy_chat=False):
         self.token = token.strip()
-        self.chat_id = chat_id.strip() or self._load_state()
+        self._bot_id = hashlib.sha256(self.token.encode()).hexdigest()
+        self.chat_id = chat_id.strip() or self._load_state(allow_legacy_chat)
+        self._state_lock = threading.Lock()
+        self._ready = threading.Event()
         self._queue: queue.Queue = queue.Queue(maxsize=200)
         self._stop = threading.Event()
         self._sender: Optional[threading.Thread] = None
@@ -38,27 +41,44 @@ class TelegramNotifier:
 
     # ----------------------------------------------------------- жизненный цикл
 
-    def start(self) -> None:
+    def start(self, *, paused=False) -> None:
         if not self.configured:
-            logger.warning("Telegram: TELEGRAM_BOT_TOKEN не задан — уведомления отключены")
             return
-        self._sender = threading.Thread(
-            target=self._run_sender, name="telegram-sender", daemon=True
-        )
+        self._sender = threading.Thread(target=self._run_sender, name="telegram-sender", daemon=True)
         self._sender.start()
-        if self.chat_id:
-            logger.info("Telegram: уведомления включены (chat_id=%s)", self.chat_id)
-        else:
-            logger.info(
-                "Telegram: chat_id неизвестен — отправьте боту /start в группе, "
-                "он подхватится автоматически"
-            )
-            threading.Thread(
-                target=self._discover_chat_id, name="telegram-discovery", daemon=True
-            ).start()
+        if not self.chat_id:
+            threading.Thread(target=self._discover_chat_id, name="telegram-discovery", daemon=True).start()
+        if not paused:
+            self.activate()
+
+    def activate(self) -> None:
+        self._ready.set()
+
+    def test_message(self) -> dict:
+        with self._state_lock:
+            if self._stop.is_set():
+                return {"ok": False, "code": "TELEGRAM_CONFIGURATION_CHANGED"}
+            chat_id = self.chat_id
+        if not chat_id:
+            return {"ok": False, "code": "TELEGRAM_CHAT_REQUIRED"}
+        if not valid_telegram_chat(chat_id):
+            return {"ok": False, "code": "TELEGRAM_CHAT_INVALID"}
+        try:
+            response = self._api("sendMessage", {
+                "chat_id": chat_id, "text": "На месте: тестовое сообщение",
+            }, timeout=5)
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "code": f"TELEGRAM_HTTP_{exc.code}"}
+        except (OSError, ValueError):
+            return {"ok": False, "code": "TELEGRAM_REQUEST_FAILED"}
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return {"ok": False, "code": "TELEGRAM_API_ERROR"}
+        return {"ok": True}
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._state_lock:
+            self._stop.set()
+            self._ready.set()
 
     # ------------------------------------------------------------- отправка
 
@@ -69,25 +89,29 @@ class TelegramNotifier:
         self._enqueue({"kind": "photo", "jpeg": jpeg, "caption": caption})
 
     def _enqueue(self, item: dict) -> None:
-        if not self.configured:
-            return
-        try:
-            self._queue.put_nowait(item)
-        except queue.Full:
-            if not self._warned_full:
-                self._warned_full = True
-                logger.warning("Telegram: очередь переполнена — часть сообщений отброшена")
+        with self._state_lock:
+            if not self.configured or self._stop.is_set():
+                return
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                if not self._warned_full:
+                    self._warned_full = True
+                    logger.warning("Telegram: очередь переполнена — часть сообщений отброшена")
 
     def _run_sender(self) -> None:
+        self._ready.wait()
         while not self._stop.is_set():
             try:
                 item = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             for attempt in range(3):
+                if self._stop.is_set():
+                    return
                 try:
-                    if not self.chat_id:
-                        raise RuntimeError("chat_id ещё не определён")
+                    if not self.chat_id or not valid_telegram_chat(self.chat_id):
+                        raise ValueError("TELEGRAM_CHAT_INVALID")
                     if item["kind"] == "text":
                         self._api("sendMessage", {
                             "chat_id": self.chat_id, "text": item["text"],
@@ -95,21 +119,26 @@ class TelegramNotifier:
                     else:
                         self._api_photo(item["jpeg"], item["caption"])
                     break
-                except Exception as exc:
+                except Exception:
                     if attempt == 2:
-                        logger.warning("Telegram: сообщение не отправлено — %s", self._clean(exc))
-                    else:
-                        time.sleep(2 * (attempt + 1))
+                        logger.warning("Telegram: сообщение не отправлено")
+                    elif self._stop.wait(2 * (attempt + 1)):
+                        return
 
     # ------------------------------------------------------------ Telegram API
 
-    def _api(self, method: str, payload: dict) -> dict:
+    def _url(self, method: str) -> str:
+        if re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", self.token) is None:
+            raise ValueError("TELEGRAM_TOKEN_INVALID")
+        return _API.format(token=self.token, method=method)
+
+    def _api(self, method: str, payload: dict, *, timeout=20) -> dict:
         request = urllib.request.Request(
-            _API.format(token=self.token, method=method),
+            self._url(method),
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=20) as resp:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
             return json.loads(resp.read())
 
     def _api_photo(self, jpeg: bytes, caption: str) -> None:
@@ -127,27 +156,24 @@ class TelegramNotifier:
         )
         parts.append(f"--{boundary}--\r\n".encode())
         request = urllib.request.Request(
-            _API.format(token=self.token, method="sendPhoto"),
+            self._url("sendPhoto"),
             data=b"".join(parts),
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
         with urllib.request.urlopen(request, timeout=30) as resp:
             json.loads(resp.read())
 
-    def _clean(self, exc: Exception) -> str:
-        """Убирает токен из текста ошибки перед логированием."""
-        return str(exc).replace(self.token, "***")
-
     # --------------------------------------------------- авто-определение chat_id
 
     def _discover_chat_id(self) -> None:
         """Опрашивает getUpdates, пока не появится чат: /start или упоминание
         бота в группе (или в личке — как запасной вариант)."""
+        self._ready.wait()
         offset = 0
         while not self._stop.is_set() and not self.chat_id:
             try:
                 data = self._api("getUpdates", {"offset": offset})
-                candidates = []  # (приоритет_группы, chat_id, название)
+                candidates = []  # group before private
                 for update in data.get("result", []):
                     offset = max(offset, update["update_id"] + 1)
                     chat = None
@@ -161,32 +187,37 @@ class TelegramNotifier:
                         continue
                     chat_type = chat.get("type")
                     if chat_type in ("group", "supergroup"):
-                        candidates.append((0, str(chat["id"]), chat.get("title", "группа")))
+                        candidates.append((0, str(chat["id"])))
                     elif chat_type == "private" and "message" in update:
-                        candidates.append((1, str(chat["id"]), "личный чат"))
+                        candidates.append((1, str(chat["id"])))
                 if candidates:
                     candidates.sort()
-                    _prio, chat_id, title = candidates[0]
-                    self._set_chat_id(chat_id, title)
+                    _priority, chat_id = candidates[0]
+                    with self._state_lock:
+                        if not self._stop.is_set():
+                            self._cache_chat(chat_id)
+                            self.chat_id = chat_id
                     return
-            except Exception as exc:
-                logger.debug("Telegram: ошибка авто-определения chat_id — %s", self._clean(exc))
+            except Exception:
+                logger.debug("Telegram: ошибка авто-определения chat_id")
             self._stop.wait(10)
 
-    def _set_chat_id(self, chat_id: str, title: str) -> None:
-        self.chat_id = chat_id
+    def _cache_chat(self, chat_id: str) -> None:
         try:
             _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _STATE_FILE.write_text(chat_id, encoding="utf-8")
-        except Exception:
-            pass
-        logger.info("Telegram: chat_id определён (%s) — уведомления включены", title)
+            _STATE_FILE.write_text(f"{self._bot_id}\n{chat_id}\n", encoding="utf-8")
+        except OSError:
+            logger.warning("Telegram: chat_id не сохранён")
 
-    @staticmethod
-    def _load_state() -> str:
+    def _load_state(self, allow_legacy: bool) -> str:
         try:
-            if _STATE_FILE.is_file():
-                return _STATE_FILE.read_text(encoding="utf-8").strip()
-        except Exception:
+            fields = _STATE_FILE.read_text(encoding="utf-8").splitlines()
+            if len(fields) == 2 and fields[0] == self._bot_id:
+                return fields[1].strip()
+            if allow_legacy and len(fields) == 1 and re.fullmatch(r"-?[0-9]+", fields[0].strip()):
+                chat_id = fields[0].strip()
+                self._cache_chat(chat_id)
+                return chat_id
+        except (OSError, UnicodeError):
             pass
         return ""

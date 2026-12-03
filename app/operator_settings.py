@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -14,18 +15,21 @@ from pydantic_settings import EnvSettingsSource, DotEnvSettingsSource
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 logger = logging.getLogger("app.operator_settings")
-EDITABLE = (
+CATEGORIES = {
+    "ai_device": "ai", "ai_fps": "ai", "min_recognition_confidence": "ai", "live_face_min_size": "ai",
+    "attendance_live_gap_minutes": "attendance", "attendance_day_gap_minutes": "attendance",
+    "attendance_utc_offset_minutes": "attendance",
+    "recording_retention_days": "video", "recording_max_bytes": "video", "journal_image_keep_days": "video",
+    "telegram_enabled": "notifications", "telegram_bot_token": "notifications",
+    "telegram_chat_id": "notifications", "telegram_notify_presence": "notifications",
+}
+EDITABLE = tuple(key for key in CATEGORIES if key != "attendance_utc_offset_minutes")
+_STORED_KEYS = frozenset(EDITABLE) | {
     "preview_fps", "rtsp_connect_timeout", "rtsp_reconnect_max_delay", "frame_stall_timeout",
-    "stream_output_fps", "stream_hwaccel",
-    "ai_enabled", "ai_device", "ai_fps",
-    "ai_batch_size", "ai_batch_wait_ms",
-    "min_recognition_confidence", "min_confirmations", "face_recognition_retry_interval",
-    "live_face_min_size", "live_face_margin", "live_face_window", "live_face_recheck_interval",
-    "journal_image_keep_days",
-    "attendance_live_gap_minutes", "attendance_day_gap_minutes",
-    "telegram_enabled", "telegram_bot_token", "telegram_chat_id", "telegram_notify_presence",
-    "recording_retention_days", "recording_max_bytes",
-)
+    "stream_output_fps", "stream_hwaccel", "ai_enabled", "ai_batch_size", "ai_batch_wait_ms",
+    "min_confirmations", "face_recognition_retry_interval", "live_face_margin",
+    "live_face_window", "live_face_recheck_interval",
+}
 # Keys that older documents may still carry; dropped on read, so the next save rewrites without them.
 RETIRED_KEYS = frozenset({
     "ai_cameras", "attendance_evidence_keep_days",
@@ -44,6 +48,10 @@ MAX_DOCUMENT_BYTES = 65536
 
 class OverrideError(ValueError):
     """Only static codes cross the startup/API boundary, never validation inputs."""
+
+
+def valid_telegram_chat(value: str) -> bool:
+    return re.fullmatch(r"(?:-?[0-9]+|@[A-Za-z0-9_]+)?", value.strip()) is not None
 
 
 def settings_path():
@@ -108,8 +116,8 @@ def dotenv_fields(settings_cls, env_file):
     return source_fields(DotEnvSettingsSource(settings_cls, env_file=env_file), settings_cls)
 
 
-def validate_values(values, settings_cls):
-    if type(values) is not dict or any(key not in EDITABLE for key in values):
+def validate_values(values, settings_cls, *, allowed=EDITABLE):
+    if type(values) is not dict or any(key not in allowed for key in values):
         raise OverrideError("OPERATOR_SETTINGS_UNKNOWN_FIELDS")
     result = {}
     try:
@@ -155,7 +163,7 @@ def read_document(path, settings_cls):
     values = value["values"]
     if type(values) is dict:
         values = {key: item for key, item in values.items() if key not in RETIRED_KEYS}
-    return validate_values(values, settings_cls), hashlib.sha256(raw).hexdigest()
+    return validate_values(values, settings_cls, allowed=_STORED_KEYS), hashlib.sha256(raw).hexdigest()
 
 
 def replace_document(path, values, expected_version, settings_cls):

@@ -159,12 +159,14 @@ class PresenceRecorder:
                           if key[0] not in gone_employees and key[1] not in gone_cameras}
             self._last_flush_at = now
             self._last_error = None
-        if self.notifier is not None and settings.telegram_notify_presence:
-            for text in notifications:
-                try:
-                    self.notifier.send_text(text)
-                except Exception:
-                    logger.exception("Presence notification failed after committed observation")
+        if notifications and settings.telegram_notify_presence:
+            notifier = self.notifier
+            if notifier is not None:
+                for text in notifications:
+                    try:
+                        notifier.send_text(text)
+                    except Exception:
+                        logger.warning("Presence notification failed after committed observation")
 
 
 class PresenceFlusher(threading.Thread):

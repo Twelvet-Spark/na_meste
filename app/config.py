@@ -1,4 +1,4 @@
-"""Deployment settings plus validated next-start operator overrides."""
+"""Deployment settings plus validated operator overrides."""
 import os
 import shutil
 from pathlib import Path
@@ -133,6 +133,12 @@ def load_settings(*, path=None, env_file=BASE_DIR / ".env"):
 
 
 settings = load_settings()
+
+
+def attendance_gaps() -> tuple[int, int]:
+    # Operator saves publish a new field dictionary in one assignment.
+    current = vars(settings)
+    return current["attendance_live_gap_minutes"], current["attendance_day_gap_minutes"]
 
 
 def _exe(name: str) -> str:
