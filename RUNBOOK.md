@@ -1,6 +1,6 @@
 # Camera monitoring: operational runbook
 
-Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-camera presence segments and work-time reports. Video recording is **manual**, not always-on.
+Local FastAPI app: Dahua RTSP → detection/tracking/employee faces → all-camera presence segments and work-time reports. Local video recording is started manually or by a per-camera schedule (24/7 or weekly windows), independent of AI.
 
 **No application authentication.** Use localhost or a firewall-restricted trusted LAN/VPN only; never expose the app publicly. An operator name or `X-Operator-Request: 1` is not a verified identity.
 
@@ -74,7 +74,7 @@ Changing host, RTSP port, credentials, channel or stream stops active recording.
 
 - Supply first name and surname (each 1–74 trimmed characters), optional external ID/workplace labels, and **1–15 photos**. Selecting files only builds a draft. Creation and final photo-set replacement are atomic: one rejected photo saves nothing.
 - Accepted files are still JPEG/PNG, ≤15 MiB and ≤20 million pixels each. Exactly one face is required; smaller face-box dimension ≥`max(80, FACE_MIN_SIZE)` px, detector confidence ≥0.80, valid aligned 112×112 face and Laplacian variance ≥20. Bad alignment, blur, low confidence and a confident match to another active employee **reject**, not merely warn.
-- The detail page has data/photos/work time/history, explicit photo save/cancel and conflict recovery. Edit metadata/photo sets using the revision from the latest response. On 409, reload the current version, inspect the retained draft, then explicitly reapply it.
+- The detail page has **Данные**, **Фотографии** and **Часы за 30 дней** (the last 30 local calendar days, with **Открыть отчёт**), explicit photo save/cancel and conflict recovery. Edit metadata/photo sets using the revision from the latest response. On 409, reload the current version, inspect the retained draft, then explicitly reapply it.
 - Only embeddings/aligned thumbnails are retained, not original uploads. Old incomplete records can be repaired without changing their ID/history. Employee deletion is blocked when history exists; deactivate instead.
 - Pending journal identifications also block employee deletion, including commands already taken by the writer. A later lost, closed or conflicted visit still preserves the former employee through its durable identification history; clearing live identity does not permit deleting that history.
 - Gallery startup retains valid matching model/alignment vectors unchanged, including samples without thumbnails. Other samples are re-embedded only from valid stored 112×112 aligned JPEGs. Unconvertible samples remain stored but cannot match. Changed owners advance their employee revision once with the gallery revision; a compatible restart writes nothing. Stored/usable counts describe provenance; readiness separately reflects face-engine and gallery availability.
@@ -86,11 +86,13 @@ Workplaces are optional labels, not schedules, time zones, geofences or attendan
 
 **Current accounting** is `/presence` (**Рабочее время**) and `/api/attendance/*`. Enable **Учёт времени** on each participating camera (this also enables AI; turning AI off turns time tracking off). New cameras start with time tracking off. Zone does not restrict accounting.
 
+Screens: `/presence` tab **На месте** shows employee tiles grouped by workplace with a count «N из M»; tab **Отчёт** (week, month, quarter, year or custom period) shows totals per employee that expand to months, days and the day's sessions; CSV/Excel use the same filters.
+
 Continuous employee sightings no more than 60 seconds apart form a per-camera segment. Today's **LIVE** calculation bridges gaps up to `ATTENDANCE_LIVE_GAP_MINUTES` (default 35); a finished local day's **FINAL** calculation bridges up to `ATTENDANCE_DAY_GAP_MINUTES` (default 120). Longer absences are subtracted. Reports use `ATTENDANCE_UTC_OFFSET_MINUTES` (default **UTC+05:00**), not browser/server local time; midnight splits time.
 
-Work time uses only face-confirmed presence segments. Legacy appearance-only segments remain in the database but do not count, including when past days are recalculated. JSON, CSV and Excel share that calculation and allow up to 366 inclusive dates.
+Work time uses only face-confirmed presence segments. Legacy appearance-only segments remain in the database but do not count, including when past days are recalculated. JSON, CSV and Excel share that calculation and allow up to **7305** inclusive dates (JSON `group=day|month|total`); a longer or reversed range returns 422 `REPORT_RANGE_INVALID`.
 
-**Upgrade warning:** the current schema is attendance-v4 / operator-v10. An upgrade from before operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. The v9 → v10 upgrade retains existing camera groups and their assignments. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
+**Upgrade warning:** the current schema is attendance-v4 / operator-v11. An upgrade from before operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. The v9 → v10 upgrade retains existing camera groups and their assignments; v10 → v11 adds an opaque camera-row marker and a presence index without rebuilding camera, history or recording tables. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
 
 `PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 
@@ -98,21 +100,21 @@ Work time uses only face-confirmed presence segments. Legacy appearance-only seg
 
 `JOURNAL_DEGRADED`/`JOURNAL_GAP` mean completeness is not established. Accepted work is retried in order; saturated generations close at the admitted cutoff before continuity resets. Shutdown reports unresolved work honestly. Disable cameras with history or pending journal generations instead of deleting them. `JOURNAL_IMAGE_KEEP_DAYS` defaults to 30 (1–365); new captures use the saved limit without restarting. Hourly purge removes visit images, never visit/event metadata, employee samples or the legacy archive; maintenance runs even with live AI disabled.
 
-A visit shows its details, saved person image, aligned face and events. The employee name comes only from face recognition and cannot be edited there.
+`/global` (**Журнал**) lists visits as cards, loaded in pages. Filters (camera group including «Без группы», camera, employee, unknown only, last-seen period in UTC) are applied before paging. A visit shows its details, saved person image, aligned face and events; the employee name comes only from face recognition and cannot be edited there, and the journal does not change work hours.
 
 This is not a payroll-readiness guarantee. Schedules, payroll and overtime calculation are not implemented; face recognition is not anti-spoofing/liveness verification.
 
 ## 5. Local recording and playback
 
-On a camera page, explicitly start **Локальная запись** for **1–1440 minutes**, after confirming retention. Default/max request duration is 24 hours, not retention. Stop finalizes the last usable partial segment. Recording uses a separate FFmpeg process, copies H.264/HEVC video without audio, and does not run recognition or generate attendance events.
+Recording is configured in two places that edit the same camera profile: the camera page → **Запись** tab, and **Записи** → **Управление записью** → *Камера для настройки*. Both offer **Только вручную / 24/7 / По неделе** and manual recording for **1–1440 minutes** after confirming retention. Default/max API request duration is 24 hours, not retention. Stop finalizes the last usable partial segment. Recording uses a separate FFmpeg process, copies H.264/HEVC video without audio, and does not run recognition or generate attendance events.
 
-Automatic recording is configured by camera profile: `continuous_recording=true` selects 24/7; otherwise `recording_intervals` applies (empty means manual only). Windows use the site's attendance UTC offset, not browser time. A disabled camera never auto-records; hidden cameras and cameras without AI can still record. One camera has one recorder; an overlapping manual start returns 409. When there is history, disable the camera instead of deleting it.
+Automatic recording is configured by camera profile: `continuous_recording=true` selects 24/7; otherwise `recording_intervals` applies (empty means manual only). In the UI, **По неделе** edits the windows (they may cross midnight), **24/7** keeps them, and **Только вручную** clears them. Windows use the site's attendance UTC offset, not browser time. A mode save with a stale revision is refused with 409 and the draft is not applied. A disabled camera never auto-records; hidden cameras and cameras without AI can still record. One camera has one recorder; an overlapping manual start returns 409. When there is history, disable the camera instead of deleting it.
 
 `RECORDING_ROOT` defaults to `data/recordings` (relative paths resolve from the app root). Defaults: 14-day retention, **150 GB** total media budget, **2 GB** free-space reserve. Active files and playback cache count toward the budget; safe old unoccupied files can expire earlier under pressure. If space cannot be freed safely, recording/playback stops rather than exceeding policy. Timestamps approximate server receipt, not camera exposure.
 
-At `/recordings`, choose a camera and a search interval up to 24 hours. Only video saved on the application computer is searched. Browser input/display uses browser time; API timestamps require explicit UTC offsets.
+The **Записи** page opens on the last seven site-local days for all cameras. The period may be up to **366 days**; dates and times are site time (`ATTENDANCE_UTC_OFFSET_MINUTES`), not browser time. It shows recorder sessions for the period, a calendar of days with video, a camera list by group (filters: group, visible/hidden) and a one-day timeline with a lane per camera. A session shows recorder activity, not proof that video exists. Only video saved on the application computer is searched. `/recordings?camera_id=ID` preselects a camera. API timestamps require explicit UTC offsets; a timeline query covers at most 24 hours, sessions/days/cameras at most 366 days ([parameters](docs/REFERENCE.md#просмотр-видеозаписей)).
 
-Select a segment/time for progressive browser HLS playback. Requires FFmpeg/ffprobe and `libx264`; H.264/HEVC are transcoded without audio. hls.js is served locally, with native HLS where supported. Only **one converter** is allowed; one playback covers at most one hour of continuous recording. ±10-second/time jumps beyond the buffer create a new request; actual gaps require choosing the next recording. Playback speed is 1×.
+Click a lane, open a fragment by keyboard or enter an exact time to start progressive browser HLS playback; one lane plays at a time. Requires FFmpeg/ffprobe and `libx264`; H.264/HEVC are transcoded without audio. hls.js is served locally, with native HLS where supported. Only **one converter** is allowed; one playback covers at most one hour of continuous recording. ±10-second/time jumps beyond the buffer create a new request; actual gaps require choosing the next recording. Playback speed is 1×.
 
 Cache is capped at 2 GB within the media budget. After cache expiry, resume creates a request at the saved historical time, not live. Leaving/changing playback closes only playback. On restart unfinished sessions become interrupted; scheduled cameras get new sessions when due, but manual requests are not resumed. Historical local files stay associated with their original source/time; playback never updates work hours or offers employee/face search.
 
@@ -128,6 +130,8 @@ The default file is `data/operator-settings.json`; `OPERATOR_SETTINGS_PATH` can 
 
 `/debug` refreshes every 5 seconds while visible, marks disconnected data stale, and isolates section failures. Diagnostics include tool availability, loaded model providers, camera frame health/reconnects, analysis FPS/frame age/p95/queues, journal and persistence errors, recording/storage usage and media processes/playbacks. A green connection probe does not prove recognition quality or complete work-time history.
 
+The page leads with a summary of seven subsystems (cameras, AI, face recognition, journal, recording, disk, Telegram); problem cameras are listed first and the others expand, and technical details are collapsed.
+
 Read-only endpoints:
 
 ```http
@@ -141,7 +145,7 @@ GET /api/recordings/status
 
 The support export contains allowlisted diagnostic/settings projections, not a DB backup or raw log/file viewer. The in-memory ring retains up to 200 current-run coded events, without original exceptions, secrets, stream URLs or process arguments.
 
-**Telegram:** enable notifications, configure a BotFather bot, add it to the intended group and preferably save the chat ID explicitly. Otherwise `/start` discovery caches a chat for that bot in `data/telegram_chat_id.txt`. Blank token or disabled Telegram stops new delivery; already-started requests may finish. Use the test button to check the saved settings without revealing the token. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
+**Telegram:** enable notifications, configure a BotFather bot, add it to the intended group and preferably save the chat ID explicitly. Otherwise `/start` discovery caches a chat for that bot in `data/telegram_chat_id.txt`; an old single-line file without bot identity is deliberately not trusted (it is not carried over to any bot), so send `/start` to the bot again if no explicit chat ID is saved. Blank token or disabled Telegram stops new delivery; already-started requests may finish. Use the test button to check the saved settings without revealing the token. `TELEGRAM_NOTIFY_PRESENCE` sends “На месте” after the first committed employee appearance of the organizational day; there is no departure message. HTTPS to `api.telegram.org`, a 200-item in-memory queue and three attempts do not guarantee delivery. Images leave this machine.
 
 ## 7. API safety and troubleshooting
 
@@ -181,7 +185,7 @@ Use the same application/dependency version (`cryptography>=46` is retained) and
 2. Move the encrypted file and communicate its password separately.
 3. Start the destination with an **empty database**. Preview the file, compare counts/warnings, then explicitly confirm import. Non-empty destinations are rejected: no merge/overwrite.
 4. If the response is lost, retry confirmation using the unchanged form/file/password; do not clear it and invent a different request.
-5. Restart normally. Enabled camera readers restore, recording does not. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
+5. Restart normally. Enabled camera readers restore and scheduled recording follows the imported camera profile; manual recording is not resumed, and a manual start for an imported camera is refused (409 `CAMERA_RESTART_REQUIRED`) until that restart. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
 
 Included: camera connections and credentials, camera profiles (AI, time tracking, visibility and 24/7 recording settings), camera groups and weekly recording intervals, workplaces/assignments, employee records and saved face thumbnails/embeddings with model/alignment provenance.
 
