@@ -25,7 +25,7 @@
     for (const input of inputs) input.disabled = busy || !frame;
     $('sample-reload-employee').disabled = busy || loadingEmployee;
     $('sample-save').disabled = busy || loadingEmployee || !frame || !selection || !employee
-      || !confirm.checked || conflict || !employee.face_model_id || employee.faces.length >= 15;
+      || !confirm.checked || conflict || !employee.face_model_id || employee.faces_count >= 15;
     stage.setAttribute('aria-disabled', String(busy));
   }
   function releaseFrame() {
@@ -58,8 +58,8 @@
   }
   function describeEmployee() {
     if (!employee) return;
-    $('sample-employee-info').textContent = `${employee.name} · фотографий ${employee.faces.length}/15${employee.active ? '' : ' · сотрудник отключён'}`;
-    if (employee.faces.length >= 15) status('У сотрудника уже 15 фотографий. Управляйте набором в его карточке.', true);
+    $('sample-employee-info').textContent = `${employee.name} · обычных фото ${employee.faces_count}/15 · эталонов с камер ${employee.camera_faces_count}${employee.active ? '' : ' · сотрудник отключён'}`;
+    if (employee.faces_count >= 15) status('У сотрудника уже 15 обычных фотографий. Управляйте набором в его карточке.', true);
     else if (!employee.face_model_id) status('Модель лиц недоступна. Подготовьте модели; кадр и выбор можно оставить.', true);
     else status(frame ? 'Проверьте фрагмент и подтвердите личность сотрудника.' : 'Зафиксируйте кадр и выберите одно чёткое лицо.');
   }
@@ -145,7 +145,7 @@
         method: 'PUT', headers: { 'X-Operator-Request': '1' }, body,
       });
       releaseFrame(); describeEmployee();
-      status(`Фото добавлено: ${employee.faces.length}/15. Оно поможет при следующих узнаваниях; прошлые часы не изменены.`);
+      status(`Обычное фото добавлено: ${employee.faces_count}/15. Оно поможет при следующих узнаваниях; прошлые часы не изменены.`);
     } catch (error) {
       if (error.status === 409) {
         conflict = true; confirm.checked = false; $('sample-reload-employee').hidden = false;

@@ -1,3 +1,7 @@
+import {
+  applyCameraRemovalReceipt, createCameraRemovalAttempt, submitCameraMutation, updateCameraPublication,
+} from './camera_reference_state.mjs';
+
 // Atomic employee profile. Shared helpers own drafts; history stays independent.
 const employeeId = window.EMPLOYEE_ID;
 const $ = (id) => document.getElementById(id);
@@ -9,6 +13,14 @@ let current = null;
 let busy = false;
 let placesReady = false;
 let loadSequence = 0;
+let cameraRemoval, cameraPublication;
+const cameraGrid = $('camera-references-grid');
+const cameraConfirm = $('camera-remove-confirm');
+const cameraApply = $('camera-remove-apply');
+const cameraResume = $('camera-remove-resume');
+const publicationRetry = $('camera-publication-retry');
+const publicationStatus = $('camera-publication-status');
+const cameraDialog = UI.dialog(cameraConfirm, null, { isBusy: () => busy });
 const photos = new EmployeeForm.PhotoDraft({
   input: $('file-input'), grid: $('faces-grid'), count: $('faces-count'),
   drop: $('photo-drop'), status: $('photo-status'),
@@ -34,6 +46,7 @@ function setBusy(value) {
   busy = value;
   UI.setBusy($('profile-editor'), value);
   photos.setBusy(value || !current);
+  syncCameraRemovalActions();
   if (!value) {
     $('metadata-fields').disabled = !current;
     $('photo-fields').disabled = !current;
@@ -57,6 +70,7 @@ function updateSummary() {
     !current.face_runtime_available ? 'Распознавание недоступно.' : '',
     current.needs_photo_remediation ? `Пригодных фото: ${current.usable_faces_count} из ${current.faces_count}.` : '',
   ].filter(Boolean).join(' ');
+  renderCameraReferences();
 }
 async function loadPlaces() {
   try {
@@ -76,15 +90,20 @@ async function loadEmployee(preserveDraft = false) {
   try {
     const employee = await api(`/api/employees/${employeeId}?faces=true`);
     if (sequence !== loadSequence) return false;
-    const selected = preserveDraft ? picker.selected : employee.workplaces.map((place) => place.id);
+    const workplaces = employee.workplaces.map((place) => place.id);
+    const draftWorkplaces = picker.selected;
+    const previousWorkplaces = current?.workplaces || [];
+    const changedWorkplaces = draftWorkplaces.length !== previousWorkplaces.length
+      || previousWorkplaces.some(({ id }) => !draftWorkplaces.includes(id));
+    const selected = preserveDraft && changedWorkplaces ? draftWorkplaces : workplaces;
+    for (const name of ['first_name', 'last_name', 'external_id']) {
+      const field = form.elements[name];
+      if (!preserveDraft || field.value === (current[name] || '')) field.value = employee[name] || '';
+    }
+    const active = form.elements.active;
+    if (!preserveDraft || active.checked === current.active) active.checked = employee.active;
     current = employee;
     photos.setAccepted(employee.faces, preserveDraft);
-    if (!preserveDraft) {
-      form.elements.first_name.value = employee.first_name || '';
-      form.elements.last_name.value = employee.last_name || '';
-      form.elements.external_id.value = employee.external_id || '';
-      form.elements.active.checked = employee.active;
-    }
     // Keep existing archived tags visible even when the workplace request fails.
     picker.existing = new Set(employee.workplaces.map((place) => place.id));
     picker.places = Array.from(new Map([...picker.places, ...employee.workplaces].map((place) => [place.id, place])).values());
@@ -92,8 +111,10 @@ async function loadEmployee(preserveDraft = false) {
     await loadPlaces();
     if (sequence !== loadSequence) return false;
     updateSummary(); revisionConflict.clear(); $('profile-load-error').hidden = true;
-    status(preserveDraft ? 'Текущая версия загружена. Ваш черновик сохранён. Проверьте данные и повторите сохранение.' : '');
-    if (preserveDraft) status('Новые файлы и ваши удаления сохранены в черновике. Проверьте итоговый набор перед повторным сохранением.', null, true);
+    if (preserveDraft) {
+      status('Текущая версия загружена. Ваш черновик сохранён. Проверьте данные и повторите сохранение.');
+      status('Новые файлы и ваши удаления сохранены в черновике. Проверьте итоговый набор перед повторным сохранением.', null, true);
+    } else status('');
     return true;
   } catch (error) {
     $('profile-load-error').hidden = false;
@@ -154,6 +175,137 @@ $('places-retry').addEventListener('click', async () => {
   setBusy(true);
   try { await loadPlaces(); }
   finally { setBusy(false); }
+});
+
+function syncCameraRemovalActions() {
+  cameraResume.hidden = !cameraRemoval?.retryable;
+  publicationRetry.hidden = !cameraPublication;
+  const blockRemoval = busy || Boolean(cameraRemoval?.retryable) || !$('revision-conflict').hidden;
+  for (const action of cameraGrid.querySelectorAll('[data-camera-remove]')) action.disabled = blockRemoval;
+}
+
+function renderCameraReferences() {
+  const { camera_faces: faces, camera_faces_count: count, camera_faces_limit: limit } = current;
+  const section = $('camera-references');
+  const followLink = section.hidden && location.hash === '#camera-references';
+  section.hidden = false;
+  $('camera-references-count').textContent = count ? `Эталонов: ${count} из ${limit}` : `Эталонов с камер пока нет. Лимит: ${limit}.`;
+  cameraGrid.replaceChildren(...faces.map((face) => {
+    const figure = document.createElement('figure');
+    figure.className = 'face-cell';
+    figure.dataset.cameraFaceId = face.id;
+    const caption = document.createElement('figcaption');
+    caption.textContent = `Эталон №${face.id}`;
+    const image = document.createElement('img');
+    image.alt = `Фото: ${caption.textContent}`;
+    image.loading = 'lazy';
+    const missing = document.createElement('p');
+    missing.className = 'muted small';
+    missing.textContent = 'Миниатюра недоступна';
+    missing.hidden = true;
+    image.addEventListener('error', () => { image.hidden = true; missing.hidden = false; }, { once: true });
+    image.src = face.thumbnail_url;
+    const actions = document.createElement('div');
+    actions.className = 'photo-actions';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn ghost';
+    remove.textContent = 'Удалить эталон';
+    remove.dataset.cameraRemove = face.id;
+    remove.setAttribute('aria-label', `Удалить эталон №${face.id}`);
+    remove.addEventListener('click', () => reviewCameraRemoval(face, remove));
+    actions.append(remove);
+    figure.append(image, missing, caption, actions);
+    return figure;
+  }));
+  syncCameraRemovalActions();
+  if (followLink) section.scrollIntoView();
+}
+
+function reviewCameraRemoval(face, opener) {
+  if (busy || cameraRemoval?.retryable || !$('revision-conflict').hidden) return;
+  cameraRemoval = { face, employee: current };
+  $('camera-remove-text').textContent = `Эталон №${face.id} сотрудника ${current.name} перестанет использоваться при распознавании. Обычные фотографии останутся.`;
+  cameraApply.textContent = 'Удалить эталон';
+  UI.message($('camera-remove-status'), '');
+  UI.message($('camera-references-status'), '');
+  cameraDialog.open(opener);
+}
+
+async function applyCameraRemoval() {
+  const review = cameraRemoval;
+  if (busy || !review) return;
+  review.attempt ||= createCameraRemovalAttempt(review.employee, review.face, UI.newRequestId());
+  setBusy(true);
+  UI.setBusy(cameraConfirm, true);
+  UI.message($('camera-remove-status'), review.retryable ? 'Повторяем тот же запрос…' : 'Удаляем эталон…');
+  let outcome;
+  try {
+    outcome = await submitCameraMutation(api, review.attempt);
+    if (outcome.retry && !outcome.result) {
+      review.retryable = true;
+      const text = 'Удаление не подтверждено. Повторите тот же запрос. ' + (outcome.error.detail?.message || outcome.error.message);
+      UI.message($('camera-remove-status'), text, 'error');
+      UI.message($('camera-references-status'), text, 'error');
+      cameraApply.textContent = 'Повторить запрос';
+    }
+  } finally {
+    setBusy(false);
+    UI.setBusy(cameraConfirm, false);
+  }
+  if (outcome.retry && !outcome.result) return;
+  cameraRemoval = null;
+  syncCameraRemovalActions();
+  cameraDialog.close();
+  if (outcome.error) {
+    const { error } = outcome;
+    UI.message($('camera-references-status'), `Эталон не удалён этим запросом. ${error.detail?.message || error.message}`, 'error');
+    if (error.status === 409) {
+      revisionConflict.show(error);
+      syncCameraRemovalActions();
+      $('reload-conflict').focus();
+    }
+    return;
+  }
+  const { result } = outcome;
+  current = applyCameraRemovalReceipt(current, result);
+  renderCameraReferences();
+  updatePublicationStatus(review.attempt, result);
+  UI.message($('camera-references-status'), 'Эталон удалён. Обычные фотографии не изменены.', 'ok');
+  if (document.activeElement === document.body) $('camera-references-title').focus();
+}
+
+function updatePublicationStatus(attempt, result) {
+  const wasPending = Boolean(cameraPublication);
+  cameraPublication = updateCameraPublication(cameraPublication, attempt, result);
+  UI.message(publicationStatus, cameraPublication
+    ? 'Изменения сохранены, но обновление распознавания не подтверждено. Его можно повторить отдельно.'
+    : wasPending ? 'Распознавание обновлено.' : '', cameraPublication ? 'error' : '');
+  syncCameraRemovalActions();
+}
+
+async function retryCameraPublication() {
+  if (busy || !cameraPublication) return;
+  const { attempt } = cameraPublication;
+  setBusy(true);
+  UI.message(publicationStatus, 'Обновляем распознавание…');
+  try {
+    const { result, error } = await submitCameraMutation(api, attempt);
+    if (result) updatePublicationStatus(attempt, result);
+    else UI.message(publicationStatus, 'Обновление распознавания не подтверждено. ' + (error.detail?.message || error.message), 'error');
+  } finally {
+    setBusy(false);
+  }
+  if (!cameraPublication && document.activeElement === document.body) $('camera-references-title').focus();
+}
+
+cameraApply.addEventListener('click', applyCameraRemoval);
+cameraResume.addEventListener('click', () => { if (!busy) cameraDialog.open(cameraResume); });
+publicationRetry.addEventListener('click', retryCameraPublication);
+cameraConfirm.addEventListener('close', () => {
+  if (cameraConfirm.open) return;
+  if (cameraRemoval?.retryable) cameraResume.focus();
+  else cameraRemoval = null;
 });
 
 // Calendar dates come from the server; the local offset belongs to the workplace.

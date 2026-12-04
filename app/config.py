@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     face_collection_max_bytes: int = Field(default=512 * 1024**2, ge=1, le=16 * 1024**3)
     face_collection_min_free_bytes: int = Field(default=2_000_000_000, ge=0)
     face_collection_top_n: int = Field(default=3, ge=1, le=10)
+    face_collection_camera_reference_limit: int = Field(default=5, ge=1, le=5)
     face_collection_unlabeled_days: int = Field(default=7, ge=1, le=30)
     face_collection_labeled_days: int = Field(default=30, ge=1, le=90)
 

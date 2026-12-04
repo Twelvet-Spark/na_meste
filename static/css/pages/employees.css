@@ -69,6 +69,8 @@
 .photo-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .photo-actions .btn { padding-inline: var(--space-2); font-size: var(--text-small); }
 .photo-error { color: var(--md-error); }
+#camera-references-grid .photo-actions { margin-block-start: var(--space-1); }
+[data-camera-face-id] img { object-fit: contain; }
 
 .work-summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0 0 var(--space-3); }
 .work-summary strong { font-size: var(--text-title); font-variant-numeric: tabular-nums; }

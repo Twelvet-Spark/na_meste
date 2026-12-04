@@ -70,6 +70,9 @@
       <p class="small muted face-filter-help" id="face-candidate-help">Фильтр по кандидату показывает только группы для эталонов.</p>
       <p class="form-status" id="face-candidate-status" role="status"></p>
       <button class="btn" id="face-candidate-retry" type="button" hidden>Повторить загрузку кандидатов</button>
+      <p id="face-promote-feedback" class="form-status" role="status"></p>
+      <a id="face-promote-employee-link" class="btn" hidden>Открыть эталоны сотрудника</a>
+      <button id="face-promote-resume" class="btn" type="button" hidden>Повторить запрос на добавление эталона</button>
 
       <div class="face-queue">
         <div class="face-queue-list">
@@ -123,6 +126,15 @@
     <div class="modal-actions">
       <button class="btn" type="button" data-dialog-cancel autofocus>Отмена</button>
       <button class="btn primary" id="face-label-confirm-apply" type="button">Подтвердить</button>
+    </div>
+  </dialog>
+  <dialog id="face-promote-confirm" class="modal" aria-labelledby="face-promote-confirm-heading" aria-describedby="face-promote-confirm-text">
+    <h2 id="face-promote-confirm-heading">Добавить эталон с камеры?</h2>
+    <p id="face-promote-confirm-text"></p>
+    <p id="face-promote-confirm-status" class="form-status" role="status"></p>
+    <div class="modal-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>Закрыть</button>
+      <button class="btn primary" id="face-promote-confirm-apply" type="button">Добавить эталон</button>
     </div>
   </dialog>
   <dialog id="face-session-delete" class="modal" aria-labelledby="face-session-delete-heading" aria-describedby="face-session-delete-text">

@@ -20,6 +20,10 @@
     TRANSFER_MODEL_UNAVAILABLE: 'Для подготовки миниатюр недоступна модель лиц. Проверьте диагностику и повторите проверку файла.',
     ENROLLMENT_BUSY: 'Обработка фотографий уже выполняется. Подождите и повторите проверку; файл и пароль сохранены.',
     TRANSFER_DESTINATION_NOT_EMPTY: 'Импорт запрещён: установка уже содержит данные. Используйте новую пустую установку; существующие данные не изменены.',
+    TRANSFER_FACE_COLLECTION_CLEANUP_REQUIRED: 'Импорт заблокирован: в базе есть данные сбора лиц. См. «Как подготовить пустую установку после пилота». Импорт не удаляет ваши данные.',
+    TRANSFER_STANDARD_FACE_REMEDIATION_REQUIRED: 'В старой карточке больше 15 обычных фотографий. Выберите до 15 фотографий в карточке и повторите экспорт. Камерные эталоны удалять не нужно.',
+    TRANSFER_CAMERA_REFERENCE_REPAIR_REQUIRED: 'Камерный эталон повреждён. Проверьте его в карточке сотрудника, отзовите непригодный эталон и повторите экспорт.',
+    TRANSFER_CAMERA_REFERENCE_LIMIT: 'В файле больше камерных эталонов на сотрудника, чем разрешено на этом компьютере. Импорт отменён без изменений.',
     TRANSFER_DIGEST_MISMATCH: 'Файл изменился после проверки. Проверьте его заново.',
     TRANSFER_REQUEST_CONFLICT: 'Этот запрос уже использован для другого файла. Очистите форму и проверьте файл заново.',
     TRANSFER_TOO_LARGE: 'Файл превышает 64 МиБ или запрос слишком большой. Данные не импортированы.',
@@ -39,7 +43,13 @@
     workplaces: 'Рабочие места', employees: 'Сотрудники', faces: 'Сохранённые образцы лиц', assignments: 'Назначения рабочих мест' };
   let preview = null, requestId = null, busy = false, attempted = false;
   const urls = new Set();
-  const explain = (error) => errors[error.detail] || 'Соединение прервано или ответ не получен. Если импорт уже был отправлен, повторите его без смены файла и пароля: повтор не создаст дубликаты.';
+  const explain = (error) => {
+    const text = errors[error.detail];
+    if (error.detail === 'TRANSFER_CAMERA_REFERENCE_REPAIR_REQUIRED' &&
+        /^[1-9]\d{0,18}$/.test(error.employee_id) && /^[1-9]\d{0,18}$/.test(error.face_id))
+      return `${text} Сотрудник №${error.employee_id}, эталон №${error.face_id}.`;
+    return text || 'Соединение прервано или ответ не получен. Если импорт уже был отправлен, повторите его без смены файла и пароля: повтор не создаст дубликаты.';
+  };
   const passwordValid = (value) => { const size = new TextEncoder().encode(value).length; return size >= 12 && size <= 1024; };
 
   function invalidate() {
@@ -66,8 +76,9 @@
     try {
       const view = await api('/api/setup-transfer/status', { headers: { 'X-Operator-Request': '1' }, cache: 'no-store' });
       controls.disabled = false;
-      message($('transfer-status'), view.restart_required ? 'Для запуска импортированных камер требуется перезапуск приложения.' :
-        view.destination_empty ? 'Установка пуста. Импорт и экспорт доступны.' : 'Экспорт доступен. Импорт заблокирован: в установке уже есть данные.');
+      const status = view.destination_empty ? 'Установка пуста. Импорт и экспорт доступны.'
+        : `Экспорт доступен. ${errors[view.destination_blocker] || errors.TRANSFER_DESTINATION_NOT_EMPTY}`;
+      message($('transfer-status'), view.restart_required ? `Для запуска импортированных камер требуется перезапуск приложения. ${status}` : status);
     } catch (error) {
       controls.disabled = true;
       message($('transfer-status'), explain(error), 'error');
@@ -108,7 +119,7 @@
         headers: { 'Content-Type': 'application/json', 'X-Operator-Request': '1' }, body: JSON.stringify({ password }) });
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        throw { detail: data?.detail };
+        throw { detail: data?.detail, employee_id: data?.employee_id, face_id: data?.face_id };
       }
       if (!response.headers.get('content-type')?.startsWith('application/octet-stream')) throw {};
       const blob = await response.blob();
@@ -135,7 +146,8 @@
       ]);
       list($('transfer-warnings'), result.warnings.map((code) => warnings[code]).filter(Boolean));
       $('transfer-preview').hidden = false;
-      message(output, result.destination_empty ? 'Файл проверен. Сверьте состав и подтвердите импорт.' : errors.TRANSFER_DESTINATION_NOT_EMPTY, result.destination_empty ? '' : 'error');
+      message(output, result.destination_empty ? 'Файл проверен. Сверьте состав и подтвердите импорт.'
+        : errors[result.destination_blocker] || errors.TRANSFER_DESTINATION_NOT_EMPTY, result.destination_empty ? '' : 'error');
       $('transfer-preview-heading').focus();
     });
   });

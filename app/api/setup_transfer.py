@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
 from app.api.operator_security import require_operator_request
-from app.setup_transfer import MAX_BODY_BYTES, MAX_FILE_BYTES, TransferError
+from app.setup_transfer import MAX_BODY_BYTES, MAX_FILE_BYTES, CameraReferenceRepairRequired, TransferError
 
 
 def require_local_transfer(request: Request) -> None:
@@ -103,7 +103,10 @@ class TransferRoute(APIRoute):
                 except (MultiPartException, StarletteHTTPException):
                     raise TransferError("TRANSFER_TOO_LARGE" if exceeded else "TRANSFER_INVALID", 413 if exceeded else 422) from None
             except TransferError as exc:
-                response = JSONResponse({"detail": exc.code}, status_code=exc.status_code)
+                error = {"detail": exc.code}
+                if isinstance(exc, CameraReferenceRepairRequired):
+                    error.update(employee_id=exc.employee_id, face_id=exc.face_id)
+                response = JSONResponse(error, status_code=exc.status_code)
             except Exception:
                 response = JSONResponse({"detail": "TRANSFER_UNAVAILABLE"}, status_code=503)
             finally:

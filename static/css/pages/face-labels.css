@@ -90,6 +90,8 @@
 .face-sample dt { color: var(--md-on-surface-variant); }
 .face-sample dd { margin: 0; }
 .face-sample p { margin: 0; }
+.face-sample [data-promote-sample] { margin-block-start: auto; }
+:is(#face-promote-resume, #face-promote-employee-link):not([hidden]) { margin-block-end: var(--space-3); }
 .face-select-actions {
   display: flex;
   flex-wrap: wrap;

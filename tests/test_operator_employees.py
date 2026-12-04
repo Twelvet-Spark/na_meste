@@ -260,6 +260,19 @@ def test_all_existing_quality_and_ambiguity_guards_apply_to_atomic_creation():
 
 
 @test
+def test_manual_enrollment_requires_80_in_both_native_dimensions():
+    with api() as (client, engine, model, _store, _root):
+        for width, height in ((47, 100), (48, 100), (79, 100), (100, 79)):
+            model.observations = [face(bbox=np.array([0., 0., width, height]))]
+            assert_photo_error(create(client, status=422), 0)
+        assert gallery_revision(engine) == 0
+        model.observations = [face(bbox=np.array([0., 0., 80., 80.]))]
+        original = create(client)
+        assert original["faces_count"] == 1 and original["camera_faces"] == []
+        assert original["gallery_revision"] == 1
+
+
+@test
 def test_other_active_identity_conflict_is_atomic_and_inactive_identity_is_not_a_match():
     with api() as (client, engine, _model, _store, _root):
         first = create(client)

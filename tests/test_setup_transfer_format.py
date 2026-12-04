@@ -61,6 +61,22 @@ def document():
     }
 
 
+def current_document():
+    data = document()
+    data.update(transfer_version=8, operator_schema_version=9, attendance_schema_version=4,
+                camera_groups=[], recording_intervals=[])
+    for key in ("archives", "calibrations", "scenes"):
+        del data[key]
+    del data["profiles"][0]["zone"]
+    data["profiles"][0].update(group_id=None, continuous_recording=False, hidden=False)
+    return data
+
+
+def camera_origin(index=1):
+    return {"origin_key": f"00000000-0000-4000-8000-{index:012x}",
+            "camera_name": "Историческое имя камеры", "created_at": "2026-12-03T10:00:00+00:00"}
+
+
 def v3_document():
     """The previous contract: profiles without time tracking."""
     data = document()
@@ -382,6 +398,56 @@ def v7_rejects_invalid_schedule_group_links_and_retired_fields():
         invalid = copy.deepcopy(data)
         mutation(invalid)
         refuses(invalid, "TRANSFER_INVALID")
+
+
+@test
+def v8_limits_standard_and_camera_faces_separately_per_employee():
+    data = current_document()
+    sample = data["faces"][0]
+    data["faces"] = [
+        {**sample, "id": i} for i in range(1, 16)
+    ] + [
+        {**sample, "id": 15 + i, "camera_origin": camera_origin(i)} for i in range(1, 6)
+    ]
+    restored = parse(data)
+    assert sum(face.camera_origin is None for face in restored.faces) == 15
+    assert sum(face.camera_origin is not None for face in restored.faces) == 5
+    for extra in ({}, {"camera_origin": camera_origin(6)}):
+        data["faces"].append({**sample, "id": 21, **extra})
+        refuses(data, "TRANSFER_INVALID")
+        data["faces"].pop()
+    data["employees"].append({**data["employees"][0], "id": 99, "external_id": None})
+    data["faces"].append({**sample, "id": 21, "employee_id": 99, "camera_origin": camera_origin(6)})
+    assert parse(data).faces[-1].camera_origin.origin_key == camera_origin(6)["origin_key"]
+
+
+@test
+def v8_rejects_nonportable_or_duplicate_camera_origins_and_requires_provenance():
+    data = current_document()
+    data["faces"][0]["camera_origin"] = camera_origin()
+    for field in ("face_id", "employee_id", "camera_id", "source_sample_id", "source_track_id",
+                  "pilot_id", "session_id", "crop_sha256", "material_key"):
+        modified = copy.deepcopy(data)
+        modified["faces"][0]["camera_origin"][field] = "local"
+        refuses(modified, "TRANSFER_INVALID")
+    for field, value in (("origin_key", "not-a-uuid"), ("camera_name", "X" * 101),
+                         ("created_at", "2026-12-03T10:00:00")):
+        modified = copy.deepcopy(data)
+        modified["faces"][0]["camera_origin"][field] = value
+        refuses(modified, "TRANSFER_INVALID")
+    modified = copy.deepcopy(data)
+    modified["employees"].append({**modified["employees"][0], "id": 99, "external_id": None})
+    modified["faces"].append({**modified["faces"][0], "id": 13, "employee_id": 99})
+    refuses(modified, "TRANSFER_INVALID")
+    modified = copy.deepcopy(data)
+    modified["faces"][0].update(face_model_id=None, alignment_id=None)
+    refuses(modified, "TRANSFER_INVALID")
+    for mismatched in ({"face_model_id": "2" * 64}, {"alignment_id": "other-alignment"}):
+        modified = copy.deepcopy(data)
+        modified["faces"][0].update(mismatched)
+        refuses(modified, "TRANSFER_MODEL_MISMATCH")
+    data["transfer_version"] = 7
+    refuses(data, "TRANSFER_INVALID")  # v7 cannot silently discard a camera origin.
 
 
 if __name__ == "__main__":

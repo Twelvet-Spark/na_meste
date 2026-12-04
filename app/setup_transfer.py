@@ -21,16 +21,25 @@ ID = Annotated[int, Field(strict=True, ge=1, le=2**53-1)]
 Port = Annotated[int, Field(strict=True, ge=1, le=65535)]
 FaceModelID = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 ALIGNMENT_ID = "arcface-5pt-112-v1"
-TRANSFER_VERSION = 7
-# Logical v7 projection; the installation schema can add storage-only metadata.
+TRANSFER_VERSION = 8
+# Logical projection shared by v7 and v8; not the installation schema version.
 TRANSFER_OPERATOR_SCHEMA_VERSION = 9
 MAX_RECORDING_INTERVALS = 100000
+MAX_STANDARD_FACES_PER_EMPLOYEE = 15
+MAX_CAMERA_FACES_PER_EMPLOYEE = 5
 
 
 class TransferError(Exception):
     def __init__(self, code: str, status_code: int = 422):
         self.code, self.status_code = code, status_code
         super().__init__(code)
+
+
+class CameraReferenceRepairRequired(TransferError):
+    def __init__(self, employee_id: int, face_id: int):
+        super().__init__("TRANSFER_CAMERA_REFERENCE_REPAIR_REQUIRED", 409)
+        self.employee_id = str(employee_id)
+        self.face_id = str(face_id)
 
 
 class Record(BaseModel):
@@ -130,6 +139,22 @@ class FaceRecord(LegacyFaceRecord):
     def provenance(self):
         if (self.face_model_id is None) != (self.alignment_id is None):
             raise ValueError("incomplete provenance")
+        return self
+
+
+class CameraOriginRecord(DatedRecord):
+    origin_key: str = Field(min_length=36, max_length=36,
+                            pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+    camera_name: str | None = Field(min_length=1, max_length=100)
+
+
+class FaceRecordV8(FaceRecord):
+    camera_origin: CameraOriginRecord | None = None
+
+    @model_validator(mode="after")
+    def camera_provenance(self):
+        if self.camera_origin is not None and self.face_model_id is None:
+            raise ValueError("camera reference requires model provenance")
         return self
 
 
@@ -300,8 +325,7 @@ class SetupDocumentV6(SetupDocumentV5):
     operator_schema_version: Literal[8]
 
 
-class SetupDocument(_SetupRecords):
-    transfer_version: Literal[7]
+class _ScheduledSetupRecords(_SetupRecords):
     attendance_schema_version: Literal[4]
     operator_schema_version: Literal[9]
     face_model_id: FaceModelID
@@ -327,8 +351,35 @@ class SetupDocument(_SetupRecords):
         return self
 
 
-TransferDocument = (SetupDocument | SetupDocumentV6 | SetupDocumentV5 | SetupDocumentV4 | SetupDocumentV3
-                    | SetupDocumentV2 | LegacySetupDocument)
+class SetupDocumentV7(_ScheduledSetupRecords):
+    transfer_version: Literal[7]
+
+
+class SetupDocument(_ScheduledSetupRecords):
+    transfer_version: Literal[8]
+    faces: list[FaceRecordV8] = Field(max_length=150000, repr=False)
+
+    @model_validator(mode="after")
+    def face_origin_limits(self):
+        standard_counts, camera_counts, origin_keys = {}, {}, set()
+        for face in self.faces:
+            origin = face.camera_origin
+            if origin is None:
+                counts, maximum = standard_counts, MAX_STANDARD_FACES_PER_EMPLOYEE
+            else:
+                if origin.origin_key in origin_keys:
+                    raise ValueError("duplicate camera origin")
+                origin_keys.add(origin.origin_key)
+                counts, maximum = camera_counts, MAX_CAMERA_FACES_PER_EMPLOYEE
+            count = counts.get(face.employee_id, 0) + 1
+            if count > maximum:
+                raise ValueError("too many faces from one enrollment path")
+            counts[face.employee_id] = count
+        return self
+
+
+TransferDocument = (SetupDocument | SetupDocumentV7 | SetupDocumentV6 | SetupDocumentV5 | SetupDocumentV4
+                    | SetupDocumentV3 | SetupDocumentV2 | LegacySetupDocument)
 
 
 def decode_binary(value: str) -> bytes:
@@ -415,13 +466,15 @@ def validate_document(payload: bytes, *, expected_face_model_id: str | None = No
             raise TransferError("TRANSFER_INVALID")
         version = raw.get("transfer_version")
         schemas = {1: (3, 1), 2: (4, 1), 3: (5, 2), 4: (6, 3), 5: (7, 3),
-                   6: (8, 3), 7: (TRANSFER_OPERATOR_SCHEMA_VERSION, 4)}.get(version) if type(version) is int else None
+                   6: (8, 3), 7: (TRANSFER_OPERATOR_SCHEMA_VERSION, 4),
+                   8: (TRANSFER_OPERATOR_SCHEMA_VERSION, 4)}.get(version) if type(version) is int else None
         if schemas is None or any(type(raw.get(k)) is not type(v) or raw.get(k) != v for k, v in (
             ("operator_schema_version", schemas[0]), ("attendance_schema_version", schemas[1]),
             ("embedding_encoding", "float32-le-512"))):
             raise TransferError("TRANSFER_INCOMPATIBLE")
         model = {1: LegacySetupDocument, 2: SetupDocumentV2, 3: SetupDocumentV3,
-                 4: SetupDocumentV4, 5: SetupDocumentV5, 6: SetupDocumentV6, 7: SetupDocument}[version]
+                 4: SetupDocumentV4, 5: SetupDocumentV5, 6: SetupDocumentV6,
+                 7: SetupDocumentV7, 8: SetupDocument}[version]
         result = model.model_validate(raw)
         if version >= 2 and expected_face_model_id is not None:
             if result.face_model_id != expected_face_model_id or any(

@@ -21,14 +21,14 @@
     </div>
     <div id="profile-loading" role="status"><span class="skeleton" aria-hidden="true"></span><span class="sr-only">Загрузка карточки…</span></div>
     <nav class="profile-sections" aria-label="Разделы карточки">
-      <a href="#data">Данные</a><a href="#photos">Фотографии</a><a href="#work">Рабочее время</a>
+      <a href="#data">Данные</a><a href="#photos">Обычные фотографии</a><a href="#camera-references">Эталоны с камер</a><a href="#work">Рабочее время</a>
     </nav>
     <div id="profile-load-error" class="request-notice" hidden>
       <p id="profile-load-message" role="alert"></p>
       <button id="profile-retry" type="button" class="btn">Повторить загрузку</button>
     </div>
     <div id="revision-conflict" class="request-notice" hidden>
-      <p role="alert">Карточка изменилась в другом окне. Загрузите текущую версию: ваши поля, выбранные файлы и удаления из набора останутся в черновике. Проверьте его и повторите сохранение.</p>
+      <p role="alert">Карточка изменилась в другом окне. Загрузите текущую версию: поля, которые вы изменили, выбранные файлы и удаления из набора останутся в черновике. Проверьте его и повторите действие.</p>
       <button id="reload-conflict" type="button" class="btn">Загрузить версию и применить мой черновик</button>
     </div>
     <div class="employee-profile-layout">
@@ -58,7 +58,7 @@
       </section>
       <section id="photos" class="panel" aria-labelledby="photos-title">
         <div class="panel-head">
-          <h2 id="photos-title">Фотографии</h2>
+          <h2 id="photos-title">Обычные фотографии</h2>
           <span class="hint">
             <button type="button" class="btn icon" aria-label="Требования к фото" aria-describedby="profile-photo-help">?</button>
             <span id="profile-photo-help" class="hint-text" role="tooltip">1–15 фото с одним лицом. JPEG/PNG, до 15 МиБ и 20 мегапикселей на файл. Оригиналы не сохраняются.</span>
@@ -81,6 +81,16 @@
           </div>
         </fieldset>
       </section>
+      <section id="camera-references" class="panel" aria-labelledby="camera-references-title" hidden>
+        <div class="panel-head"><h2 id="camera-references-title" tabindex="-1">Эталоны с камер</h2></div>
+        <p class="muted small">Эти фото используются в распознавании, но не входят в набор обычных фотографий.</p>
+        <p id="camera-references-count" class="photo-count" aria-live="polite"></p>
+        <div id="camera-references-grid" class="faces-grid"></div>
+        <p id="camera-references-status" class="form-status" role="status"></p>
+        <button id="camera-remove-resume" class="btn" type="button" hidden>Повторить запрос на удаление эталона</button>
+        <p id="camera-publication-status" class="form-status" role="status"></p>
+        <button id="camera-publication-retry" class="btn" type="button" hidden>Обновить распознавание</button>
+      </section>
     </div>
 
     <section id="work" class="panel" aria-labelledby="work-title" aria-busy="true">
@@ -95,6 +105,15 @@
     </section>
     </div>
   </div>
+  <dialog id="camera-remove-confirm" class="modal" aria-labelledby="camera-remove-heading" aria-describedby="camera-remove-text">
+    <h2 id="camera-remove-heading">Удалить эталон с камеры?</h2>
+    <p id="camera-remove-text"></p>
+    <p id="camera-remove-status" class="form-status" role="status"></p>
+    <div class="modal-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>Закрыть</button>
+      <button class="btn danger" id="camera-remove-apply" type="button">Удалить эталон</button>
+    </div>
+  </dialog>
   <dialog id="workplace-dialog" class="modal" aria-labelledby="workplace-title">
     <h2 id="workplace-title">Новое рабочее место</h2>
     <form id="workplace-form">
@@ -112,5 +131,5 @@
   <script>window.EMPLOYEE_ID = {{ employee_id }};</script>
   <script src="/static/js/work_time.js"></script>
   <script src="/static/js/employee_form.js"></script>
-  <script src="/static/js/employee.js"></script>
+  <script type="module" src="/static/js/employee.js"></script>
 {% endblock %}

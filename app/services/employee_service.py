@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, UnidentifiedImageError
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
-from sqlalchemy import func, update
+from sqlalchemy import case, func, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -102,6 +102,10 @@ class FaceOut(BaseModel):
     thumbnail_url: str
 
 
+class CameraFaceOut(FaceOut):
+    owner_token: str
+
+
 class EmployeeOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -111,12 +115,16 @@ class EmployeeOut(BaseModel):
     external_id: str | None
     active: bool
     revision: int
+    gallery_revision: int = 0
     created_at: datetime
     updated_at: datetime
     faces_count: int = 0
     usable_faces_count: int = 0
     face_model_id: str | None = None
     faces: list[FaceOut] = Field(default_factory=list)
+    camera_faces: list[CameraFaceOut] = Field(default_factory=list)
+    camera_faces_count: int = 0
+    camera_faces_limit: int = Field(default_factory=lambda: settings.face_collection_camera_reference_limit)
     thumbnail_url: str | None = None
     workplaces: list[WorkplaceOut] = Field(default_factory=list)
     needs_name_completion: bool = False
@@ -161,26 +169,40 @@ def list_employees(db):
     return db.query(Employee).order_by(Employee.name).all()
 
 
-def employee_out(db, employee, *, model_id: str | None = None):
+def employee_out(db, employee, *, model_id: str | None = None, camera_faces_limit: int | None = None):
     data = EmployeeOut.model_validate(employee)
-    samples = db.query(EmployeeFace.id, EmployeeFace.created_at, EmployeeFace.embedding,
+    samples = db.query(EmployeeFace.id, EmployeeFace.created_at,
+                       case((FaceCollectionOrigin.face_id.is_(None), EmployeeFace.embedding)).label("embedding"),
                        (func.length(EmployeeFace.thumbnail) > 0).label("has_thumbnail"),
-                       FaceModelMetadata.model_id, FaceModelMetadata.alignment_id).outerjoin(
+                       FaceModelMetadata.model_id, FaceModelMetadata.alignment_id,
+                       FaceCollectionOrigin.origin_key).outerjoin(
         FaceModelMetadata, FaceModelMetadata.face_id == EmployeeFace.id,
+    ).outerjoin(
+        FaceCollectionOrigin, FaceCollectionOrigin.face_id == EmployeeFace.id,
     ).filter(EmployeeFace.employee_id == employee.id).order_by(EmployeeFace.id).all()
-    data.faces = [FaceOut(id=row.id, created_at=row.created_at,
-                          thumbnail_url=f"/api/employees/{employee.id}/faces/{row.id}/thumbnail") for row in samples]
-    data.thumbnail_url = next((face.thumbnail_url for face, row in zip(data.faces, samples) if row.has_thumbnail), None)
-    data.faces_count = len(samples)
+    for row in samples:
+        url = f"/api/employees/{employee.id}/faces/{row.id}/thumbnail"
+        if row.origin_key is None:
+            if (model_id is not None and row.model_id == model_id and row.alignment_id == ALIGNMENT_ID
+                    and stored_embedding(row.embedding) is not None):
+                data.usable_faces_count += 1
+            data.faces.append(FaceOut(id=row.id, created_at=row.created_at, thumbnail_url=url))
+            if data.thumbnail_url is None and row.has_thumbnail:
+                data.thumbnail_url = url
+        else:
+            data.camera_faces.append(CameraFaceOut(id=row.id, created_at=row.created_at, thumbnail_url=url,
+                                                  owner_token=row.origin_key))
+    data.faces_count = len(data.faces)
+    data.camera_faces_count = len(data.camera_faces)
+    if camera_faces_limit is not None:
+        data.camera_faces_limit = camera_faces_limit
+    data.gallery_revision = gallery_revision(db)
     data.face_model_id = model_id
-    data.usable_faces_count = sum(
-        model_id is not None and row.model_id == model_id and row.alignment_id == ALIGNMENT_ID
-        and stored_embedding(row.embedding) is not None for row in samples)
     data.workplaces = [WorkplaceOut.model_validate(row) for row in db.query(Workplace).join(
         EmployeeWorkplace, Workplace.id == EmployeeWorkplace.workplace_id).filter(
             EmployeeWorkplace.employee_id == employee.id).order_by(Workplace.name, Workplace.id)]
     data.needs_name_completion = not (employee.first_name and employee.last_name)
-    data.needs_photo_remediation = not 1 <= len(samples) <= 15 or data.usable_faces_count != len(samples)
+    data.needs_photo_remediation = not 1 <= data.faces_count <= 15 or data.usable_faces_count != data.faces_count
     return data.model_dump(mode="json")
 
 
@@ -254,27 +276,42 @@ def committed_request(db, request_id, digest, *, operation):
     return row.result if row is not None else None
 
 
+def gallery_revision(db):
+    return db.query(AttendanceRuntime.gallery_revision).filter_by(id=1).scalar()
+
+
+def refresh_gallery(db, store):
+    if store is not None:
+        db.rollback()
+        store.refresh(db)
+
+
 def advance_gallery(db):
     db.execute(update(AttendanceRuntime).where(AttendanceRuntime.id == 1).values(
         gallery_revision=AttendanceRuntime.gallery_revision + 1))
 
 
-def check_prepared_faces(db, employee_id, prepared_faces, model_id):
+def prepared_face_errors(db, employee_id, prepared_faces, model_id):
+    if not prepared_faces:
+        return []
     gallery = EmbeddingStore(model_id)
     gallery.refresh(db)
     errors = []
     for index, sample in enumerate(prepared_faces):
-        if (sample.model_id != model_id or sample.alignment_id != ALIGNMENT_ID
-                or stored_embedding(sample.embedding) is None):
+        vector = stored_embedding(sample.embedding)
+        if sample.model_id != model_id or sample.alignment_id != ALIGNMENT_ID or vector is None:
             errors.append({"index": index, "filename": sample.filename,
                            "error": "Несовместимый или некорректный образец лица"})
             continue
-        match = gallery.match(np.frombuffer(sample.embedding, dtype=np.float32),
-                              exclude_employee_id=employee_id)
+        match = gallery.match(vector, exclude_employee_id=employee_id)
         if match.employee_id is not None and match.score >= .60 and match.margin >= .10:
             errors.append({"index": index, "filename": sample.filename,
                            "error": "Лицо совпадает с другим активным сотрудником"})
-    if errors:
+    return errors
+
+
+def check_prepared_faces(db, employee_id, prepared_faces, model_id):
+    if errors := prepared_face_errors(db, employee_id, prepared_faces, model_id):
         raise photo_failure(errors)
 
 
@@ -290,7 +327,7 @@ def insert_prepared_faces(db, employee_id, prepared_faces):
 
 
 def create_employee_with_faces(db: Session, data: EmployeeCreate, prepared_faces, payload_sha256,
-                               *, model_id: str) -> Employee:
+                               *, model_id: str, camera_faces_limit: int | None = None) -> Employee:
     bind = db.get_bind().engine
     db.rollback()
     try:
@@ -313,7 +350,8 @@ def create_employee_with_faces(db: Session, data: EmployeeCreate, prepared_faces
             writer.flush()
             writer.add(OperatorRequest(id=str(data.request_id), operation="employee.create",
                                        payload_sha256=payload_sha256,
-                                       result=employee_out(writer, employee, model_id=model_id)))
+                                       result=employee_out(writer, employee, model_id=model_id,
+                                                           camera_faces_limit=camera_faces_limit)))
         db.expire_all()
         return employee
     except SQLAlchemyError as exc:
@@ -328,7 +366,9 @@ def replace_employee_faces(db: Session, employee_id, expected_revision, keep_fac
         with immediate_session(bind, publish=True) as writer:
             current = writer.get(Employee, employee_id)
             _check_revision(current, expected_revision)
-            owned = {row[0] for row in writer.query(EmployeeFace.id).filter_by(employee_id=employee_id)}
+            owned = {row[0] for row in writer.query(EmployeeFace.id).outerjoin(
+                FaceCollectionOrigin, FaceCollectionOrigin.face_id == EmployeeFace.id,
+            ).filter(EmployeeFace.employee_id == employee_id, FaceCollectionOrigin.face_id.is_(None))}
             if (len(keep_face_ids) != len(set(keep_face_ids)) or not set(keep_face_ids) <= owned
                     or not 1 <= len(keep_face_ids) + len(prepared_faces) <= 15):
                 raise HTTPException(422, "Итоговый набор должен содержать 1–15 собственных фотографий без повторов")

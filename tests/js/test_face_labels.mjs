@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cameraChoices, createLabelAttempt, createSessionAttempt, createSessionReads, groupQuery, labelChangeCount, labelShortcut } from '../../static/js/face_label_state.mjs';
+import {
+  canPromoteSample, createPromotionAttempt, createCameraRemovalAttempt, submitCameraMutation,
+  applyCameraRemovalReceipt, updateCameraPublication,
+} from '../../static/js/camera_reference_state.mjs';
 
 const snapshot = (incarnation, revision) => ({ id: 7, name: 'Вход', enabled: true, incarnation,
   attendance: { source_revision: revision }, profile: { ai_enabled: true } });
@@ -109,4 +113,85 @@ test('hotkeys only choose a decision while the group workspace owns focus, not i
   assert.equal(shortcut({ ctrlKey: true }), null);
   assert.equal(shortcut({ repeat: true }), null);
   assert.equal(shortcut({ key: 'Enter' }), null);
+});
+
+test('promotion is offered only for an unpromoted employee label from a reference session', () => {
+  const sample = { id: 'face-a', decision: 'EMPLOYEE', labeled_employee_id: '32', promoted: false };
+  assert.equal(canPromoteSample('REFERENCE', sample), true);
+  assert.equal(canPromoteSample('EVALUATION', sample), false);
+  assert.equal(canPromoteSample('REFERENCE', { ...sample, promoted: true }), false);
+  assert.equal(canPromoteSample('REFERENCE', { ...sample, decision: 'UNLABELED', labeled_employee_id: null }), false);
+});
+
+test('promotion retries freeze both viewed revisions without sending the labeled identity', async () => {
+  const sample = { id: 'f-96', label_revision: 4, labeled_employee_id: '32' };
+  const employee = { id: 32, revision: 9 };
+  const attempt = createPromotionAttempt(sample, employee, 'promote-request');
+  const sends = [];
+  async function api(url, options) {
+    sends.push([url, options.method, JSON.parse(options.body)]);
+    if (sends.length === 1) throw new Error('Response lost after commit');
+    return { committed: true, published: true };
+  }
+  assert.equal((await submitCameraMutation(api, attempt)).retry, true);
+  sample.label_revision++;
+  employee.revision++;
+  assert.equal((await submitCameraMutation(api, attempt)).retry, false);
+  const expected = ['/api/face-collection/samples/f-96/promote', 'POST', {
+    request_id: 'promote-request', expected_label_revision: 4, expected_employee_revision: 9,
+  }];
+  assert.deepEqual(sends, [expected, expected]);
+});
+
+test('an imported reference can be removed by its owner token; publication retry differs from a revision conflict', async () => {
+  const attempt = createCameraRemovalAttempt({ id: 32, revision: 14 }, { id: 5, owner_token: 'origin-5' }, 'remove-request');
+  const sends = [];
+  async function api(url, options) {
+    sends.push([url, options.method, JSON.parse(options.body)]);
+    if (sends.length === 1) return { committed: true, published: false };
+    return { committed: true, published: true };
+  }
+  assert.equal((await submitCameraMutation(api, attempt)).retry, true);
+  assert.equal((await submitCameraMutation(api, attempt)).retry, false);
+  const expected = ['/api/employees/32/camera-faces/5', 'DELETE', {
+    request_id: 'remove-request', expected_employee_revision: 14, owner_token: 'origin-5',
+  }];
+  assert.deepEqual(sends, [expected, expected]);
+  const conflict = Object.assign(new Error('Changed'), { status: 409, detail: { code: 'EMPLOYEE_REVISION_CONFLICT' } });
+  const rejection = await submitCameraMutation(async () => { throw conflict; }, attempt);
+  assert.deepEqual(rejection, { retry: false, error: conflict });
+});
+
+test('durable revocation advances only its camera gallery and supplies the next delete revision', () => {
+  const faces = [{ id: 1 }];
+  const remaining = { id: 6, owner_token: 'other' };
+  const employee = {
+    id: 32, active: false, revision: 14, gallery_revision: 20, faces, camera_faces_count: 2,
+    camera_faces: [{ id: 5, owner_token: 'origin-5' }, remaining],
+  };
+  const result = {
+    committed: true, published: false, employee_id: 32, face_id: 5, owner_token: 'origin-5',
+    employee_revision: 15, gallery_revision: 23,
+  };
+  const updated = applyCameraRemovalReceipt(employee, result);
+  assert.deepEqual(updated.camera_faces, [remaining]);
+  assert.equal(updated.camera_faces_count, 1);
+  assert.equal(updated.faces, faces);
+  assert.equal(updated.active, false);
+  assert.equal(JSON.parse(createCameraRemovalAttempt(updated, remaining, 'next').body).expected_employee_revision, 15);
+  assert.equal(applyCameraRemovalReceipt(updated, result), updated);
+  const changedElsewhere = { ...employee, revision: 16 };
+  assert.equal(applyCameraRemovalReceipt(changedElsewhere, result), changedElsewhere);
+  const transferredOwner = { ...employee, camera_faces: [{ id: 5, owner_token: 'new-origin' }, remaining] };
+  assert.equal(applyCameraRemovalReceipt(transferredOwner, result), transferredOwner);
+});
+
+test('another revocation can supersede a pending publication without resubmitting the old mutation', () => {
+  const first = createCameraRemovalAttempt({ id: 32, revision: 14 }, { id: 5, owner_token: 'origin-5' }, 'first');
+  const next = createCameraRemovalAttempt({ id: 32, revision: 15 }, { id: 6, owner_token: 'origin-6' }, 'next');
+  let pending = updateCameraPublication(null, first, { published: false, gallery_revision: 23 });
+  pending = updateCameraPublication(pending, next, { published: false, gallery_revision: 24 });
+  assert.equal(JSON.parse(pending.attempt.body).request_id, 'next');
+  assert.equal(updateCameraPublication(pending, first, { published: true, gallery_revision: 23 }), pending);
+  assert.equal(updateCameraPublication(pending, next, { published: true, gallery_revision: 24 }), null);
 });

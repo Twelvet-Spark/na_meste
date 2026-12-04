@@ -1,4 +1,5 @@
 import { cameraChoices, createLabelAttempt, createSessionAttempt, createSessionReads, groupQuery, labelChangeCount, labelShortcut } from './face_label_state.mjs';
+import { canPromoteSample, createPromotionAttempt, submitCameraMutation } from './camera_reference_state.mjs';
 
 const ui = window.OperatorUI;
 const $ = (id) => document.getElementById(`face-${id}`);
@@ -32,6 +33,9 @@ const employeeSelect = $('employee');
 const decision = $('decision');
 const confirm = $('label-confirm');
 const confirmApply = $('label-confirm-apply');
+const promoteConfirm = $('promote-confirm');
+const promoteApply = $('promote-confirm-apply');
+const promoteResume = $('promote-resume');
 const deleteDialog = $('session-delete');
 const deleteApply = $('session-delete-apply');
 
@@ -41,11 +45,13 @@ let groups = new Map(), nextCursor, groupRead, queueFailedAt, reopenOnRetry, sam
 let currentGroup, samples = [], available = new Set(), imageFailed = new Set();
 let activeEmployees = new Map(), employeeBusy = false, employeesReady = false;
 let pendingLabel, saveBusy = false, retryingLabel = false;
+let promotion, promoteBusy = false;
 const sessionReads = createSessionReads();
 const stopping = new Set();
 const cameraSelection = ui.selection(cameraList);
 const sampleSelection = ui.selection(samplesList);
 const labelDialog = ui.dialog(confirm, $('label-save'), { isBusy: () => saveBusy });
+const promoteDialog = ui.dialog(promoteConfirm, null, { isBusy: () => promoteBusy });
 const removalDialog = ui.dialog(deleteDialog, null, { isBusy: () => deleteBusy });
 
 function node(tag, text, className) {
@@ -465,7 +471,7 @@ async function openGroup(group, { focus = true } = {}) {
   $('group-heading').textContent = groupTitle(group);
   $('group-note').textContent = group.role === 'EVALUATION'
     ? 'Проверочный сеанс: подсказки модели не показываются.'
-    : 'Подсказка модели не является меткой. Выберите только те лица, к которым относится решение.';
+    : 'Подсказка модели не является меткой. Выберите только те лица, к которым относится решение. Эталон можно подтвердить отдельно после сохранения метки сотрудника.';
   $('label-form').hidden = true;
   decision.value = '';
   employeeSelect.value = '';
@@ -511,6 +517,14 @@ function sampleItem(sample, number, signal) {
     image.src = source;
   });
   retry.hidden = true;
+  let promote;
+  if (canPromoteSample(currentGroup.role, sample)) {
+    promote = button('Подтвердить эталон', () => reviewPromotion(sample, number, promote));
+    promote.dataset.promoteSample = sample.id;
+    promote.setAttribute('aria-label', `Подтвердить эталон: образец ${number}`);
+    promote.hidden = true;
+    promote.disabled = Boolean(promotion?.retryable);
+  }
   image.addEventListener('load', () => {
     if (signal.aborted) return;
     imageFailed.delete(sample.id);
@@ -520,6 +534,7 @@ function sampleItem(sample, number, signal) {
       available.add(sample.id);
       input.disabled = false;
     }
+    if (promote) promote.hidden = false;
     if (document.activeElement === retry) (input.disabled ? $('group-heading') : input).focus();
     retry.hidden = true;
     retry.removeAttribute('aria-disabled');
@@ -535,8 +550,9 @@ function sampleItem(sample, number, signal) {
     input.checked = false;
     retry.hidden = false;
     retry.removeAttribute('aria-disabled');
-    if (document.activeElement === input) retry.focus();
+    if (document.activeElement === input || document.activeElement === promote) retry.focus();
     input.disabled = true;
+    if (promote) promote.hidden = true;
     updateSelection();
   });
   const facts = node('dl', null, 'small');
@@ -552,7 +568,8 @@ function sampleItem(sample, number, signal) {
   if (currentGroup.role === 'REFERENCE' && sample.candidate_name) fact('Подсказка', sample.candidate_name);
   imageBox.append(image, imageStatus);
   item.append(imageBox, retry, label, facts);
-  if (sample.promoted) item.append(node('p', 'Эталон опубликован. Метка защищена от изменения.', 'small muted'));
+  if (sample.promoted) item.append(node('p', 'Эталон добавлен. Метка защищена от изменения.', 'small muted'));
+  if (promote) item.append(promote);
   image.src = source;
   return item;
 }
@@ -610,7 +627,7 @@ function reviewLabel(event) {
   const chosen = payload.decision === 'EMPLOYEE' ? `Сотрудник: ${employeeSelect.selectedOptions[0].textContent}`
     : decisionName[payload.decision];
   const changes = labelChangeCount(samples, payload);
-  $('label-confirm-text').textContent = `Решение: ${chosen}. Выбрано образцов: ${payload.samples.length}. Будет изменено: ${changes}.`;
+  $('label-confirm-text').textContent = `Решение: ${chosen}. Выбрано образцов: ${payload.samples.length}. Будет изменено: ${changes}. Сохраняются только метки.`;
   ui.message($('label-confirm-status'), '');
   labelDialog.open();
 }
@@ -653,6 +670,102 @@ async function applyLabel() {
   }
 }
 
+function syncPromotionActions() {
+  promoteResume.hidden = !promotion?.retryable;
+  for (const action of samplesList.querySelectorAll('[data-promote-sample]')) action.disabled = Boolean(promotion?.retryable);
+}
+
+function reviewPromotion(sample, number, opener) {
+  if (promotion?.retryable) return;
+  promotion = { sample, number, groupId: currentGroup.id };
+  $('promote-employee-link').hidden = true;
+  ui.message($('promote-feedback'), '');
+  promoteDialog.open(opener);
+  void loadPromotionEmployee(promotion);
+}
+
+async function loadPromotionEmployee(review) {
+  const read = review.read = new AbortController();
+  promoteApply.disabled = true;
+  promoteApply.textContent = 'Добавить эталон';
+  $('promote-confirm-text').textContent = `Образец ${review.number}. Для добавления используется уже сохранённая метка.`;
+  ui.message($('promote-confirm-status'), 'Проверяем карточку сотрудника…');
+  try {
+    const employee = await ui.api(`/api/employees/${pathId(review.sample.labeled_employee_id)}`, { signal: read.signal });
+    if (read.signal.aborted || promotion !== review || !promoteConfirm.open) return;
+    if (!employee.active) {
+      await finishPromotion(review, 'Сотрудник больше не участвует в распознавании. Эталон не добавлен.', 'error');
+      return;
+    }
+    review.employee = employee;
+    $('promote-confirm-text').textContent = `Образец ${review.number} · ${employee.name}. Добавить это фото для будущего распознавания? Метка уже сохранена.`;
+    ui.message($('promote-confirm-status'), '');
+    promoteApply.disabled = false;
+  } catch (error) {
+    if (read.signal.aborted || promotion !== review || !promoteConfirm.open) return;
+    if (error.status === 404) {
+      await finishPromotion(review, 'Сотрудник больше недоступен. Эталон не добавлен.', 'error');
+    } else {
+      showError($('promote-confirm-status'), 'Карточка сотрудника не загружена.', error);
+      promoteApply.textContent = 'Повторить загрузку';
+      promoteApply.disabled = false;
+    }
+  }
+}
+
+async function finishPromotion(review, text, tone, { reload = true, link = false } = {}) {
+  promotion = null;
+  syncPromotionActions();
+  promoteDialog.close();
+  ui.message($('promote-feedback'), text, tone);
+  if (link) {
+    const employeeLink = $('promote-employee-link');
+    employeeLink.href = `/employees/${pathId(review.sample.labeled_employee_id)}#camera-references`;
+    employeeLink.hidden = false;
+  }
+  if (reload) await refreshGroups({ reopen: review.groupId, focus: true });
+}
+
+async function applyPromotion() {
+  const review = promotion;
+  if (!review || promoteBusy) return;
+  if (!review.employee) return loadPromotionEmployee(review);
+  review.attempt ||= createPromotionAttempt(review.sample, review.employee, ui.newRequestId());
+  promoteBusy = true;
+  ui.setBusy(promoteConfirm, true);
+  ui.message($('promote-confirm-status'), review.retryable ? 'Повторяем тот же запрос…' : 'Добавляем эталон…');
+  let outcome;
+  try {
+    outcome = await submitCameraMutation(ui.api, review.attempt);
+    if (outcome.retry) {
+      review.retryable = true;
+      const text = outcome.result || review.committed
+        ? 'Эталон сохранён, но обновление распознавания не подтверждено. Повторите тот же запрос.'
+        : `Добавление не подтверждено. Повторите тот же запрос. ${errorMessage(outcome.error)}`;
+      ui.message($('promote-confirm-status'), text, 'error');
+      ui.message($('promote-feedback'), text, 'error');
+      promoteApply.textContent = 'Повторить запрос';
+      syncPromotionActions();
+      if (outcome.result && !review.committed) {
+        review.committed = true;
+        await refreshGroups({ reopen: review.groupId });
+      }
+    }
+  } finally {
+    promoteBusy = false;
+    ui.setBusy(promoteConfirm, false);
+  }
+  if (outcome.retry) return;
+  if (outcome.error) {
+    const error = outcome.error;
+    const reload = [404, 409, 410].includes(error.status);
+    const link = error.detail?.code === 'CAMERA_REFERENCE_LIMIT';
+    await finishPromotion(review, `Эталон не добавлен этим запросом; разметка не менялась. ${errorMessage(error)}`, 'error', { reload, link });
+  } else {
+    await finishPromotion(review, 'Эталон добавлен. Обычные фотографии и сохранённые часы не изменены.', 'ok');
+  }
+}
+
 $('sessions-refresh').addEventListener('click', () => loadSessions());
 $('sessions-more').addEventListener('click', () => { completedExpanded = !completedExpanded; renderSessions(); });
 $('cameras-refresh').addEventListener('click', loadCameras);
@@ -685,6 +798,16 @@ employeeSelect.addEventListener('change', updateSelection);
 $('employee-retry').addEventListener('click', loadEmployees);
 $('label-form').addEventListener('submit', reviewLabel);
 confirmApply.addEventListener('click', applyLabel);
+promoteApply.addEventListener('click', applyPromotion);
+promoteResume.addEventListener('click', () => promoteDialog.open(promoteResume));
+promoteConfirm.addEventListener('close', () => {
+  if (promoteConfirm.open) return;
+  if (promotion?.retryable) promoteResume.focus();
+  else {
+    promotion?.read?.abort();
+    promotion = null;
+  }
+});
 confirm.addEventListener('close', () => {
   if (pendingLabel && retryingLabel) {
     const groupId = pendingLabel.group_id;
@@ -697,7 +820,7 @@ confirm.addEventListener('close', () => {
   }
 });
 detail.addEventListener('keydown', (event) => {
-  const shortcut = labelShortcut(event, confirm.open || deleteDialog.open);
+  const shortcut = labelShortcut(event, confirm.open || deleteDialog.open || promoteConfirm.open);
   if (!shortcut || $('label-form').hidden) return;
   event.preventDefault();
   decision.value = shortcut;
@@ -710,5 +833,5 @@ filtersChanged(true);
 setInterval(() => {
   if (!document.hidden && sessions.some(isRunning)
       && !document.activeElement?.closest('#face-session-list, #face-sessions-refresh, #face-session-form, #face-filters')
-      && !confirm.open && !deleteDialog.open) void loadSessions({ quiet: true });
+      && !confirm.open && !deleteDialog.open && !promoteConfirm.open) void loadSessions({ quiet: true });
 }, 15000);

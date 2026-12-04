@@ -7,6 +7,7 @@
     http://localhost:8000
 """
 import logging
+import mimetypes
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,8 +28,8 @@ from app.api.camera_groups import router as camera_groups_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
 from app.api.face_collection import router as face_collection_router
-import mimetypes
 from app.api.face_labels import router as face_labels_router
+from app.api.face_references import router as face_references_router
 from app.api.workplaces import router as workplaces_router
 from app.api.human_visits import router as human_visits_router
 from app.api.recordings import router as recordings_router
@@ -155,7 +156,8 @@ async def lifespan(app: FastAPI):
     if bundle is not None:
         app.state.setup_transfer = SetupTransferService(
             engine, face_model_id=bundle.face_model_id,
-            face_engine=app.state.face_engine, enrollment_semaphore=app.state.enrollment_lock)
+            face_engine=app.state.face_engine, enrollment_semaphore=app.state.enrollment_lock,
+            camera_reference_limit=settings.face_collection_camera_reference_limit)
 
     app.state.face_collection = None
     collection = None
@@ -292,6 +294,7 @@ app.include_router(camera_groups_router)
 app.include_router(employees_router)
 app.include_router(face_collection_router)
 app.include_router(face_labels_router)
+app.include_router(face_references_router)
 app.include_router(workplaces_router)
 app.include_router(human_visits_router, prefix="/api/global-persons")
 app.include_router(attendance_router)

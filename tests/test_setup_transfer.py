@@ -2,13 +2,16 @@
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import sys
+import struct
 import tempfile
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -18,17 +21,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi import FastAPI
 import numpy as np
+from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 from app.database.attendance_schema import initialize_attendance_schema
 from app.database.database import Base
+from app.database.face_collection_schema import ROOT_BINDING_ID, ROOT_BOUND_ID
 from app.database.models import *
 from app.ai.face_recognition import EmbeddingStore
 from app.setup_transfer import TransferError, decode_binary, decode_transfer, encode_transfer, validate_document
 from app.services.setup_transfer_service import SetupTransferService
 from app.api.setup_transfer import router
 from test_setup_transfer_format import (
-    document, legacy_document, parse, v2_document, v3_document, PASSWORD, MODEL_ID, ALIGNMENT_ID)
+    camera_origin, current_document, document, legacy_document, parse, v2_document, v3_document,
+    PASSWORD, MODEL_ID, ALIGNMENT_ID,
+)
 from operator_test_support import Client
 
 TESTS = []
@@ -187,12 +194,12 @@ def emptiness_ignores_only_runtime_and_markers():
 
 
 @test
-def export_is_v7_and_excludes_retired_settings():
+def export_is_v8_and_excludes_retired_settings():
     with database() as source:
         seed(source)
         blob = service(source).export(PASSWORD)
         document = decode_transfer(blob, PASSWORD, expected_face_model_id=MODEL_ID)
-        assert document.transfer_version == 7
+        assert document.transfer_version == 8
         assert not {"archives", "calibrations", "scenes"} & document.model_fields_set
         assert "zone" not in document.profiles[0].model_fields_set
 
@@ -735,11 +742,18 @@ def v7_roundtrip_preserves_groups_flags_and_weekly_intervals():
         target = service(dest)
         target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest())
         result = decode_transfer(target.export(PASSWORD), PASSWORD).model_dump()
-        assert result["transfer_version"] == 7
+        assert result["transfer_version"] == 8
         assert result["camera_groups"] == data["camera_groups"]
         assert result["profiles"] == data["profiles"]
         assert sorted(result["recording_intervals"], key=lambda row: row["weekday"]) == data["recording_intervals"][::-1]
         assert not {"archives", "calibrations", "scenes"} & result.keys()
+        assert all(face["camera_origin"] is None for face in result["faces"])
+        with Session(dest) as db:
+            assert db.query(FaceCollectionOrigin).count() == 0
+            gallery = EmbeddingStore(MODEL_ID)
+            gallery.refresh(db)
+            match = gallery.match(np.frombuffer(db.get(EmployeeFace, 12).embedding, dtype="<f4"))
+            assert (match.employee_id, match.score) == (4, 1.)
 
 
 @test
@@ -763,6 +777,274 @@ def v7_import_into_previously_used_empty_database_does_not_reuse_group_ids():
         assert sorted(exported["recording_intervals"], key=lambda row: row["weekday"]) == data["recording_intervals"][::-1]
         with Session(dest) as db:
             assert db.get(CameraGroup, 8) is None
+
+
+@test
+def v8_only_carries_accepted_camera_origins_and_matches_with_collection_absent():
+    from test_face_collection_writer import MODEL, capture, collection, observed, samples, start
+
+    standard = document()["faces"][0]
+    vector = np.zeros(512, dtype="<f4")
+    vector[1] = 1.0
+    expected = camera_origin()
+    with collection() as (collector, source, _, _, clock, incarnation), database() as dest:
+        with Session(source) as db, db.begin():
+            db.add(Employee(id=4, name="Тест Евгений", first_name="Евгений", last_name="Тест", created_at=STAMP))
+            db.flush()
+            db.add(EmployeeFace(id=12, employee_id=4, embedding=decode_binary(standard["embedding"]),
+                                thumbnail=decode_binary(standard["thumbnail"]), created_at=STAMP))
+            db.flush()
+            db.add(FaceModelMetadata(face_id=12, model_id=MODEL, alignment_id=ALIGNMENT_ID))
+        session_id = start(collector, incarnation)["session_id"]
+        token = collector.capture_token(1, 1)
+        shot = replace(capture(token, clock, 1), vector=vector.tobytes())
+        assert collector.submit(token, shot)
+        assert collector.submit(token, replace(capture(token, clock, 2), track_id=2))
+        accepted, unaccepted = observed(lambda: rows if len(rows := samples(source)) == 2 else None)
+        with Session(source) as db, db.begin():
+            sample = db.get(FaceCollectionSample, accepted.id)
+            sample.decision, sample.labeled_employee_id, sample.label_revision = "EMPLOYEE", 4, 1
+            sample.labeled_at = clock()
+            group = db.get(FaceCollectionGroup, sample.group_id)
+            db.add(EmployeeFace(id=13, employee_id=4, embedding=shot.vector, thumbnail=shot.jpeg, created_at=STAMP))
+            db.flush()
+            db.add(FaceModelMetadata(face_id=13, model_id=MODEL, alignment_id=ALIGNMENT_ID))
+            db.add(FaceCollectionOrigin(face_id=13, employee_id=4, origin_key=expected["origin_key"],
+                                       pilot_id=db.get(FaceCollectionSession, session_id).pilot_id,
+                                       source_sample_id=sample.id, source_track_id=group.track_key_id,
+                                       crop_sha256=sample.crop_sha256, camera_name=sample.camera_name,
+                                       created_at=clock()))
+        collector.stop_session(session_id)
+        with Session(source) as db, db.begin():
+            db.get(Camera, 1).name = "Новое имя камеры"
+        expected["camera_name"] = "Test camera"
+        blob = SetupTransferService(source, face_model_id=MODEL).export(PASSWORD)
+        wire = decode_transfer(blob, PASSWORD, expected_face_model_id=MODEL).model_dump()
+        assert wire["cameras"][0]["name"] == "Новое имя камеры"
+        assert {face["id"]: face["camera_origin"] for face in wire["faces"]} == {12: None, 13: expected}
+        assert not {"pilots", "sessions", "samples", "tracks", "labels", "reports"} & wire.keys()
+        assert all(identifier not in json.dumps(wire) for identifier in (
+            session_id, accepted.id, accepted.group_id, unaccepted.material_key, accepted.crop_sha256,
+        ))
+
+        owner = "f" * 32
+        with Session(dest) as db, db.begin():
+            db.add_all([FaceCollectionRequest(id=marker, operation="MATERIAL_ROOT_BINDING",
+                        payload_sha256=hashlib.sha256(owner.encode()).hexdigest(), result={"owner_id": owner})
+                        for marker in (ROOT_BINDING_ID, ROOT_BOUND_ID)])
+        app = app_for(dest)
+        app.state.setup_transfer = SetupTransferService(dest, face_model_id=MODEL)
+        app.state.embedding_store = EmbeddingStore(MODEL)
+        client = Client(app)
+        body, headers = form(blob)
+        preview = client.json("POST", "/api/setup-transfer/preview", body=body, headers=headers)
+        assert preview["destination_empty"] and preview["counts"]["faces"] == 2
+        body, headers = form(blob, request_id=uuid4())
+        result = client.json("POST", "/api/setup-transfer/import", body=body, headers=headers, status=201)
+        assert result["faces_reencoded"] == result["faces_need_reenrollment"] == 0
+        match = app.state.embedding_store.match(vector)
+        assert (match.employee_id, match.score) == (4, 1.)
+
+        with Session(dest) as db:
+            origin, = db.scalars(select(FaceCollectionOrigin)).all()
+            assert (origin.face_id, origin.employee_id, origin.origin_key, origin.camera_name,
+                    origin.created_at) == (13, 4, expected["origin_key"], "Test camera", clock())
+            assert (origin.pilot_id, origin.source_sample_id, origin.source_track_id, origin.crop_sha256) == (None,) * 4
+            for model in (FaceCollectionPilot, FaceCollectionSession, FaceCollectionTrack, FaceCollectionGroup,
+                          FaceCollectionSample, FaceCollectionReferenceCrop, FaceCollectionReport):
+                assert db.query(model).count() == 0
+            assert {row.id: row.result for row in db.scalars(select(FaceCollectionRequest))} == {
+                ROOT_BINDING_ID: {"owner_id": owner}, ROOT_BOUND_ID: {"owner_id": owner},
+            }
+        reexported = decode_transfer(app.state.setup_transfer.export(PASSWORD), PASSWORD).model_dump()
+        assert {face["id"]: face["camera_origin"] for face in reexported["faces"]} == {12: None, 13: expected}
+
+
+@test
+def v8_failure_after_origin_insert_rolls_back_whole_import_and_can_retry():
+    data = current_document()
+    data["faces"][0]["camera_origin"] = camera_origin()
+    blob = transfer_blob(data)
+    request_id, digest = uuid4(), hashlib.sha256(blob).hexdigest()
+    with database() as dest:
+        def interrupt(_conn, _cursor, statement, _args, _context, _many):
+            if statement.startswith("INSERT INTO face_collection_origins"):
+                raise RuntimeError("interrupted after origin write")
+
+        target = service(dest)
+        event.listen(dest, "after_cursor_execute", interrupt)
+        try:
+            refused(lambda: target.import_setup(blob, PASSWORD, request_id=request_id, expected_sha256=digest),
+                    "TRANSFER_STORAGE_UNAVAILABLE")
+        finally:
+            event.remove(dest, "after_cursor_execute", interrupt)
+        assert target.status()["destination_empty"] and not target.restart_required
+        with Session(dest) as db:
+            assert db.get(AttendanceRuntime, 1).gallery_revision == 0
+        result, replay = target.import_setup(blob, PASSWORD, request_id=request_id, expected_sha256=digest)
+        assert result["committed"] and not replay
+        with Session(dest) as db:
+            assert db.get(FaceCollectionOrigin, 12).origin_key == camera_origin()["origin_key"]
+
+
+@test
+def v8_preview_and_import_require_cleanup_for_remaining_collection_dependencies():
+    data = current_document()
+    blob = transfer_blob(data)
+    code = "TRANSFER_FACE_COLLECTION_CLEANUP_REQUIRED"
+    with database() as dest:
+        app = app_for(dest)
+        client = Client(app)
+        body, headers = form(blob)
+        assert client.json("POST", "/api/setup-transfer/preview", body=body, headers=headers)["destination_empty"]
+        # Even without cameras, employees or a live session, old pilot/report data may
+        # refer to IDs used by the incoming setup. It is not an empty installation.
+        pilot_id, report_id = str(uuid4()), str(uuid4())
+        with Session(dest) as db, db.begin():
+            db.add(FaceCollectionPilot(id=pilot_id, created_at=STAMP, g0_revision=0, g0_faces=[],
+                                       active_owners=[], model_id=MODEL_ID, alignment_id=ALIGNMENT_ID,
+                                       min_margin=.1, capture_policy={}))
+            db.flush()
+            db.add(FaceCollectionReport(id=report_id, pilot_id=pilot_id, created_at=STAMP,
+                                        input_sha256="2" * 64, input_manifest={}, aggregates={}))
+        status = client.json("GET", "/api/setup-transfer/status", headers={"host": "localhost"})
+        preview = client.json("POST", "/api/setup-transfer/preview", body=body, headers=headers)
+        assert not status["destination_empty"] and not preview["destination_empty"]
+        assert status["destination_blocker"] == preview["destination_blocker"] == code
+        body, headers = form(blob, request_id=uuid4())
+        assert client.json("POST", "/api/setup-transfer/import", body=body, headers=headers,
+                           status=409) == {"detail": code}
+        with Session(dest) as db:
+            assert db.get(FaceCollectionPilot, pilot_id) is not None
+            assert db.get(FaceCollectionReport, report_id) is not None
+            assert db.query(Employee).count() == db.query(Camera).count() == 0
+
+
+@test
+def v8_unusable_camera_vector_is_not_reembedded_as_an_accepted_reference():
+    data = current_document()
+    data["faces"][0].update(camera_origin=camera_origin(), embedding=base64.b64encode(bytes(2048)).decode())
+    blob = transfer_blob(data)
+    with database() as dest:
+        target = service(dest, face_engine=AlignedEngine())
+        refused(lambda: target.preview(blob, PASSWORD), "TRANSFER_INVALID")
+        refused(lambda: target.import_setup(blob, PASSWORD, request_id=uuid4(),
+                                           expected_sha256=hashlib.sha256(blob).hexdigest()), "TRANSFER_INVALID")
+        assert target.status()["destination_empty"]
+
+
+@test
+def v8_export_names_remediation_for_over_quota_legacy_standard_faces():
+    data = grouped_v7_document()
+    data["faces"] = [{**data["faces"][0], "id": i} for i in range(1, 17)]
+    blob = transfer_blob(data)
+    with database() as dest:
+        app = app_for(dest)
+        client = Client(app)
+        body, headers = form(blob, request_id=uuid4())
+        result = client.json("POST", "/api/setup-transfer/import", body=body, headers=headers, status=201)
+        assert result["counts"]["faces"] == 16 and "TRANSFER_LEGACY_REMEDIATION" in result["warnings"]
+        error = client.json("POST", "/api/setup-transfer/export", {"password": PASSWORD},
+                            headers={"host": "localhost"}, status=409)
+        assert error == {"detail": "TRANSFER_STANDARD_FACE_REMEDIATION_REQUIRED"}
+        with Session(dest) as db:
+            assert db.query(EmployeeFace).count() == 16 and db.query(FaceCollectionOrigin).count() == 0
+
+
+@test
+def v8_rejects_nonportable_camera_images_without_tightening_standard_photos():
+    data = current_document()
+    face = data["faces"][0]
+    jpeg = decode_binary(face["thumbnail"])
+    private = b"PRIVATE CAMERA SENTINEL"
+
+    def inject(marker, payload):
+        return jpeg[:2] + marker + struct.pack(">H", len(payload) + 2) + payload + jpeg[2:]
+
+    def image(size, format):
+        with io.BytesIO() as out:
+            Image.new("RGB", size, "navy").save(out, format)
+            return out.getvalue()
+
+    invalid = (
+        None, b"", jpeg + private, jpeg * 2, jpeg[:100] + jpeg[-2:],
+        inject(b"\xff\xfe", private), inject(b"\xff\xe1", b"Exif\x00\x00" + private),
+        inject(b"\xff\xe0", b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x01\x01RGB"),
+        inject(b"\xff\xe2", b"ICC_PROFILE\x00" + private),
+        image((112, 112), "PNG"), image((112, 111), "JPEG"), image((224, 224), "JPEG"),
+    )
+    face["camera_origin"] = camera_origin()
+    with database() as dest:
+        target = service(dest)
+        for raw in invalid:
+            face["thumbnail"] = None if raw is None else base64.b64encode(raw).decode()
+            blob = transfer_blob(data)
+            refused(lambda: target.preview(blob, PASSWORD), "TRANSFER_INVALID")
+            refused(lambda: target.import_setup(blob, PASSWORD, request_id=uuid4(),
+                                               expected_sha256=hashlib.sha256(blob).hexdigest()), "TRANSFER_INVALID")
+        assert target.status()["destination_empty"]
+        # Valid for CAMERA; the same JPEG with opaque legacy metadata is still allowed as STANDARD.
+        face["thumbnail"] = base64.b64encode(jpeg).decode()
+        standard = {**face, "id": 13, "camera_origin": None,
+                    "thumbnail": base64.b64encode(inject(b"\xff\xfe", private)).decode()}
+        data["faces"].append(standard)
+        blob = transfer_blob(data)
+        assert target.preview(blob, PASSWORD)["counts"]["faces"] == 2
+        target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest())
+        reexported = decode_transfer(target.export(PASSWORD), PASSWORD)
+        assert {row.id: row.thumbnail for row in reexported.faces} == {12: face["thumbnail"], 13: standard["thumbnail"]}
+
+
+@test
+def v8_export_identifies_broken_camera_reference_without_exposing_bytes():
+    data = current_document()
+    face = data["faces"][0]
+    face["camera_origin"] = camera_origin()
+    blob = transfer_blob(data)
+    with database() as source:
+        target = service(source)
+        target.import_setup(blob, PASSWORD, request_id=uuid4(), expected_sha256=hashlib.sha256(blob).hexdigest())
+        client = Client(app_for(source))
+        jpeg = decode_binary(face["thumbnail"])
+        embedding = decode_binary(face["embedding"])
+        for sample, vector in ((jpeg + b"private export sentinel", embedding), (jpeg, bytes(2048)),
+                               (None, embedding), (jpeg, b"bad length")):
+            with Session(source) as db, db.begin():
+                stored = db.get(EmployeeFace, 12)
+                stored.thumbnail, stored.embedding = sample, vector
+            response = client.json("POST", "/api/setup-transfer/export", {"password": PASSWORD},
+                                   headers={"host": "localhost"}, status=409)
+            assert response == {"detail": "TRANSFER_CAMERA_REFERENCE_REPAIR_REQUIRED",
+                                "employee_id": "4", "face_id": "12"}
+            with Session(source) as db:
+                stored = db.get(EmployeeFace, 12)
+                assert (stored.thumbnail, stored.embedding) == (sample, vector)
+
+
+@test
+def v8_deployment_limit_applies_to_preview_and_import_below_format_limit():
+    data = current_document()
+    camera = {**data["faces"][0], "id": 13, "camera_origin": camera_origin()}
+    data["faces"].append(camera)
+    with database() as dest:
+        below_limit = service(dest, camera_reference_limit=1)
+        single = transfer_blob(data)
+        assert below_limit.preview(single, PASSWORD)["counts"]["faces"] == 2
+        data["faces"].append({**camera, "id": 14, "camera_origin": camera_origin(2)})
+        pair = transfer_blob(data)
+        at_limit = service(dest, camera_reference_limit=2)
+        preview = at_limit.preview(pair, PASSWORD)
+        assert preview["counts"]["faces"] == 3  # Two CAMERA and one unrelated STANDARD, all for one owner.
+        code = "TRANSFER_CAMERA_REFERENCE_LIMIT"
+        refused(lambda: below_limit.preview(pair, PASSWORD), code)
+        request_id = uuid4()
+        refused(lambda: below_limit.import_setup(pair, PASSWORD, request_id=request_id,
+                                                expected_sha256=preview["sha256"]), code)
+        assert below_limit.status()["destination_empty"]
+        result, replay = at_limit.import_setup(pair, PASSWORD, request_id=request_id, expected_sha256=preview["sha256"])
+        assert not replay and result["counts"]["faces"] == 3
+        with Session(dest) as db:
+            assert {row.face_id for row in db.scalars(select(FaceCollectionOrigin))} == {13, 14}
 
 
 if __name__ == "__main__":

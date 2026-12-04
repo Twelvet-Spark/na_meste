@@ -12,8 +12,9 @@ from starlette.datastructures import UploadFile
 
 from app.api.operator_security import require_operator_request
 from app.api.photo_upload import MAX_PHOTO_BYTES, PhotoUploadRoute
+from app.config import settings
 from app.database.database import get_db, read_snapshot
-from app.database.models import AttendanceRuntime, Employee
+from app.database.models import Employee
 from app.services import employee_service as service
 from app.services.employee_directory import employee_badges
 
@@ -30,10 +31,7 @@ def _employee_or_404(db, employee_id):
 
 
 def _refresh(request, db):
-    store = getattr(request.app.state, "embedding_store", None)
-    if store is not None:
-        db.rollback()
-        store.refresh(db)
+    service.refresh_gallery(db, getattr(request.app.state, "embedding_store", None))
 
 
 def _enrollment_lock(request):
@@ -44,14 +42,20 @@ def _model_id(request):
     return getattr(request.app.state, "face_model_id", None)
 
 
+def _camera_faces_limit(request):
+    service = getattr(request.app.state, "settings_service", None)
+    return (settings if service is None else service.active).face_collection_camera_reference_limit
+
+
 def _view(request, db, employee):
-    result = service.employee_out(db, employee, model_id=_model_id(request))
+    result = service.employee_out(db, employee, model_id=_model_id(request),
+                                  camera_faces_limit=_camera_faces_limit(request))
     engine = getattr(request.app.state, "face_engine", None)
     store = getattr(request.app.state, "embedding_store", None)
     worker = getattr(request.app.state, "ai_worker", None)
     live = getattr(worker, "service", None)
     live_faces = getattr(live, "faces", None)
-    durable_revision = db.query(AttendanceRuntime.gallery_revision).filter_by(id=1).scalar()
+    durable_revision = result["gallery_revision"]
     result["face_runtime_available"] = (
         engine is not None and store is not None and live_faces is not None
         and getattr(live, "store", None) is store and _model_id(request) is not None
@@ -119,7 +123,8 @@ def _create(request, db, metadata, contents, lock):
     if replay is not None:
         return replay
     prepared = _prepare(contents, request, lock)
-    service.create_employee_with_faces(db, metadata, prepared, digest, model_id=_model_id(request))
+    service.create_employee_with_faces(db, metadata, prepared, digest, model_id=_model_id(request),
+                                       camera_faces_limit=_camera_faces_limit(request))
     # Always return the transaction's frozen result, including a racing replay.
     result = service.committed_request(db, metadata.request_id, digest, operation="employee.create")
     _refresh(request, db)
@@ -132,8 +137,9 @@ def api_list_employees(request: Request, compact: bool = False, db: Session = De
         people = select(Employee.id, Employee.name, Employee.first_name, Employee.last_name,
                         Employee.external_id, Employee.active)
         return read_snapshot(db.get_bind(), lambda snapshot: employee_badges(snapshot, people))
-    return [_view(request, db, employee)
-            for employee in service.list_employees(db)]
+    return read_snapshot(db.get_bind(), lambda snapshot: [
+        _view(request, snapshot, employee) for employee in service.list_employees(snapshot)
+    ])
 
 
 @router.post("", status_code=201)
@@ -144,7 +150,8 @@ async def api_create_employee(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/{employee_id}")
 def api_get_employee(employee_id: int, request: Request, faces: bool = False, db: Session = Depends(get_db)):
-    return _view(request, db, _employee_or_404(db, employee_id))
+    return read_snapshot(db.get_bind(), lambda snapshot: _view(
+        request, snapshot, _employee_or_404(snapshot, employee_id)))
 
 
 @router.put("/{employee_id}", dependencies=[Depends(require_operator_request)])
@@ -190,4 +197,4 @@ def api_face_thumbnail(employee_id: int, face_id: int, db: Session = Depends(get
     face = service.get_face(db, employee_id, face_id)
     if face is None or not face.thumbnail:
         raise HTTPException(404, "Миниатюра не найдена")
-    return Response(content=face.thumbnail, media_type="image/jpeg")
+    return Response(content=face.thumbnail, media_type="image/jpeg", headers={"Cache-Control": "no-store"})

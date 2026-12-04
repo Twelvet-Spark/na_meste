@@ -283,8 +283,8 @@ def _absolute_root(root: str | os.PathLike[str]) -> Path:
     return path
 
 
-def _one_jpeg(jpeg: bytes) -> bool:
-    """Walk JPEG framing to reject data after the first image's EOI."""
+def _one_jpeg(jpeg: bytes, *, portable: bool = False) -> bool:
+    """Walk JPEG framing and, for transfers, allow only image data and a bare JFIF header."""
     offset = 2
     count = len(jpeg)
     entropy = False
@@ -308,25 +308,47 @@ def _one_jpeg(jpeg: bytes) -> bool:
         if marker in (0, 0xd8) or offset + 2 > count:
             return False
         length = jpeg[offset] * 256 + jpeg[offset + 1]
-        if length < 2:
+        if length < 2 or offset + length > count:
             return False
+        if portable:
+            if marker == 0xe0:
+                # One first JFIF 1.x segment with no embedded thumbnail or extension.
+                if (offset != 4 or length != 16 or jpeg[offset + 2:offset + 8] != b"JFIF\x00\x01"
+                        or jpeg[offset + 8] > 2 or jpeg[offset + 9] > 2
+                        or jpeg[offset + 14:offset + 16] != b"\x00\x00"):
+                    return False
+            elif marker not in (0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd):
+                return False
         offset += length
         entropy = marker == 0xda
     return False
 
 
-def _crop_digest(jpeg: bytes) -> bytes:
+@contextmanager
+def _crop_image(jpeg: bytes | None, *, portable: bool = False):
     if (not isinstance(jpeg, bytes) or not 4 <= len(jpeg) <= _MAX_JPEG_BYTES
-            or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9") or not _one_jpeg(jpeg)):
+            or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")
+            or not _one_jpeg(jpeg, portable=portable)):
         raise InvalidMaterial("Invalid face JPEG")
     try:
         with Image.open(io.BytesIO(jpeg), formats=("JPEG",)) as image:
             if image.size != (112, 112) or image.mode not in ("RGB", "L"):
                 raise InvalidMaterial("Face JPEG must be 112x112 RGB or grayscale")
-            pixels = image if image.mode == "RGB" else image.convert("RGB")
-            return hashlib.sha256(pixels.tobytes()).digest()
+            yield image
     except (OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise InvalidMaterial("Invalid face JPEG") from None
+
+
+def _crop_digest(jpeg: bytes) -> bytes:
+    with _crop_image(jpeg) as image:
+        pixels = image if image.mode == "RGB" else image.convert("RGB")
+        return hashlib.sha256(pixels.tobytes()).digest()
+
+
+def validate_portable_face_jpeg(jpeg: bytes | None) -> None:
+    """Reject private metadata, extra bytes and non-decodable aligned crops."""
+    with _crop_image(jpeg, portable=True) as image:
+        image.load()
 
 
 def _vector_bytes(vector: bytes | np.ndarray) -> bytes:
