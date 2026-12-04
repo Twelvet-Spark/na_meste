@@ -55,32 +55,43 @@ def _ms(value: timedelta) -> int:
     return value // _MILLISECOND
 
 
-def _earlier_presence(db: Session, anchors, bridge: timedelta):
+def _earlier_presence(db: Session, windows):
+    """Segments of each owner ending in [floor, ceiling), newest end first, from one indexed range per owner.
+
+    `windows` maps owner -> (floor, ceiling). The start time is deliberately not filtered in SQL: a long
+    overlapping segment ends inside the window, and a predicate on `started_at` would pick a wider index.
+    """
     segment = PresenceSegment
-    owners = iter(anchors.items())
-    # Keep the bound parameters below SQLite's older 999-variable limit.
-    while batch := list(islice(owners, 250)):
-        probes = [select(literal(owner).label("owner"), literal(start).label("anchor"),
-                         literal(start - _DAY - bridge).label("oldest_end")) for owner, start in batch]
-        windows = probes[0].union_all(*probes[1:]).cte() if len(probes) > 1 else probes[0].cte()
+    owners = iter(windows.items())
+    # Four bound values per owner stay below SQLite's older 999-variable limit.
+    while batch := list(islice(owners, 200)):
+        probes = [select(literal(owner).label("owner"), literal(floor).label("floor"), literal(ceiling).label("ceiling"))
+                  for owner, (floor, ceiling) in batch]
+        bounds = probes[0].union_all(*probes[1:]).cte() if len(probes) > 1 else probes[0].cte()
         query = select(segment.employee_id, segment.started_at, segment.last_seen_at).join(
-            windows, segment.employee_id == windows.c.owner).where(
-                segment.face_seen.is_(True), segment.started_at < windows.c.anchor,
-                segment.last_seen_at >= windows.c.oldest_end
-            ).order_by(segment.last_seen_at.desc()).execution_options(yield_per=256)
-        yield from db.execute(query)
+            bounds, segment.employee_id == bounds.c.owner).where(
+                segment.face_seen.is_(True), segment.last_seen_at >= bounds.c.floor,
+                segment.last_seen_at < bounds.c.ceiling)
+        found = defaultdict(list)
+        for owner, start, end in db.execute(query):
+            found[owner].append((end, start))
+        for owner, rows in found.items():
+            rows.sort(reverse=True)
+            for end, start in rows:
+                yield owner, start, end
 
 
-def _extend_live_starts(db: Session, starts, bridge: timedelta) -> None:
-    """Walk only connected windows, batching employees who need older observations."""
-    anchors = starts.copy()
-    while anchors:
-        # With end times descending, no later row can connect after the first gap
-        # for an owner. Long overlapping segments remain eligible regardless of start.
-        for owner, start, end in _earlier_presence(db, anchors, bridge):
+def _extend_live_starts(db: Session, starts, ceiling: datetime, bridge: timedelta) -> None:
+    """Walk back only connected windows; `ceiling` is the first end time already examined for every owner."""
+    windows = {owner: (start - _DAY - bridge, ceiling) for owner, start in starts.items()}
+    while windows:
+        previous = {owner: starts[owner] for owner in windows}
+        # Newest end first: once an owner's chain breaks, no older row can reconnect it.
+        for owner, start, end in _earlier_presence(db, windows):
             if end >= starts[owner] - bridge and start < starts[owner]:
                 starts[owner] = start
-        anchors = {owner: starts[owner] for owner, anchor in anchors.items() if starts[owner] < anchor - _DAY}
+        windows = {owner: (starts[owner] - _DAY - bridge, floor) for owner, (floor, _) in windows.items()
+                   if starts[owner] < previous[owner] - _DAY}
 
 
 def active_view(db: Session, as_of: datetime) -> dict:
@@ -91,11 +102,15 @@ def active_view(db: Session, as_of: datetime) -> dict:
     threshold = as_of - bridge
     segment = PresenceSegment
     inputs = defaultdict(list)
-    query = select(segment.employee_id, segment.camera_id, segment.started_at, segment.last_seen_at).join(
-        Employee, Employee.id == segment.employee_id).where(
-            *_face_overlap(lower - bridge, upper), Employee.active.is_(True), segment.started_at <= as_of)
+    # No predicate on started_at: with it SQLite picks the global start index and reads all history. An IN
+    # list of active owners lets it walk each owner's (employee_id, last_seen_at) range instead. A row that
+    # began after `as_of` (written between taking the clock and the snapshot) is dropped below.
+    active_ids = select(Employee.id).where(Employee.active.is_(True))
+    query = select(segment.employee_id, segment.camera_id, segment.started_at, segment.last_seen_at).where(
+        segment.face_seen.is_(True), segment.last_seen_at >= lower - bridge, segment.employee_id.in_(active_ids))
     for owner, camera_id, start, end in db.execute(query):
-        inputs[owner].append(Mark(start, min(end, as_of), camera_id))
+        if start <= as_of:
+            inputs[owner].append(Mark(start, min(end, as_of), camera_id))
     live = {}
     starts_before_boundary = {}
     camera_ids = set()
@@ -117,7 +132,7 @@ def active_view(db: Session, as_of: datetime) -> dict:
             "since": attendance_iso(session.start), "last_seen_at": attendance_iso(session.end),
             "last_camera_id": camera_id, "today_ms": _ms(today.worked), "source": "FACE",
         }
-    _extend_live_starts(db, starts_before_boundary, bridge)
+    _extend_live_starts(db, starts_before_boundary, lower - bridge, bridge)
     for owner, start in starts_before_boundary.items():
         live[owner]["since"] = attendance_iso(start)
     items = []

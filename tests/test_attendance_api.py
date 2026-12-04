@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi import FastAPI
-from sqlalchemy import event
+from sqlalchemy import event, insert
 from sqlalchemy.orm import Session
 
 from app.api import attendance, employees
@@ -257,6 +257,40 @@ def active_follows_long_overlapping_camera_segments_across_lookback_windows():
         assert boris["since"] == "2026-03-09T22:00:00+05:00" and boris["today_ms"] == 0
         assert (anna["since"], anna["last_seen_at"], anna["last_camera_name"], anna["today_ms"]) == (
             "2026-03-06T21:00:00+05:00", "2026-03-10T00:01:00+05:00", "Зал", 60_000)
+
+
+def active_sqlite_steps(old_rows):
+    """SQLite virtual-machine steps of one /active poll with a short overnight session."""
+    with api(local(0, 3)) as (client, engine):
+        if old_rows:
+            with Session(engine) as db:
+                db.execute(insert(PresenceSegment), [
+                    dict(employee_id=1, camera_id=1, started_at=local(-72) - timedelta(minutes=45 * i),
+                         last_seen_at=local(-72) - timedelta(minutes=45 * i - 1), face_seen=True)
+                    for i in range(old_rows)])
+                db.commit()
+        seed(engine, 1, 1, local(-2, 50), local(-1, 20))
+        seed(engine, 1, 2, local(-1, 30), local(-1, 58))
+        steps = [0]
+
+        def count(connection, _record, _proxy):
+            connection.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 1)
+
+        def stop(connection, _record):
+            connection.set_progress_handler(None, 0)
+
+        event.listen(engine, "checkout", count)
+        event.listen(engine, "checkin", stop)
+        anna, = get(client, "/api/attendance/active")["items"]
+        assert anna["since"] == "2026-03-09T22:50:00+05:00" and anna["today_ms"] == 0
+        return steps[0]
+
+
+@test
+def overnight_poll_reads_a_bounded_slice_of_an_owner_history():
+    short, long = active_sqlite_steps(0), active_sqlite_steps(3000)
+    assert long - short < 300, (short, long)
+
 
 
 
