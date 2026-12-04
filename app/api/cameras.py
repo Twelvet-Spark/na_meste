@@ -11,8 +11,10 @@
     POST   /api/cameras/{id}/test        проверить сохранённую камеру
     GET    /api/cameras/{id}/status      runtime-статус потока
     GET    /api/cameras/{id}/stream      MJPEG (multipart/x-mixed-replace)
-    GET    /api/cameras/{id}/snapshot    один JPEG-кадр (калибровка)
+    GET    /api/cameras/{id}/snapshot    один JPEG-кадр
+    GET    /api/cameras/{id}/frame       исходный кадр с метаданными для фото сотрудника
 """
+import base64
 import logging
 import time
 import threading
@@ -21,7 +23,7 @@ from typing import Annotated, Literal, Optional
 import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 from sqlalchemy.orm import Session
 from fastapi.exceptions import RequestValidationError
@@ -39,7 +41,7 @@ from app.services.camera_group_service import GroupId
 from app.services.camera_service import ConnectionTestRequest
 from app.api.operator_security import require_operator_request
 from app.services.dahua_service import DahuaSetup
-from app.time_utils import utcnow
+from app.time_utils import attendance_iso, utcnow
 
 logger = logging.getLogger("app.api.cameras")
 
@@ -675,14 +677,8 @@ def api_camera_stream(
     )
 
 
-@router.get("/{camera_id}/snapshot")
-def api_camera_snapshot(
-    camera_id: int,
-    db: Session = Depends(get_db),
-    manager: ReaderManager = Depends(get_manager),
-    size: FrameSize = "native",
-):
-    """Native by default for calibration; only two bounded preview derivatives."""
+def _snapshot_packet(camera_id: int, db: Session, manager: ReaderManager, size: FrameSize):
+    """Keep encoded pixels and receipt metadata tied to one fresh connection."""
     camera = _camera_or_404(db, camera_id)
     reader = manager.get(camera.id)
     packet = reader.buffer.latest() if reader is not None else None
@@ -693,5 +689,36 @@ def api_camera_snapshot(
     if not _packet_current(manager, camera.id, reader, packet):
         manager.jpeg_cache.invalidate(camera.id)
         raise HTTPException(503, "Кадр недоступен: камера не подключена")
+    return packet, jpeg
+
+
+@router.get("/{camera_id}/snapshot")
+def api_camera_snapshot(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    manager: ReaderManager = Depends(get_manager),
+    size: FrameSize = "native",
+):
+    """Native by default; only two bounded preview derivatives."""
+    _packet, jpeg = _snapshot_packet(camera_id, db, manager, size)
     return Response(content=jpeg, media_type="image/jpeg",
                     headers={"Cache-Control": "no-cache, no-store"})
+
+
+@router.get("/{camera_id}/frame")
+def api_camera_frame(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    manager: ReaderManager = Depends(get_manager),
+):
+    packet, jpeg = _snapshot_packet(camera_id, db, manager, "native")
+    revision = db.query(CameraProfile.source_revision).filter_by(camera_id=camera_id).scalar()
+    if revision != packet.source_revision:
+        raise HTTPException(503, "Кадр недоступен: источник камеры изменился")
+    height, width = packet.frame.shape[:2]
+    return JSONResponse({
+        "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+        "width": width, "height": height, "seq": packet.seq,
+        "received_at": attendance_iso(packet.received_at),
+        "source_revision": packet.source_revision, "stream_id": packet.stream_id,
+    }, headers={"Cache-Control": "no-cache, no-store"})

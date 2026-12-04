@@ -82,7 +82,7 @@
     const ticket = ++frameVersion;
     loadingFrame = true; sync(); status('Получаем исходный кадр…');
     try {
-      const data = await ui.api(`/api/attendance/cameras/${Number(window.CAMERA_ID)}/snapshot`);
+      const data = await ui.api(`/api/cameras/${Number(window.CAMERA_ID)}/frame`);
       if (ticket !== frameVersion) return;
       image.src = `data:image/jpeg;base64,${data.jpeg_base64}`;
       await image.decode();

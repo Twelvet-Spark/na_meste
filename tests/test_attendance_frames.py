@@ -2,13 +2,14 @@
 
 Run: .venv/Scripts/python.exe tests/test_attendance_frames.py
 """
+import base64
 import io
 import sys
 import tempfile
 import traceback
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cv2
 import numpy as np
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
@@ -30,6 +31,7 @@ from app.database.models import Camera, CameraProfile
 from app.rtsp.jpeg_cache import JPEGCache
 from app.rtsp.reader import CameraStatus, ConnectionLost, FrameBuffer, RTSPReader
 from app.services.presence_recorder import PresenceRecorder
+from operator_test_support import Client
 
 TESTS = []
 STAMP = datetime(2026, 11, 11, 4, 0, 0, 123456)
@@ -203,6 +205,77 @@ def test_snapshot_encodes_the_fresh_packet_not_a_tuple():
         assert response.media_type == "image/jpeg"
         image = cv2.imdecode(np.frombuffer(response.body, np.uint8), cv2.IMREAD_COLOR)
         assert image.shape == FRAME.shape
+
+
+@contextmanager
+def frozen_frame_client():
+    with database() as db:
+        value = reader()
+        value._set_status(CameraStatus.ONLINE)
+        put(value.buffer, revision=value.source_revision)
+        db.get(CameraProfile, 1).source_revision = value.source_revision
+        db.commit()
+        app = FastAPI()
+        app.include_router(api.router)
+        app.state.manager = StaticManager(value)
+        app.dependency_overrides[api.get_db] = lambda: db
+        with patch("app.api.cameras.time.monotonic", return_value=100.1):
+            yield db, value, Client(app)
+
+
+@test
+def test_camera_frame_keeps_native_pixels_and_metadata_from_the_same_packet():
+    with frozen_frame_client() as (_db, value, client):
+        encode = api._encode_jpeg
+
+        def advance_frame(frame):
+            put(value.buffer, revision=value.source_revision,
+                frame=np.full((120, 160, 3), 255, dtype=np.uint8))
+            return encode(frame)
+
+        with patch.object(api, "_encode_jpeg", side_effect=advance_frame):
+            status, headers, data = client.request("GET", "/api/cameras/1/frame")
+        assert status == 200, (status, data)
+        assert b"no-store" in headers[b"cache-control"]
+        decoded = cv2.imdecode(np.frombuffer(base64.b64decode(data["jpeg_base64"]), np.uint8),
+                               cv2.IMREAD_COLOR)
+        assert decoded.shape == (240, 320, 3)
+        assert (data["width"], data["height"], data["seq"]) == (320, 240, 1)
+        assert (data["source_revision"], data["stream_id"]) == (7, "stream-a")
+        assert datetime.fromisoformat(data["received_at"]).astimezone(timezone.utc).replace(tzinfo=None) == STAMP
+        assert decoded.max() <= 2  # JPEG quantization may lift black by one level.
+        client.json("GET", "/api/cameras/2/frame", status=404)
+
+
+@test
+def test_camera_frame_refuses_stale_offline_disabled_and_wrong_revision_packets():
+    with frozen_frame_client() as (db, value, client):
+        for status in (CameraStatus.RECONNECTING, CameraStatus.OFFLINE, CameraStatus.ERROR):
+            value._set_status(status)
+            client.json("GET", "/api/cameras/1/frame", status=503)
+        value._set_status(CameraStatus.ONLINE)
+        with patch("app.api.cameras.time.monotonic", return_value=101 + settings.frame_stall_timeout):
+            client.json("GET", "/api/cameras/1/frame", status=503)
+        db.get(Camera, 1).enabled = False
+        db.commit()
+        client.json("GET", "/api/cameras/1/frame", status=503)
+        db.get(Camera, 1).enabled = True
+        db.get(CameraProfile, 1).source_revision = 8
+        db.commit()
+        client.json("GET", "/api/cameras/1/frame", status=503)
+
+
+@test
+def test_camera_frame_rejects_connection_replacement_during_encoding():
+    with frozen_frame_client() as (_db, value, client):
+        encode = api._encode_jpeg
+
+        def reconnect(frame):
+            put(value.buffer, revision=value.source_revision, stream="stream-b")
+            return encode(frame)
+
+        with patch.object(api, "_encode_jpeg", side_effect=reconnect):
+            client.json("GET", "/api/cameras/1/frame", status=503)
 
 
 @test
