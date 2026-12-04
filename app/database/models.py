@@ -6,8 +6,8 @@ AI-таблицы (сотрудники, лица, присутствие) хр�
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    DDL, JSON, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer,
-    LargeBinary, String, UniqueConstraint, event, text,
+    DDL, JSON, Boolean, CheckConstraint, DateTime, Float, ForeignKey, ForeignKeyConstraint,
+    Index, Integer, LargeBinary, String, UniqueConstraint, event, text,
 )
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column
@@ -354,4 +354,182 @@ class HumanJournalGap(Base):
         Index("ix_human_journal_gaps_camera_started", "camera_id", "started_at"),
     )
 
+
+class FaceCollectionPilot(Base):
+    """Gallery G0, fixed once; collection storage is installed by operator-v12."""
+    __tablename__ = "face_collection_pilots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    g0_revision: Mapped[int] = mapped_column(Integer)
+    g0_faces: Mapped[list[dict]] = mapped_column(JSON)
+    active_owners: Mapped[list[dict]] = mapped_column(JSON)
+    model_id: Mapped[str] = mapped_column(String(64))
+    alignment_id: Mapped[str] = mapped_column(String(40))
+    min_margin: Mapped[float] = mapped_column(Float)
+    capture_policy: Mapped[dict] = mapped_column(JSON)
+
+
+class FaceCollectionSession(Base):
+    __tablename__ = "face_collection_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pilot_id: Mapped[str] = mapped_column(ForeignKey("face_collection_pilots.id", ondelete="RESTRICT"))
+    role: Mapped[str] = mapped_column(String(10))
+    start_utc: Mapped[datetime] = mapped_column(DateTime)
+    end_utc: Mapped[datetime] = mapped_column(DateTime)
+    state: Mapped[str] = mapped_column(String(16), server_default=text("'ACTIVE'"))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime)
+    stop_reason: Mapped[str | None] = mapped_column(String(64))
+
+
+class FaceCollectionSessionCamera(Base):
+    __tablename__ = "face_collection_session_cameras"
+
+    session_id: Mapped[str] = mapped_column(ForeignKey("face_collection_sessions.id", ondelete="CASCADE"),
+                                           primary_key=True)
+    camera_id: Mapped[int] = mapped_column(Integer, primary_key=True)  # Historical ID, not a catalog FK.
+    incarnation: Mapped[str] = mapped_column(String(32))
+    source_revision: Mapped[int] = mapped_column(Integer)
+    camera_name: Mapped[str] = mapped_column(String(100))
+    released_at: Mapped[datetime | None] = mapped_column(DateTime)
+    release_reason: Mapped[str | None] = mapped_column(String(64))
+
+
+class FaceCollectionTrack(Base):
+    __tablename__ = "face_collection_tracks"
+    __table_args__ = (
+        UniqueConstraint("pilot_id", "camera_incarnation", "source_revision", "stream_id",
+                         "tracking_generation", "track_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pilot_id: Mapped[str] = mapped_column(ForeignKey("face_collection_pilots.id", ondelete="CASCADE"))
+    camera_incarnation: Mapped[str] = mapped_column(String(32))
+    source_revision: Mapped[int] = mapped_column(Integer)
+    stream_id: Mapped[str] = mapped_column(String(36))
+    tracking_generation: Mapped[str] = mapped_column(String(36))
+    track_id: Mapped[int] = mapped_column(Integer)
+    reference_seen: Mapped[bool] = mapped_column(Boolean, server_default=text("0"))
+
+
+class FaceCollectionGroup(Base):
+    __tablename__ = "face_collection_groups"
+    __table_args__ = (
+        UniqueConstraint("session_id", "camera_id", "track_key_id"),
+        ForeignKeyConstraint(("session_id", "camera_id"),
+                             ("face_collection_session_cameras.session_id", "face_collection_session_cameras.camera_id"),
+                             ondelete="CASCADE"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    camera_id: Mapped[int] = mapped_column(Integer)
+    track_key_id: Mapped[str] = mapped_column(ForeignKey("face_collection_tracks.id", ondelete="RESTRICT"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class FaceCollectionSample(Base):
+    """Capture evidence, optional live hints, and operator judgment are separate."""
+    __tablename__ = "face_collection_samples"
+    __table_args__ = (UniqueConstraint("group_id", "seq"), UniqueConstraint("group_id", "crop_sha256"))
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("face_collection_groups.id", ondelete="CASCADE"))
+    seq: Mapped[int] = mapped_column(Integer)
+    captured_at: Mapped[datetime] = mapped_column(DateTime)
+    camera_name: Mapped[str] = mapped_column(String(100))
+    native_width: Mapped[int] = mapped_column(Integer)
+    native_height: Mapped[int] = mapped_column(Integer)
+    sharpness: Mapped[float] = mapped_column(Float)
+    det_score: Mapped[float] = mapped_column(Float)
+    selection_reason: Mapped[str] = mapped_column(String(64))
+    model_id: Mapped[str] = mapped_column(String(64))
+    alignment_id: Mapped[str] = mapped_column(String(40))
+    gallery_revision: Mapped[int] = mapped_column(Integer)
+    best_candidate_id: Mapped[int | None] = mapped_column(Integer)  # Capture snapshot; never join this ID.
+    best_candidate_name: Mapped[str | None] = mapped_column(String(150))
+    best_employee_id: Mapped[int | None] = mapped_column(ForeignKey("employees.id", ondelete="SET NULL"))
+    best_score: Mapped[float | None] = mapped_column(Float)
+    second_candidate_id: Mapped[int | None] = mapped_column(Integer)
+    second_candidate_name: Mapped[str | None] = mapped_column(String(150))
+    second_employee_id: Mapped[int | None] = mapped_column(ForeignKey("employees.id", ondelete="SET NULL"))
+    second_score: Mapped[float | None] = mapped_column(Float)
+    margin: Mapped[float | None] = mapped_column(Float)
+    crop_sha256: Mapped[str] = mapped_column(String(64))
+    material_key: Mapped[str] = mapped_column(String(64), unique=True)
+    material_bytes: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    decision: Mapped[str] = mapped_column(String(12), server_default=text("'UNLABELED'"))
+    labeled_employee_id: Mapped[int | None] = mapped_column(ForeignKey("employees.id", ondelete="RESTRICT"))
+    label_revision: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    labeled_at: Mapped[datetime | None] = mapped_column(DateTime)
+    promoted: Mapped[bool] = mapped_column(Boolean, server_default=text("0"))
+
+
+class FaceCollectionReferenceCrop(Base):
+    __tablename__ = "face_collection_reference_crops"
+
+    pilot_id: Mapped[str] = mapped_column(ForeignKey("face_collection_pilots.id", ondelete="CASCADE"),
+                                         primary_key=True)
+    crop_sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
+class FaceCollectionOrigin(Base):
+    """CAMERA provenance; absence means STANDARD. A transferred face has no local source IDs."""
+    __tablename__ = "face_collection_origins"
+
+    face_id: Mapped[int] = mapped_column(ForeignKey("employee_faces.id", ondelete="RESTRICT"), primary_key=True)
+    employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id", ondelete="RESTRICT"))
+    origin_key: Mapped[str] = mapped_column(String(36), unique=True)
+    pilot_id: Mapped[str | None] = mapped_column(ForeignKey("face_collection_pilots.id", ondelete="RESTRICT"))
+    source_sample_id: Mapped[str | None] = mapped_column(String(36), unique=True)  # Durable, not a live FK.
+    source_track_id: Mapped[str | None] = mapped_column(ForeignKey("face_collection_tracks.id", ondelete="RESTRICT"))
+    crop_sha256: Mapped[str | None] = mapped_column(String(64))
+    camera_name: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class FaceCollectionRequest(Base):
+    __tablename__ = "face_collection_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(64))
+    payload_sha256: Mapped[str] = mapped_column(String(64))
+    result: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class FaceCollectionReport(Base):
+    __tablename__ = "face_collection_reports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pilot_id: Mapped[str] = mapped_column(ForeignKey("face_collection_pilots.id", ondelete="RESTRICT"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    input_sha256: Mapped[str] = mapped_column(String(64))
+    input_manifest: Mapped[dict] = mapped_column(JSON)
+    aggregates: Mapped[dict] = mapped_column(JSON)
+    is_current: Mapped[bool] = mapped_column(Boolean, server_default=text("1"))
+    reproducible: Mapped[bool] = mapped_column(Boolean, server_default=text("1"))
+
+
+class FaceCollectionReportInput(Base):
+    __tablename__ = "face_collection_report_inputs"
+
+    report_id: Mapped[str] = mapped_column(ForeignKey("face_collection_reports.id", ondelete="CASCADE"),
+                                          primary_key=True)
+    sample_id: Mapped[str] = mapped_column(String(36), primary_key=True)  # Survives material cleanup.
+    label_revision: Mapped[int] = mapped_column(Integer)
+
+
+class FaceCollectionReportFace(Base):
+    """Immutable membership of either report gallery, even after the live face is gone."""
+    __tablename__ = "face_collection_report_faces"
+
+    report_id: Mapped[str] = mapped_column(ForeignKey("face_collection_reports.id", ondelete="CASCADE"),
+                                          primary_key=True)
+    gallery: Mapped[str] = mapped_column(String(2), primary_key=True)
+    face_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    embedding_sha256: Mapped[str] = mapped_column(String(64))
 

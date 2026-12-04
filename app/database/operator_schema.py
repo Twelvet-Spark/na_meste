@@ -3,10 +3,11 @@
 Validate each committed predecessor against its own DDL before upgrading.
 Recording metadata is installed explicitly by version 3, never via create_all.
 """
+from app.database import face_collection_schema
 from app.operator_settings import legacy_ai_camera_ids
 from app.time_utils import utcnow
 
-VERSION = 11
+VERSION = 12
 MAX_GROUP_ID = 2**53 - 1  # Exact JSON/JavaScript integer; also the .nmsetup ID limit.
 LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
     id INTEGER NOT NULL,
@@ -36,6 +37,21 @@ EMPLOYEE_V1_DDL = """CREATE TABLE employees (
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     PRIMARY KEY (id)
 )"""
+# The gallery table was emitted by the original ORM, not an operator migration.
+# Its deployed shape is required by v11/v12 and by camera origin foreign keys.
+_EMPLOYEE_FACES_OBJECTS = {
+    "employee_faces": ("table", """CREATE TABLE employee_faces (
+        id INTEGER NOT NULL,
+        employee_id INTEGER NOT NULL,
+        embedding BLOB NOT NULL,
+        thumbnail BLOB,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE CASCADE
+    )"""),
+    "ix_employee_faces_employee_id": ("index", "CREATE INDEX ix_employee_faces_employee_id "
+                                      "ON employee_faces (employee_id)"),
+}
 V1_TABLES = {
     "operator_schema": """CREATE TABLE operator_schema (
         id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
@@ -490,12 +506,16 @@ BEGIN
 END"""
 V11_TABLES = {**V10_TABLES, "operator_camera_incarnations": _CAMERA_INCARNATIONS_DDL}
 V11_TRIGGERS = {**V9_TRIGGERS, "operator_camera_incarnation_after_insert": _CAMERA_INCARNATION_TRIGGER}
+V12_TABLES = {**V11_TABLES, **face_collection_schema.TABLES}
+V12_INDEXES = {**V9_INDEXES, **face_collection_schema.INDEXES}
+V12_TRIGGERS = {**V11_TRIGGERS, **face_collection_schema.TRIGGERS}
+_FACE_OBJECTS = frozenset(face_collection_schema.TABLES) | face_collection_schema.INDEXES.keys() | face_collection_schema.TRIGGERS.keys()
 
 INDEXES = {1: {}, 2: {}, 3: V3_INDEXES, 4: V4_INDEXES, 5: V5_INDEXES, 6: V6_INDEXES, 7: V7_INDEXES,
-           8: V8_INDEXES, 9: V9_INDEXES, 10: V9_INDEXES, 11: V9_INDEXES}
+           8: V8_INDEXES, 9: V9_INDEXES, 10: V9_INDEXES, 11: V9_INDEXES, 12: V12_INDEXES}
 SCHEMAS = {1: V1_TABLES, 2: V2_TABLES, 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES, 6: V6_TABLES, 7: V7_TABLES,
-           8: V8_TABLES, 9: V9_TABLES, 10: V10_TABLES, 11: V11_TABLES}
-TABLES = frozenset(V8_TABLES.keys() | V11_TABLES.keys())
+           8: V8_TABLES, 9: V9_TABLES, 10: V10_TABLES, 11: V11_TABLES, 12: V12_TABLES}
+TABLES = frozenset(V8_TABLES.keys() | V12_TABLES.keys())
 
 
 def _refuse(detail):
@@ -556,12 +576,24 @@ def check_legacy_source_revisions(connection, installed):
             raise _refuse(f"camera {evidence[0]} is missing its persisted source revision")
 
 
+def _check_employee_faces(catalog, expected_triggers, sql_key):
+    stored = {name: (kind, sql) for name, (kind, sql, table) in catalog.items()
+              if table.lower() == "employee_faces" and name not in expected_triggers}
+    if stored.keys() != _EMPLOYEE_FACES_OBJECTS.keys():
+        raise _refuse("missing or unexpected employee_faces objects")
+    for name, (kind, ddl) in _EMPLOYEE_FACES_OBJECTS.items():
+        actual_kind, actual_ddl = stored[name]
+        if actual_kind != kind or sql_key(actual_ddl or "") != sql_key(ddl):
+            raise _refuse(f"{name} differs from the deployed employee_faces schema")
+
+
 def preflight(connection):
     from app.database.attendance_schema import PRESENCE_LAST_SEEN_DDL, PRESENCE_LAST_SEEN_INDEX, _catalog, _sql_key
 
     catalog = _catalog(connection)
     owned = {name for name, (_kind, _sql, table) in catalog.items()
-             if table in TABLES or name.startswith("operator_")}
+             if (table.lower() in TABLES or name.startswith("operator_")
+                 or name.lower().startswith("face_collection_") or name.lower() in _FACE_OBJECTS)}
     installed = 0
     if owned:
         if "operator_schema" not in catalog:
@@ -575,7 +607,8 @@ def preflight(connection):
         installed = versions[0][1]
         expected_tables = SCHEMAS[installed]
         expected_indexes = INDEXES[installed]
-        expected_triggers = V11_TRIGGERS if installed >= 11 else V9_TRIGGERS if installed >= 9 else {}
+        expected_triggers = (V12_TRIGGERS if installed == 12 else V11_TRIGGERS if installed == 11
+                             else V9_TRIGGERS if installed >= 9 else {})
         if owned != set(expected_tables) | set(expected_indexes) | set(expected_triggers):
             raise _refuse("partial or unexpected operator objects")
         for name, expected in expected_tables.items():
@@ -591,6 +624,7 @@ def preflight(connection):
             if stored is None or stored[0] != "trigger" or _sql_key(stored[1] or "") != _sql_key(expected):
                 raise _refuse(f"trigger {name} differs from committed version {installed}")
         if installed >= 11:
+            _check_employee_faces(catalog, expected_triggers, _sql_key)
             stored = catalog.get(PRESENCE_LAST_SEEN_INDEX)
             if (stored is None or stored[0] != "index" or stored[2] != "attendance_presence_segments"
                     or _sql_key(stored[1] or "") != _sql_key(PRESENCE_LAST_SEEN_DDL)):
@@ -606,7 +640,9 @@ def preflight(connection):
     expected = EMPLOYEE_V1_DDL if installed else LEGACY_EMPLOYEE_DDL
     if employee[0] != "table" or _sql_key(employee[1] or "") != _sql_key(expected):
         raise _refuse("employees differs from recognized legacy/operator version")
-    indexes = {name: stored for name, stored in catalog.items() if stored[2] == "employees" and name != "employees"}
+    indexes = {name: stored for name, stored in catalog.items()
+               if stored[2] == "employees" and name != "employees"
+               and not (installed >= 12 and name in face_collection_schema.TRIGGERS)}
     if set(indexes) != {"ix_employees_external_id"}:
         raise _refuse("unexpected or missing employee indexes/triggers")
     if _sql_key(indexes["ix_employees_external_id"][1] or "") != _sql_key(EMPLOYEE_INDEX):
@@ -730,6 +766,16 @@ def _install_camera_incarnations(connection):
 
 
 def install(connection, installed=0, *, attendance_installed=False):
+    if installed < 11:
+        _install_through_v11(connection, installed, attendance_installed)
+    for objects in (face_collection_schema.TABLES, face_collection_schema.INDEXES, face_collection_schema.TRIGGERS):
+        for ddl in objects.values():
+            connection.exec_driver_sql(ddl)
+    connection.exec_driver_sql("UPDATE operator_schema SET version=?,updated_at=? WHERE id=1",
+                               (VERSION, utcnow().isoformat(sep=" ")))
+
+
+def _install_through_v11(connection, installed, attendance_installed):
     now = utcnow().isoformat(sep=" ")
     if installed == 9:
         if connection.exec_driver_sql(
@@ -740,7 +786,6 @@ def install(connection, installed=0, *, attendance_installed=False):
                        f"SELECT {columns} FROM camera_groups")
     if installed in (9, 10):
         _install_camera_incarnations(connection)
-        connection.exec_driver_sql("UPDATE operator_schema SET version=?,updated_at=? WHERE id=1", (VERSION, now))
         return
     if installed == 0:
         for addition in EMPLOYEE_ADDITIONS:
@@ -748,7 +793,7 @@ def install(connection, installed=0, *, attendance_installed=False):
         for ddl in V10_TABLES.values():
             connection.exec_driver_sql(ddl)
         indexes = V9_INDEXES.values()
-        connection.exec_driver_sql("INSERT INTO operator_schema (id,version,updated_at) VALUES (1,?,?)", (VERSION, now))
+        connection.exec_driver_sql("INSERT INTO operator_schema (id,version,updated_at) VALUES (1,11,?)", (now,))
     else:
         _install_through_v8(connection, installed)
         for table in _V9_REMOVED:
@@ -765,7 +810,6 @@ def install(connection, installed=0, *, attendance_installed=False):
         # Dropping the rebuilt tables also dropped their indexes.
         indexes = (ddl for name, ddl in V9_INDEXES.items()
                    if name.startswith(("ix_human_visits_", "ix_camera_profiles_")))
-        connection.exec_driver_sql("UPDATE operator_schema SET version=?,updated_at=? WHERE id=1", (VERSION, now))
     for table in _LEGACY_GLOBAL_TABLES:
         connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
     for ddl in (*indexes, *V9_TRIGGERS.values()):

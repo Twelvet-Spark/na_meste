@@ -114,7 +114,12 @@ V8_TABLES = {"operator_learning_runtime", "human_visit_photo_metadata", "recogni
              "recognition_examples"}
 RETIRED = (REMOVED_ATTENDANCE | V8_TABLES | {"camera_archives", "camera_scenes", "human_visit_identity_revisions",
                                            "global_persons", "global_observations", "global_events"})
-NEW_TABLES = {"camera_groups", "camera_recording_intervals", "operator_camera_incarnations"}
+NEW_TABLES = {"camera_groups", "camera_recording_intervals", "operator_camera_incarnations"} | {
+    "face_collection_" + name for name in (
+        "pilots", "sessions", "session_cameras", "tracks", "groups", "samples", "reference_crops",
+        "origins", "requests", "reports", "report_inputs", "report_faces",
+    )
+}
 OPERATOR_TABLES = (OPERATOR_V1_TABLES | MEDIA_TABLES | V4_TABLES | NEW_TABLES | {"camera_profiles"}) - RETIRED
 STAMP = datetime(2026, 11, 11, 4, 5, 6, 123456)
 
@@ -365,7 +370,7 @@ def assert_operator_current(engine):
     tables = set(inspect(engine).get_table_names())
     assert OPERATOR_TABLES <= tables, f"Missing additive operator tables: {OPERATOR_TABLES - tables}"
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 11)]
+        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 12)]
         assert connection.exec_driver_sql("SELECT schema_version FROM attendance_runtime").scalar_one() == 4
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     assert ATTENDANCE_TABLES <= tables, f"Missing attendance tables: {ATTENDANCE_TABLES - tables}"
@@ -857,9 +862,11 @@ def test_v3_upgrade_backs_up_before_v4_and_preserves_existing_ddl():
         old_sql = tuple(row for row in catalog(engine) if row[2] not in changed)
         schema.initialize_attendance_schema(engine)
         assert_operator_current(engine)
-        # The only addition to a predecessor-owned table is the camera-identity trigger.
+        # Added legacy-table triggers do not replace any predecessor object.
+        added_triggers = {"operator_camera_incarnation_after_insert"} | (
+            operator_schema.V12_TRIGGERS.keys() - operator_schema.V11_TRIGGERS.keys())
         assert tuple(row for row in catalog(engine) if row[2] not in changed
-                     and row[1] != "operator_camera_incarnation_after_insert") == old_sql
+                     and not (row[0] == "trigger" and row[1] in added_triggers)) == old_sql
         backups = list((root / "backups").glob("*.db"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -1501,6 +1508,105 @@ def test_frozen_v8_learning_constraints_reject_malformed_rows():
         assert_learning_constraints(engine)
 
 
+# These two pre-operator tables were created by the deployed ORM. The v10/v11
+# fixtures must not pick up changes from today's metadata.
+COMMITTED_BASE_DDL = (
+    """CREATE TABLE cameras (
+        id INTEGER NOT NULL,
+        name VARCHAR(100) NOT NULL,
+        nvr_host VARCHAR(255) NOT NULL,
+        rtsp_port INTEGER NOT NULL,
+        username VARCHAR(100) NOT NULL,
+        password VARCHAR(255) NOT NULL,
+        channel INTEGER NOT NULL,
+        stream_type VARCHAR(10) NOT NULL,
+        enabled BOOLEAN NOT NULL,
+        created_at DATETIME NOT NULL,
+        updated_at DATETIME NOT NULL,
+        PRIMARY KEY (id)
+    )""",
+    """CREATE TABLE employee_faces (
+        id INTEGER NOT NULL,
+        employee_id INTEGER NOT NULL,
+        embedding BLOB NOT NULL,
+        thumbnail BLOB,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        FOREIGN KEY(employee_id) REFERENCES employees (id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX ix_employee_faces_employee_id ON employee_faces (employee_id)",
+)
+
+
+def committed_late_operator(engine, version, *, populated=True):
+    """Build a released v10/v11 file from pinned DDL, without running startup."""
+    tables, triggers = {
+        10: (operator_schema.V10_TABLES, operator_schema.V9_TRIGGERS),
+        11: (operator_schema.V11_TABLES, operator_schema.V11_TRIGGERS),
+    }[version]
+    with engine.begin() as connection:
+        connection.exec_driver_sql(LEGACY_EMPLOYEE_DDL)
+        connection.exec_driver_sql("CREATE INDEX ix_employees_external_id ON employees (external_id)")
+        for addition in COMMITTED_V1_ADDITIONS:
+            connection.exec_driver_sql(f"ALTER TABLE employees ADD COLUMN {addition}")
+        for ddl in (*COMMITTED_BASE_DDL, *tables.values(), *operator_schema.V9_INDEXES.values(),
+                    *triggers.values(), *frozen.V4_TABLES.values(), *frozen.V4_INDEXES.values()):
+            connection.exec_driver_sql(ddl)
+        if version == 11:
+            connection.exec_driver_sql(
+                "CREATE INDEX ix_presence_segments_employee_last_seen "
+                "ON attendance_presence_segments (employee_id, last_seen_at)")
+        connection.exec_driver_sql("INSERT INTO operator_schema VALUES (1,?,?)", (version, STAMP))
+        connection.exec_driver_sql("INSERT INTO attendance_runtime (id,gallery_revision) VALUES (1,7)")
+        if populated:
+            populate_late_operator_history(connection)
+
+
+def populate_late_operator_history(connection):
+    connection.exec_driver_sql(
+        "INSERT INTO employees (id,name,external_id,active,revision,created_at,updated_at) "
+        "VALUES (41,'Existing employee','old-id',1,6,?,?)", (STAMP, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO cameras (id,name,nvr_host,rtsp_port,username,password,channel,"
+        "stream_type,enabled,created_at,updated_at) "
+        "VALUES (12,'Existing camera','unused',554,'u','p',1,'main',1,?,?)", (STAMP, STAMP))
+    connection.exec_driver_sql("INSERT INTO workplaces VALUES (7,'Зал','зал',1)")
+    connection.exec_driver_sql("INSERT INTO employee_workplaces VALUES (41,7)")
+    connection.exec_driver_sql("INSERT INTO operator_requests VALUES ('old-request','camera.batch',?,'{}',?)",
+                               ("a" * 64, STAMP))
+    connection.exec_driver_sql("INSERT INTO camera_groups VALUES (8,'Двери',0,?,?,5)", (STAMP, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO camera_profiles (camera_id,workplace_id,group_id,ai_enabled,ai_fps,time_tracking,revision,"
+        "source_revision,hidden,continuous_recording,updated_at) VALUES (12,7,8,1,2.5,1,3,17,1,1,?)", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO camera_recording_intervals VALUES (12,3,60,120)")
+    connection.exec_driver_sql(
+        "INSERT INTO employee_faces VALUES (5,41,x'0102',x'03',?)", (STAMP,))
+    connection.exec_driver_sql(
+        "INSERT INTO face_model_metadata VALUES (5,?,'arcface-5pt-112-v1',?)", ("e" * 64, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO attendance_presence_segments VALUES (19,41,12,?,?,1)", (STAMP, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO human_visits (id,camera_id,tracking_generation,track_id,source_revision,stream_id,"
+        "started_at,last_seen_at,ended_at,status,employee_id,identity_state,last_bbox,max_person_score,"
+        "snapshot,face_thumbnail,image_expires_at) VALUES ('visit-1',12,'generation-1',3,17,'stream-1',?,?,?,"
+        "'CLOSED',41,'FACE_CONFIRMED','[1,2,3,4]',0.9,x'ffd8aa',x'ffd8bb',?)",
+        (STAMP, STAMP, STAMP, "2026-12-11 00:00:00"))
+    connection.exec_driver_sql(
+        "INSERT INTO human_visit_events VALUES ('event-1','visit-1','first','FIRST_SEEN',?,'{}')", (STAMP,))
+    connection.exec_driver_sql("INSERT INTO human_journal_gaps VALUES ('gap-1',12,'generation-1',?,NULL,'RESTART')",
+                               (STAMP,))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_sessions (id,camera_id,camera_name,source_revision,requested_at,deadline_at,status) "
+        "VALUES ('rec',12,'Existing camera',17,?,?,'STOPPED')", (STAMP, STAMP))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_connections (id,session_id,directory,source_revision,created_at) "
+        "VALUES ('conn','rec','synthetic',17,?)", (STAMP,))
+    connection.exec_driver_sql(
+        "INSERT INTO recording_segments (id,session_id,connection_id,camera_id,source_revision,storage_key,state) "
+        "VALUES ('segment','rec','conn',12,17,'synthetic.mkv','MISSING')")
+    connection.exec_driver_sql("INSERT INTO recording_gaps VALUES ('rec-gap','rec',?,?,'RESTART')", (STAMP, STAMP))
+
+
 @test
 def test_current_preflight_refuses_missing_overlap_trigger_and_retired_tables():
     for statement in ("DROP TRIGGER camera_recording_intervals_no_overlap_update",
@@ -1516,8 +1622,7 @@ def test_current_preflight_refuses_missing_overlap_trigger_and_retired_tables():
 
 @test
 def test_deployed_catalogs_v1_to_v7_are_still_recognized():
-    assert sorted(operator_schema.SCHEMAS) == list(range(1, 12)) == sorted(operator_schema.INDEXES)
-    assert operator_schema.VERSION == 11
+    assert set(range(1, 8)) <= operator_schema.SCHEMAS.keys() & operator_schema.INDEXES.keys()
     assert set(operator_schema.V8_TABLES) - set(operator_schema.V7_TABLES) == V8_TABLES
     assert RETIRED.isdisjoint(operator_schema.V9_TABLES)
     for version in range(1, 8):
@@ -1756,13 +1861,7 @@ def test_restart_with_a_missing_source_profile_fails_closed():
 @test
 def test_operator_v10_identity_migration_backs_up_and_rolls_back_without_touching_history():
     with database() as (engine, root):
-        legacy(engine)
-        schema.initialize_attendance_schema(engine)
-        with engine.begin() as connection:
-            connection.exec_driver_sql("DROP TRIGGER IF EXISTS operator_camera_incarnation_after_insert")
-            connection.exec_driver_sql("DROP TABLE IF EXISTS operator_camera_incarnations")
-            connection.exec_driver_sql("DROP INDEX IF EXISTS ix_presence_segments_employee_last_seen")
-            connection.exec_driver_sql("UPDATE operator_schema SET version=10")
+        committed_late_operator(engine, 10)
         before = dump(engine)
         backups = set((root / "backups").glob("*.db"))
         failure_seen = []

@@ -21,7 +21,8 @@ from app.ai.face_recognition import EmbeddingStore, normalized_embedding, stored
 from app.config import settings
 from app.database.database import immediate_session
 from app.database.models import (
-    AttendanceRuntime, Employee, EmployeeFace, EmployeeWorkplace, FaceModelMetadata,
+    AttendanceRuntime, Employee, EmployeeFace, EmployeeWorkplace, FaceCollectionOrigin, FaceCollectionSample,
+    FaceModelMetadata,
     HumanVisit, HumanVisitEvent, OperatorRequest, PresenceSegment, Workplace,
 )
 from app.services.attendance_evidence import encode_evidence
@@ -400,6 +401,9 @@ def delete_employee(db: Session, employee: Employee, *, has_pending=None):
                        ).first())
             if history:
                 raise HTTPException(409, "У сотрудника есть история; отключите активность вместо удаления")
+            if (writer.query(FaceCollectionSample.id).filter_by(labeled_employee_id=employee_id).first()
+                    or writer.query(FaceCollectionOrigin.face_id).filter_by(employee_id=employee_id).first()):
+                raise HTTPException(409, "Сначала отзовите камерные эталоны и очистите разметку сотрудника")
             writer.query(EmployeeFace).filter_by(employee_id=employee_id).delete()
             writer.query(EmployeeWorkplace).filter_by(employee_id=employee_id).delete()
             writer.delete(current)

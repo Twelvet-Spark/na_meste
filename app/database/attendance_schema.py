@@ -13,7 +13,7 @@ from sqlalchemy import Engine
 
 from app.config import BASE_DIR
 from app.database.database import Base, register_sqlite_collations
-from app.database import attendance_schema_frozen as frozen
+from app.database import attendance_schema_frozen as frozen, face_collection_schema
 from app.database import models  # register all original and attendance tables
 from app.time_utils import utcnow
 
@@ -25,7 +25,7 @@ _KNOWN_TABLES = frozenset(frozen.V1_TABLES) | frozenset(frozen.V3_TABLES) | {"wo
 # predates the first operator schema; 0/0 may be empty or pre-attendance.
 _ATTENDANCE_BY_OPERATOR = {
     0: {0, 1}, 1: {1}, 2: {1}, 3: {1}, 4: {1},
-    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4}, 10: {4}, 11: {4},
+    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4}, 10: {4}, 11: {4}, 12: {4},
 }
 # Plain (employee, last sighting) index for bounded "who is present now" lookups. It is
 # not part of frozen attendance v4; operator v11 requires it and installs it in the same
@@ -173,6 +173,15 @@ def _backup(connection) -> Path:
     return backup_path
 
 
+def _require_foreign_keys(connection, table=None):
+    pragma = "PRAGMA main.foreign_key_check"
+    if table is not None:
+        pragma += f'("{table}")'
+    violation = connection.exec_driver_sql(pragma).first()
+    if violation is not None:
+        raise _refuse(f"foreign key violation in {violation[0]} referencing {violation[2]}")
+
+
 def initialize_attendance_schema(engine: Engine) -> None:
     """Validate both schemas before installing either on one backed-up transaction."""
     if engine.dialect.name != "sqlite":
@@ -191,8 +200,14 @@ def initialize_attendance_schema(engine: Engine) -> None:
             if attendance not in _ATTENDANCE_BY_OPERATOR[operator_installed]:
                 raise _refuse(f"inconsistent attendance/operator versions ({attendance}/{operator_installed})")
             if attendance == SCHEMA_VERSION and operator_installed == operator_schema.VERSION:
+                # Check live gallery/collection references without scanning old visit,
+                # recording and attendance histories on every restart.
+                for table in ("employee_faces", "face_model_metadata", *face_collection_schema.TABLES):
+                    _require_foreign_keys(connection, table)
                 connection.commit()
                 return
+            if operator_installed == 11:
+                _require_foreign_keys(connection)
             operator_schema.check_legacy_source_revisions(connection, operator_installed)
             if _has_rows(connection):
                 _backup(connection)
@@ -210,9 +225,7 @@ def initialize_attendance_schema(engine: Engine) -> None:
             if (_preflight(connection) != SCHEMA_VERSION
                     or operator_schema.preflight(connection) != operator_schema.VERSION):
                 raise _refuse("installation did not reach the current versions")
-            violation = connection.exec_driver_sql("PRAGMA foreign_key_check").first()
-            if violation is not None:
-                raise _refuse(f"migration would leave a foreign key violation in {violation[0]}")
+            _require_foreign_keys(connection)
             connection.commit()
         except BaseException:
             connection.rollback()
