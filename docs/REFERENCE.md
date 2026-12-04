@@ -522,6 +522,12 @@ ffprobe -v error -rtsp_transport tcp -select_streams v:0 \
 кроме `RECORD_ON`/`RECORD_OFF`: режим записи меняют в виджете записи.
 `POST /api/cameras/{id}/reconnect` возвращает 409, если камера отключена или не запущена.
 
+`GET /api/cameras/{id}/frame` отдаёт свежий нативный кадр камеры как JSON:
+`jpeg_base64`, `width`, `height`, `seq`, `received_at`, `source_revision`, `stream_id`.
+Его использует «Зафиксировать кадр» на странице камеры; найденное лицо добавляется
+обычным `PUT /api/employees/{id}/faces`. `GET /api/cameras/{id}/snapshot` по-прежнему
+возвращает тот же кадр как `image/jpeg` (`size=native` по умолчанию).
+
 `camera.ai` в списке и карточке: `status` (`DISABLED`, `OFF`, `UNAVAILABLE`,
 `WAITING`, `PROCESSING`, `DEGRADED`, `ERROR`), `reason_codes`, `target_fps`
 (настройка камеры или общая частота для включённой камеры с AI),
@@ -553,6 +559,7 @@ curl -X POST http://localhost:8000/api/cameras/1/test -H "X-Operator-Request: 1"
 curl http://localhost:8000/api/cameras/1/status
 curl http://localhost:8000/api/cameras/1/detections     # текущие люди (треки)
 curl -m 3 http://localhost:8000/api/cameras/1/stream -o stream.bin
+curl http://localhost:8000/api/cameras/1/frame            # JSON с нативным кадром для «Фото сотрудника из кадра»
 curl -X POST http://localhost:8000/api/cameras/1/reconnect -H "X-Operator-Request: 1"
 
 # CGI-обнаружение; отсутствие разрешения не мешает ручному вводу каналов.
