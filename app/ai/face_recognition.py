@@ -76,11 +76,18 @@ class EmbeddingStore:
         self._names: dict[int, str] = {}
         self._active_ids: frozenset[int] = frozenset()
         self._revision = 0
+        self._has_snapshot = False
 
     @property
     def revision(self) -> int:
         with self._lock:
             return self._revision
+
+    @property
+    def has_snapshot(self) -> bool:
+        """A successful refresh may publish zero faces, even at revision zero."""
+        with self._lock:
+            return self._has_snapshot
 
     def is_active(self, employee_id: int) -> bool:
         with self._lock:
@@ -141,6 +148,7 @@ class EmbeddingStore:
                 self._names = names
                 self._active_ids = active_ids
                 self._revision = revision
+                self._has_snapshot = True
         logger.info("Эмбеддинги перезагружены: %d лиц, %d активных сотрудников, revision=%d",
                     len(vectors), len(active_ids), revision)
         return len(vectors)

@@ -22,6 +22,9 @@ class ReaderManager:
         self._readers: dict[int, RTSPReader] = {}
         self._published_sources: dict[int, CameraSource | CameraDeletion] = {}
         self._lock = threading.RLock()
+        # Decoder teardown may wait for FFmpeg or an in-flight collection
+        # commit. Neither belongs under the lookup lock used on every AI frame.
+        self._reader_index_lock = threading.Lock()
         self.jpeg_cache = JPEGCache()
         self._ffmpeg, self._ffprobe = resolve_ffmpeg()
         if not self._ffmpeg or not self._ffprobe:
@@ -76,6 +79,7 @@ class ReaderManager:
                 camera.password, camera.channel, camera.stream_type,
             ),
             source_revision=camera.source_revision,
+            source_incarnation=camera.incarnation,
             ffmpeg_path=self._ffmpeg,
             ffprobe_path=self._ffprobe,
             target_fps=settings.stream_output_fps,
@@ -84,10 +88,11 @@ class ReaderManager:
             max_reconnect_delay=settings.rtsp_reconnect_max_delay,
             frame_stall_timeout=settings.frame_stall_timeout,
         )
-        self._readers[camera.id] = reader
         # Starting is inside the publication lock too: an older delayed start
         # must not run after a newer reader has already replaced it.
         reader.start()
+        with self._reader_index_lock:
+            self._readers[camera.id] = reader
         logger.info("Ридер камеры #%d «%s» запущен", camera.id, camera.name)
         return reader
 
@@ -101,12 +106,12 @@ class ReaderManager:
             self._stop_locked(deletion.id)
 
     def get(self, camera_id: int) -> Optional[RTSPReader]:
-        with self._lock:
+        with self._reader_index_lock:
             return self._readers.get(camera_id)
 
     def reader_ids(self) -> list[int]:
         """Идентификаторы камер с активными ридерами (для AI-воркера)."""
-        with self._lock:
+        with self._reader_index_lock:
             return list(self._readers.keys())
 
     def restart(self, camera_id: int) -> bool:
@@ -128,7 +133,8 @@ class ReaderManager:
                 # Keep the revision watermark even when no reader remains.
                 self._stop_locked(camera.id)
             elif (reader is None or changed_fields is None or changed_fields & CONNECTION_FIELDS
-                  or reader.source_revision != camera.source_revision):
+                  or reader.source_revision != camera.source_revision
+                  or getattr(reader, "source_incarnation", None) != camera.incarnation):
                 self._start_locked(camera)
             else:
                 reader.name = camera.name
@@ -155,15 +161,16 @@ class ReaderManager:
 
     def stop_all(self) -> None:
         with self._lock:
-            readers = list(self._readers.values())
-            self._readers.clear()
+            ids = self.reader_ids()
+            for camera_id in ids:
+                self._stop_locked(camera_id)
             self.jpeg_cache.clear()
-        for reader in readers:
-            reader.stop()
-        logger.info("Все ридеры остановлены (%d)", len(readers))
+        logger.info("Все ридеры остановлены (%d)", len(ids))
 
     def _stop_locked(self, camera_id: int) -> None:
-        self.jpeg_cache.invalidate(camera_id)
-        reader = self._readers.pop(camera_id, None)
+        reader = self._readers.get(camera_id)
         if reader:
             reader.stop()
+            with self._reader_index_lock:
+                del self._readers[camera_id]
+        self.jpeg_cache.invalidate(camera_id)

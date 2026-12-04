@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -95,6 +96,7 @@ class FramePacket:
     received_at: datetime
     received_mono: float
     frame: np.ndarray
+    camera_name: str | None = None
 
 
 class FrameBuffer:
@@ -107,13 +109,13 @@ class FrameBuffer:
 
     def put(
         self, frame: np.ndarray, *, stream_id: str, source_revision: int,
-        received_at: datetime, received_mono: float,
+        received_at: datetime, received_mono: float, camera_name: str | None = None,
     ) -> int:
         with self._cond:
             frame.setflags(write=False)
             self._seq += 1
             self._packet = FramePacket(
-                stream_id, source_revision, self._seq, received_at, received_mono, frame,
+                stream_id, source_revision, self._seq, received_at, received_mono, frame, camera_name,
             )
             self._cond.notify_all()
             return self._seq
@@ -162,6 +164,7 @@ class RTSPReader:
         rtsp_url: str,
         *,
         source_revision: int,
+        source_incarnation: str | None = None,
         ffmpeg_path: Optional[str],
         ffprobe_path: Optional[str],
         target_fps: float = 15,
@@ -174,6 +177,7 @@ class RTSPReader:
         self.name = name
         self.rtsp_url = rtsp_url
         self.source_revision = source_revision
+        self.source_incarnation = source_incarnation
 
         self._ffmpeg = ffmpeg_path
         self._ffprobe = ffprobe_path
@@ -190,6 +194,10 @@ class RTSPReader:
         self._connect_timeout = connect_timeout
         self._max_reconnect_delay = max_reconnect_delay
         self._stall_timeout = frame_stall_timeout
+        # Only stream transitions and the final capture metadata commit use
+        # this lock. Normal frame publication/readers never wait for SQLite.
+        self._capture_stream_lock = threading.Lock()
+        self._capture_stream_id = None
 
         self.buffer = FrameBuffer()
 
@@ -237,7 +245,9 @@ class RTSPReader:
 
     def stop(self, timeout: float = 5.0) -> None:
         """Корректная остановка: сигнал + гашение ffmpeg + join потоков."""
-        self._stop_event.set()
+        with self._capture_stream_lock:
+            self._stop_event.set()
+            self._capture_stream_id = None
         self.buffer.clear()
         with self._proc_lock:
             self._terminate_process()
@@ -247,6 +257,12 @@ class RTSPReader:
             self._watchdog_thread.join(timeout=1.0)
         self._set_status(CameraStatus.OFFLINE)
         self.buffer.clear()
+
+    @contextmanager
+    def collection_stream_guard(self, stream_id: str):
+        """Fence a short metadata commit against stop or reconnection."""
+        with self._capture_stream_lock:
+            yield self._capture_stream_id == stream_id and not self._stop_event.is_set()
 
     # Требуемый интерфейс ридера
     def connect(self) -> None:
@@ -418,10 +434,15 @@ class RTSPReader:
                     break
                 received_mono = time.monotonic()
                 received_at = utcnow()
+                camera_name = self.name
                 if self._stop_event.is_set():
                     raise StopRequested()
                 frame = np.frombuffer(chunk, dtype=np.uint8).reshape((height, width, 3))
                 if not got_frame:
+                    with self._capture_stream_lock:
+                        if self._stop_event.is_set():
+                            raise StopRequested()
+                        self._capture_stream_id = stream_id
                     got_frame = True
                     self._attempt_got_frame = True
                     self._received_any_frame = True
@@ -434,11 +455,13 @@ class RTSPReader:
                 self._on_frame(received_at, received_mono)
                 self.buffer.put(
                     frame, stream_id=stream_id, source_revision=self.source_revision,
-                    received_at=received_at, received_mono=received_mono,
+                    received_at=received_at, received_mono=received_mono, camera_name=camera_name,
                 )
             if self._stop_event.is_set():
                 raise StopRequested()
         finally:
+            with self._capture_stream_lock:
+                self._capture_stream_id = None
             self.buffer.clear()
             self.decoder_mode = None
             self._set_status(

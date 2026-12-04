@@ -36,13 +36,14 @@ class CameraSource:
     # An INSERT is a new incarnation even when SQLite reuses both ID and
     # creation timestamp. Its deletion predecessor may not be published yet.
     is_creation: bool = False
+    incarnation: str | None = None
 
     @property
     def has_password(self) -> bool:
         return bool(self.password)
 
     @classmethod
-    def from_camera(cls, camera: "Camera", *, source_revision: int,
+    def from_camera(cls, camera: "Camera", *, source_revision: int, incarnation: str,
                     publication_sequence: int = 0, is_creation: bool = False) -> "CameraSource":
         """Call while the camera and its revision share one database snapshot."""
         return cls(id=camera.id, name=camera.name, nvr_host=camera.nvr_host,
@@ -50,4 +51,4 @@ class CameraSource:
                    channel=camera.channel, stream_type=camera.stream_type, enabled=camera.enabled,
                    created_at=camera.created_at, updated_at=camera.updated_at,
                    source_revision=source_revision, publication_sequence=publication_sequence,
-                   is_creation=is_creation)
+                   is_creation=is_creation, incarnation=incarnation)

@@ -72,8 +72,11 @@ class SettingsRuntime:
                 replace_models or refresh_faces or "ai_fps" in updates or "journal_image_keep_days" in updates)
             if at_boundary and not worker.batch_boundary.acquire(timeout=2):
                 raise HTTPException(503, "OPERATOR_SETTINGS_AI_BUSY")
+            collection = getattr(state, "face_collection", None)
             try:
-                yield  # atomic file replacement and publication of the validated settings
+                # The caller enters this only for the in-memory publication,
+                # after persisting the file; the batch boundary stays closed.
+                yield collection.capture_policy_guard() if refresh_faces and collection is not None else None
                 if "journal_image_keep_days" in updates:
                     state.human_journal.configure_image_retention(candidate.journal_image_keep_days)
                 if at_boundary:
@@ -148,6 +151,8 @@ class SettingsRuntime:
                     config=candidate, require_faces=True, model_source=verified_source)
                 if worker is None or worker.service.faces.model_id != enroll.model_id:
                     raise RuntimeError("Live models unavailable")
+                if candidate.face_collection_enabled:
+                    worker.collection_provider = lambda: state.face_collection
             face_bytes.clear()
             _warm_models(candidate, worker, enroll)
             providers = loaded_providers(detector=worker.service.detector if worker is not None else None,

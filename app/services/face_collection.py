@@ -1,7 +1,7 @@
 """Explicit collection windows and a single, bounded writer for private face material."""
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -68,6 +68,7 @@ class CaptureToken:
     model_id: str
     alignment_id: str
     gallery_revision: int
+    inference_policy: tuple[int, float, float, int, float, float, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +103,7 @@ class _Queued:
     token: CaptureToken
     sample: CaptureSample
     size: int
+    capture_guard: Callable[[], AbstractContextManager[bool]] | None
 
 
 class _Discard(Exception):
@@ -138,6 +140,7 @@ class FaceCollection:
                                           min_free_bytes=config.face_collection_min_free_bytes)
         self._is_connected = is_connected
         self._lifecycle = Lock()
+        self._capture_commit = Lock()
         self._storage = RLock()
         self._condition = Condition()
         self._thread: Thread | None = None
@@ -158,6 +161,12 @@ class FaceCollection:
         The queue mutex never protects DB writes or filesystem work.
         """
         with self._storage:
+            yield
+
+    @contextmanager
+    def capture_policy_guard(self):
+        """Fence in-memory settings publication against the durable capture commit."""
+        with self._capture_commit:
             yield
 
     def sample_expiry(self, captured_at: datetime, decision: str) -> datetime:
@@ -185,7 +194,7 @@ class FaceCollection:
         with self._lifecycle:
             if self._thread is None:
                 return
-            with self._condition:
+            with self._capture_commit, self._condition:
                 self._running = False
                 self._tokens.clear()
                 self._drop_pending_locked(None, "SHUTDOWN")
@@ -227,6 +236,10 @@ class FaceCollection:
 
                 cameras = self._start_cameras(db, payload["cameras"], self.clock())
                 baseline = face_baseline.snapshot(db, model_id, self.config)
+                policy = baseline["capture_policy"]
+                inference_policy = (policy["min_face_size"], policy["live_threshold"], baseline["min_margin"],
+                                    policy["min_confirmations"], policy["retry_interval"], policy["face_window"],
+                                    policy["recheck_interval"])
                 if gallery_revision is not None and gallery_revision != baseline["g0_revision"]:
                     raise FaceCollectionError("GALLERY_UNAVAILABLE", "Галерея распознавания ещё не готова.", 503)
                 now = self.clock()
@@ -263,6 +276,7 @@ class FaceCollection:
                         self._tokens[camera.id] = CaptureToken(
                             session_id, pilot_id, camera.id, camera.incarnation, camera.source_revision, now, end,
                             baseline["model_id"], baseline["alignment_id"], baseline["g0_revision"],
+                            inference_policy,
                         )
             return result
 
@@ -302,7 +316,7 @@ class FaceCollection:
 
     def stop_session(self, session_id: str) -> dict:
         # Revoke capture immediately, even if a writer is inside material.put().
-        with self._condition:
+        with self._capture_commit, self._condition:
             cutoff = self.clock()
             if any(token.session_id == session_id for token in self._tokens.values()):
                 self._pending_stops.setdefault(session_id, cutoff)
@@ -467,8 +481,9 @@ class FaceCollection:
                 return token
         return None
 
-    def submit(self, token: CaptureToken, sample: CaptureSample) -> bool:
-        """Try to enqueue the original bytes without waiting for space, SQLite or disk."""
+    def submit(self, token: CaptureToken, sample: CaptureSample, *,
+               capture_guard: Callable[[], AbstractContextManager[bool]] | None = None) -> bool:
+        """Enqueue without waiting for space or I/O; only the writer rechecks the live source."""
         size = len(sample.jpeg) + len(sample.vector)
         with self._condition:
             reason = self._admission_reason_locked(token, sample)
@@ -479,7 +494,7 @@ class FaceCollection:
                 self._lose_locked(token.session_id, reason)
                 return False
             self._pending_bytes += size
-            self._queue.append(_Queued(token, sample, size))
+            self._queue.append(_Queued(token, sample, size, capture_guard))
             self._condition.notify()
             return True
 
@@ -496,11 +511,19 @@ class FaceCollection:
             return "BASELINE_CHANGED"
         return self._pressure[0] if self._pressure is not None else None
 
-    def _ensure_admitted(self, token: CaptureToken, sample: CaptureSample) -> None:
+    def _ensure_token(self, item: _Queued) -> None:
         with self._condition:
-            reason = self._admission_reason_locked(token, sample)
+            reason = self._admission_reason_locked(item.token, item.sample)
         if reason is not None:
             raise _Discard(reason)
+
+    def _ensure_source(self, item: _Queued, commit: ExitStack) -> None:
+        # Do not run runtime source checks under the inference queue mutex.
+        if item.capture_guard is not None:
+            if not commit.enter_context(item.capture_guard()):
+                raise _Discard("CAPTURE_STALE")
+        elif not self._connected(item.token.camera_id, item.token.source_revision):
+            raise _Discard("CAMERA_OFFLINE")
 
     def _record_losses_locked(self, session_id: str, status: str) -> Counter[str]:
         if len(self._losses) >= _LOSS_SESSIONS:
@@ -564,7 +587,7 @@ class FaceCollection:
         token, sample = item.token, item.sample
         with self.storage_guard():
             try:
-                self._write_sample(token, sample)
+                self._write_sample(item)
             except _Discard as exc:
                 reason = str(exc)
             except InvalidMaterial:
@@ -583,7 +606,11 @@ class FaceCollection:
             with self._condition:
                 self._lose_locked(token.session_id, reason)
 
-    def _write_sample(self, token: CaptureToken, sample: CaptureSample) -> None:
+    def _write_sample(self, item: _Queued) -> None:
+        self._ensure_token(item)
+        with ExitStack() as check:
+            self._ensure_source(item, check)
+        token, sample = item.token, item.sample
         track_key = dict(
             pilot_id=token.pilot_id, camera_incarnation=token.incarnation, source_revision=token.source_revision,
             stream_id=sample.stream_id, tracking_generation=sample.tracking_generation, track_id=sample.track_id,
@@ -594,16 +621,16 @@ class FaceCollection:
             self._sample_slot(db, token, sample, track_key)
 
         read_snapshot(self.engine, screen)
-        if not self._connected(token.camera_id, token.source_revision):
-            raise _Discard("CAMERA_OFFLINE")
-        self._ensure_admitted(token, sample)
+        self._ensure_token(item)
+        with ExitStack() as check:
+            self._ensure_source(item, check)
         published = self.material.put(sample.jpeg, sample.vector)
         replaced_key = None
         try:
-            if not self._connected(token.camera_id, token.source_revision):
-                raise _Discard("CAMERA_OFFLINE")
-            with immediate_session(self.engine) as db:
-                self._ensure_admitted(token, sample)
+            # Acquire the commit fences only after SQLite has acquired its write
+            # lock and flushed the rows. ExitStack keeps them through COMMIT.
+            with ExitStack() as commit, immediate_session(self.engine) as db:
+                self._ensure_token(item)
                 role, policy, margin, track, group, existing, worst = self._sample_slot(db, token, sample, track_key)
                 if any(old.crop_sha256 == published.crop_sha256 for old in existing):
                     raise _Discard("DUPLICATE")
@@ -634,10 +661,10 @@ class FaceCollection:
                     expires_at=self.sample_expiry(sample.captured_at, "UNLABELED"),
                     **candidates))
                 db.flush()
-                if not self._connected(token.camera_id, token.source_revision):
-                    raise _Discard("CAMERA_OFFLINE")
+                commit.enter_context(self.capture_policy_guard())
+                self._ensure_source(item, commit)
                 self._check_policy(policy, margin)
-                self._ensure_admitted(token, sample)
+                self._ensure_token(item)
         except BaseException:
             self.material.delete(published.key)
             raise

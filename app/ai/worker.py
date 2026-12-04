@@ -8,9 +8,12 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timezone
 from typing import Optional
+from weakref import ref
 
 import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,6 +33,7 @@ from app.database.models import (
 )
 from app.rtsp.manager import ReaderManager
 from app.rtsp.reader import CameraStatus
+from app.services.face_collection import CaptureSample, FaceCollection
 
 logger = logging.getLogger("app.ai.worker")
 
@@ -180,6 +184,7 @@ class AIWorker(threading.Thread):
         super().__init__(name="ai-worker", daemon=True)
         self.manager, self.service, self.presence = manager, service, presence
         self.state, self.journal = detection_state, journal
+        self.collection_provider: Callable[[], FaceCollection | None] | None = None
         self._journal_generations = {}
         self._visit_bindings = OrderedDict()
         self._identities = OrderedDict()
@@ -187,6 +192,9 @@ class AIWorker(threading.Thread):
         self._start_gate = threading.Event()
         self._start_gate.set()
         self.batch_boundary = threading.Lock()
+        self._collection_commit = threading.Lock()
+        self._camera_commit_locks = {}
+        self._pending_resets = {}
         self._retiring = False
         self._processed_before_reload = None
         self._last_seq = {}
@@ -201,7 +209,8 @@ class AIWorker(threading.Thread):
         self._runnable_ids = set()
 
     def stop(self, timeout=None):
-        self._stop_event.set()
+        with self._collection_commit:
+            self._stop_event.set()
         self._start_gate.set()
         if self.ident is not None:
             # The producer must stop before its durable consumers drain.
@@ -220,8 +229,9 @@ class AIWorker(threading.Thread):
 
     def retire_at_boundary(self):
         """Caller holds batch_boundary; no admitted inference is interrupted."""
-        self._retiring = True
-        self._stop_event.set()
+        with self._collection_commit:
+            self._retiring = True
+            self._stop_event.set()
 
     def rebase_default_fps(self):
         now = time.monotonic()
@@ -259,8 +269,8 @@ class AIWorker(threading.Thread):
         return delay if delay > 0 else .001
 
     def flush(self, reason):
-        for camera_id in list(self._configurations):
-            self._reset_camera(camera_id, reason)
+        for camera_id in self._configurations.keys() | self._pending_resets.keys():
+            self._reset_camera(camera_id, reason, wait=True)
 
     def inference_snapshot(self):
         result = self.metrics.snapshots(time.monotonic())
@@ -280,22 +290,28 @@ class AIWorker(threading.Thread):
         return observation[1]
 
     def _is_current(self, camera_id, packet, config, reader, epoch, gallery_revision, configurations):
-        current_reader = self.manager.get(camera_id)
-        latest = current_reader.buffer.latest() if current_reader is not None else None
         return (
             not self._stop_event.is_set()
             and configurations.get(camera_id) == config and config.enabled
             and self._reset_epochs.get(camera_id, 0) == epoch
+            and camera_id not in self._pending_resets
             and (self.service.store.revision if self.service.store is not None else None) == gallery_revision
-            and current_reader is reader and reader.is_alive()
-            and reader.status() is CameraStatus.ONLINE
-            and reader.source_revision == config.source_revision
-            and latest is not None and latest.stream_id == packet.stream_id
-            and latest.source_revision == packet.source_revision == config.source_revision
+            and packet.source_revision == config.source_revision
+            and self._stream_is_current(camera_id, reader, packet.stream_id, packet.source_revision)
         )
+
+    def _stream_is_current(self, camera_id, reader, stream_id, source_revision):
+        if (self.manager.get(camera_id) is not reader or not reader.is_alive()
+                or reader.status() is not CameraStatus.ONLINE or reader.source_revision != source_revision):
+            return False
+        latest = reader.buffer.latest()
+        return latest is not None and latest.stream_id == stream_id and latest.source_revision == source_revision
 
     def step(self):
         now = time.monotonic()
+        if self._pending_resets:
+            for camera_id, reason in tuple(self._pending_resets.items()):
+                self._reset_camera(camera_id, reason)
         if self._face_probe is not None:
             self._face_probe.tick(now)
         for key, binding in tuple(self._visit_bindings.items()):
@@ -329,8 +345,12 @@ class AIWorker(threading.Thread):
                 for camera_id in list(self._configurations):
                     self._reset_camera(camera_id, "GALLERY_CHANGED")
                 self._gallery_revision = revision
+        provider = self.collection_provider
+        collection = provider() if provider is not None else None
         submissions = []
         for camera_id in selected:
+            if camera_id in self._pending_resets:
+                continue
             config = candidates[camera_id]
             reader = self.manager.get(camera_id)
             # Refresh the latest slot immediately before the native batch call.
@@ -338,14 +358,17 @@ class AIWorker(threading.Thread):
             if packet is None or packet.seq <= self._last_seq.get(camera_id, 0):
                 continue
             if self._streams.get(camera_id) != (packet.stream_id, packet.source_revision):
-                self._reset_camera(camera_id, "STREAM_RESET")
+                if not self._reset_camera(camera_id, "STREAM_RESET"):
+                    continue
                 self._streams[camera_id] = (packet.stream_id, packet.source_revision)
                 self.metrics.configure(camera_id, self._fps(config), time.monotonic())
             epoch = self._reset_epochs.get(camera_id, 0)
             if not self._is_current(camera_id, packet, config, reader, epoch, revision, configurations):
                 self._reset_camera(camera_id, "SOURCE_CHANGED")
                 continue
-            submissions.append((camera_id, packet, config, reader, epoch))
+            token = (self._capture_token(collection, camera_id, reader, packet, revision)
+                     if collection is not None else None)
+            submissions.append((camera_id, packet, config, reader, epoch, token))
             self.metrics.pending(camera_id, packet.received_mono)
             self.metrics.admit_packet(camera_id, packet, reader_token=id(reader))
         if not submissions:
@@ -354,17 +377,18 @@ class AIWorker(threading.Thread):
         started = time.monotonic()
         try:
             outcomes = self.service.process_batch([
-                RecognitionInput(camera_id, packet) for camera_id, packet, _config, _reader, _epoch in submissions])
+                RecognitionInput(camera_id, packet, collect_faces=token is not None)
+                for camera_id, packet, _config, _reader, _epoch, token in submissions])
             if len(outcomes) != len(submissions):
                 raise ValueError("Recognition batch omitted a camera")
             completed = time.monotonic()
             # A face failure does not invalidate the person batch or its throughput.
             self._face_observation = (completed, any(outcome.face_unavailable for outcome in outcomes))
-            self._publish_outcomes(submissions, outcomes, revision, started, completed)
+            self._publish_outcomes(submissions, outcomes, revision, started, completed, collection)
         except Exception:
             logger.exception("Inference batch unavailable")
             completed = time.monotonic()
-            for camera_id, packet, config, _reader, _epoch in submissions:
+            for camera_id, packet, config, _reader, _epoch, _token in submissions:
                 window = self._face_probe.window_for(camera_id) if self._face_probe is not None else None
                 if window is not None:
                     window.frames += 1
@@ -381,14 +405,30 @@ class AIWorker(threading.Thread):
         self.metrics.snapshots(time.monotonic())
         return True
 
-    def _publish_outcomes(self, submissions, outcomes, revision, started, completed):
+    def _capture_token(self, collection, camera_id, reader, packet, revision):
+        if packet.camera_name is None:
+            return None
+        token = collection.capture_token(camera_id, packet.source_revision)
+        if (token is not None and token.incarnation == reader.source_incarnation
+                and token.start_utc <= packet.received_at < token.end_utc
+                # SettingsRuntime holds batch_boundary while changing the live policy.
+                and token.inference_policy == self.service.collection_policy
+                and token.gallery_revision == revision and self.service.collection_ready()):
+            faces = self.service.faces
+            if (faces.model_id, faces.alignment_id) == (token.model_id, token.alignment_id):
+                return token
+        return None
+
+    def _publish_outcomes(self, submissions, outcomes, revision, started, completed, collection):
         with publication_guard(self.presence.engine):
             configurations = self._read_configurations()
             self._drain_journal(configurations)
             for submission, outcome in zip(submissions, outcomes):
-                camera_id, packet, config, reader, epoch = submission
+                camera_id, packet, config, reader, epoch, token = submission
                 fps = self._fps(config)
                 skipped = self.scheduler.advance(camera_id, fps, completed)
+                if camera_id in self._pending_resets:
+                    continue
                 if not self._is_current(camera_id, packet, config, reader, epoch, revision, configurations):
                     self._reset_camera(camera_id, "SOURCE_CHANGED")
                     continue
@@ -411,6 +451,52 @@ class AIWorker(threading.Thread):
                     window = self._face_probe.window_for(camera_id)
                     if window is not None:
                         window.observe(outcome, self.service.min_confidence)
+                if token is not None and outcome.collection_candidates:
+                    self._offer_collection(collection, token, camera_id, reader, packet, epoch, outcome)
+
+    def _offer_collection(self, collection, token, camera_id, reader, packet, epoch, outcome):
+        provider = self.collection_provider
+        if provider is None or provider() is not collection or not self.service.collection_ready():
+            return
+        faces = self.service.faces
+        if (faces.model_id, faces.alignment_id) != (token.model_id, token.alignment_id):
+            return
+        # The writer may outlive this stream or worker. Retain only value
+        # metadata and weak references, never a packet, reader buffer or model.
+        worker_ref, reader_ref, collection_ref = ref(self), ref(reader), ref(collection)
+        stream_id = packet.stream_id
+        gallery_revision = token.gallery_revision
+        camera_commit = self._camera_commit_locks.get(camera_id)
+        if camera_commit is None:
+            camera_commit = self._camera_commit_locks[camera_id] = threading.Lock()
+
+        @contextmanager
+        def capture_guard():
+            worker, source = worker_ref(), reader_ref()
+            if worker is None or source is None:
+                yield False
+                return
+            # No manager lock: reader replacement may be waiting for its reader
+            # to stop. Neither of these locks is needed by same-generation frames.
+            with (worker._collection_commit, camera_commit,
+                  source.collection_stream_guard(stream_id) as stream_current):
+                provider, store = worker.collection_provider, worker.service.store
+                yield (stream_current and provider is not None and provider() is collection_ref()
+                       and store is not None and store.revision == gallery_revision
+                       and camera_id not in worker._pending_resets
+                       and worker._reset_epochs.get(camera_id, 0) == epoch and not worker._stop_event.is_set())
+
+        for candidate in outcome.collection_candidates:
+            collection.submit(token, CaptureSample(
+                captured_at=packet.received_at, camera_name=packet.camera_name, stream_id=stream_id,
+                tracking_generation=outcome.tracking_generation, track_id=candidate.track_id, seq=packet.seq,
+                native_width=candidate.native_width, native_height=candidate.native_height,
+                sharpness=candidate.sharpness, det_score=candidate.det_score, selection_reason=candidate.selection_reason,
+                model_id=token.model_id, alignment_id=token.alignment_id, gallery_revision=token.gallery_revision,
+                jpeg=candidate.jpeg, vector=candidate.vector, best_candidate_id=candidate.best_candidate_id,
+                best_score=candidate.best_score, second_candidate_id=candidate.second_candidate_id,
+                second_score=candidate.second_score, margin=candidate.margin,
+            ), capture_guard=capture_guard)
 
     def _observe_journal(self, camera_id, packet, outcome):
         if self.journal is None:
@@ -480,6 +566,8 @@ class AIWorker(threading.Thread):
         if self.journal is None:
             return
         for ack in self.journal.drain_acknowledgements():
+            if ack.camera_id in self._pending_resets:
+                continue
             if ack.kind == "RESET_REQUIRED":
                 if self._journal_generations.get(ack.camera_id) == ack.tracking_generation:
                     self._reset_camera(ack.camera_id, "JOURNAL_GAP")
@@ -503,8 +591,25 @@ class AIWorker(threading.Thread):
                 binding.committed = True
                 self.state.acknowledge(ack)
 
-    def _reset_camera(self, camera_id, reason="STREAM_RESET"):
-        self._reset_epochs[camera_id] = self._reset_epochs.get(camera_id, 0) + 1
+    def _reset_camera(self, camera_id, reason="STREAM_RESET", *, wait=False):
+        camera_commit = self._camera_commit_locks.get(camera_id)
+        if camera_id not in self._pending_resets:
+            self._retry_after.pop(camera_id, None)
+        if camera_commit is not None and not camera_commit.acquire(blocking=wait):
+            # An old capture has entered COMMIT. Withdraw this camera's live
+            # output now and finish revocation after commit, without waiting here.
+            if camera_id not in self._pending_resets:
+                self._pending_resets[camera_id] = reason
+                self.state.drop_camera(camera_id)
+                self.metrics.clear_pending(camera_id)
+            return False
+        try:
+            reason = self._pending_resets.pop(camera_id, reason)
+            self._camera_commit_locks.pop(camera_id, None)
+            self._reset_epochs[camera_id] = self._reset_epochs.get(camera_id, 0) + 1
+        finally:
+            if camera_commit is not None:
+                camera_commit.release()
         generation = self._journal_generations.pop(camera_id, None)
         if self.journal is not None and generation is not None:
             self.journal.reset_camera(camera_id, generation, reason)
@@ -515,8 +620,9 @@ class AIWorker(threading.Thread):
         self.service.reset_camera(camera_id)
         self.state.drop_camera(camera_id)
         self.metrics.clear_pending(camera_id)
-        for mapping in (self._streams, self._last_seq, self._retry_after):
+        for mapping in (self._streams, self._last_seq):
             mapping.pop(camera_id, None)
+        return True
 
     def _read_configurations(self):
         def read(db):
@@ -546,7 +652,7 @@ class AIWorker(threading.Thread):
             self._configurations.pop(camera_id, None)
         packets = []
         for camera_id in camera_ids:
-            if camera_id not in included:
+            if camera_id not in included or camera_id in self._pending_resets:
                 continue
             config = configurations[camera_id]
             previous = self._configurations.get(camera_id)
@@ -554,7 +660,8 @@ class AIWorker(threading.Thread):
                 reason = ("SOURCE_CHANGED" if previous.source_revision != config.source_revision else
                           "GALLERY_CHANGED" if previous.gallery_revision != config.gallery_revision else
                           "CONFIGURATION_CHANGED")
-                self._reset_camera(camera_id, reason)
+                if not self._reset_camera(camera_id, reason):
+                    continue
             self._configurations[camera_id] = config
             self.metrics.configure(camera_id, self._fps(config), now)
             if now < self._retry_after.get(camera_id, float("-inf")):
@@ -572,7 +679,8 @@ class AIWorker(threading.Thread):
                 continue
             stream = (packet.stream_id, packet.source_revision)
             if camera_id in self._streams and self._streams[camera_id] != stream:
-                self._reset_camera(camera_id, "STREAM_RESET")
+                if not self._reset_camera(camera_id, "STREAM_RESET"):
+                    continue
                 self.metrics.configure(camera_id, self._fps(config), now)
             self._streams[camera_id] = stream
             if packet.seq <= self._last_seq.get(camera_id, 0):

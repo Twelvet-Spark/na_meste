@@ -37,6 +37,26 @@ _FACE_BATCH_LIMIT = 16
 class RecognitionInput:
     camera_id: int
     packet: FramePacket
+    collect_faces: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FaceCollectionCandidate:
+    """Private material from one recognition attempt, with no frame reference."""
+
+    track_id: int
+    native_width: int
+    native_height: int
+    sharpness: float
+    det_score: float
+    selection_reason: str
+    jpeg: bytes = field(repr=False)
+    vector: bytes = field(repr=False)
+    best_candidate_id: int | None
+    best_score: float | None
+    second_candidate_id: int | None
+    second_score: float | None
+    margin: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +112,7 @@ class FrameOutcome:
     stage_times_ms: dict[str, float] = field(default_factory=dict)
     face_unavailable: bool = False
     person_scores: list[float] = field(default_factory=list)
+    collection_candidates: tuple[FaceCollectionCandidate, ...] = ()
 
 
 @dataclass
@@ -113,6 +134,7 @@ class _FrameWork:
     observed: bool = False
     evidence: dict[int, FaceEvidence] = field(default_factory=dict)
     reasons: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    collection_candidates: list[FaceCollectionCandidate] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +148,7 @@ class _FaceWork:
     aligned: np.ndarray | None
     jpeg: bytes | None
     reasons: tuple[str, ...]
+    collection_bbox: np.ndarray | None
 
 
 class RecognitionService:
@@ -165,6 +188,7 @@ class RecognitionService:
             settings.live_face_recheck_interval if live_face_recheck_interval is None
             else live_face_recheck_interval
         )
+        self._collection_policy = self._make_collection_policy()
         self._trackers: dict[int, ByteTracker] = {}
         self._generations: dict[int, str] = {}
         self._last_frame_seq: dict[int, int] = {}
@@ -179,10 +203,23 @@ class RecognitionService:
         self._face_recognition_failed = False
         self._lock = threading.Lock()
 
+    def _make_collection_policy(self) -> tuple[int, float, float, int, float, float, float]:
+        return (
+            max(48, self.live_face_min_size), self.min_confidence, self.live_face_margin,
+            self.min_confirmations, self.retry_interval, self.live_face_window,
+            self.live_face_recheck_interval,
+        )
+
+    @property
+    def collection_policy(self) -> tuple[int, float, float, int, float, float, float]:
+        """Immutable effective policy for comparison with a camera's collection lease."""
+        return self._collection_policy
+
     def configure_live_faces(self, minimum_confidence: float, minimum_size: int):
         with self._lock:
             self.min_confidence = minimum_confidence
             self.live_face_min_size = minimum_size
+            self._collection_policy = self._make_collection_policy()
             # Do not combine partial votes gathered under different thresholds.
             self._face_runs.clear()
 
@@ -227,6 +264,11 @@ class RecognitionService:
                 logger.warning("GALLERY_UNAVAILABLE: durable gallery refresh failed")
             self._invalidate_gallery()
             return self.store.revision == expected
+
+    def collection_ready(self) -> bool:
+        """Collection needs a published, compatible snapshot; it may be empty."""
+        store = self.store
+        return store is not None and store.has_snapshot and self._identity_unavailable() is None
 
     def process_batch(self, inputs: list[RecognitionInput]) -> list[FrameOutcome]:
         """One detector call, camera-local observations and one bounded face chunk."""
@@ -325,11 +367,13 @@ class RecognitionService:
                 # of the partial identity work from this batch.
                 face_work.clear()
             eligible: list[_FaceWork] = []
+            capture_staged = False
             for work in face_work:
                 if work.reasons:
-                    evidence = self._apply_face(work, None)
+                    current = by_camera[work.input.camera_id]
+                    evidence = self._apply_face(current, work, None)
                     if evidence is not None:
-                        by_camera[work.input.camera_id].evidence[work.track_id] = evidence
+                        current.evidence[work.track_id] = evidence
                 else:
                     eligible.append(work)
             # Least-recently-served tracks rotate across the entire camera batch.
@@ -344,11 +388,12 @@ class RecognitionService:
                 # even if matching against the new gallery would produce a winner.
                 if self.store.revision != admission_revision:
                     for work in selected:
+                        current = by_camera[work.input.camera_id]
                         evidence = self._apply_face(
-                            replace(work, reasons=("GALLERY_CHANGED",)), None,
+                            current, replace(work, reasons=("GALLERY_CHANGED",)), None,
                         )
                         if evidence is not None:
-                            by_camera[work.input.camera_id].evidence[work.track_id] = evidence
+                            current.evidence[work.track_id] = evidence
                 else:
                     try:
                         embeddings = np.asarray(self.faces.embed_aligned([work.aligned for work in selected]))
@@ -361,9 +406,11 @@ class RecognitionService:
                     else:
                         self._face_recognition_failed = False
                         for work, embedding in zip(selected, embeddings):
-                            evidence = self._apply_face(work, embedding)
+                            current = by_camera[work.input.camera_id]
+                            evidence = self._apply_face(current, work, embedding)
+                            capture_staged = capture_staged or current.collection_candidates is not None
                             if evidence is not None:
-                                by_camera[work.input.camera_id].evidence[work.track_id] = evidence
+                                current.evidence[work.track_id] = evidence
             face_recognition_ms = (time.perf_counter() - face_recognition_started) * 1000.
             self._invalidate_gallery()
             face_unavailable = self._face_detection_failed or self._face_recognition_failed
@@ -405,7 +452,10 @@ class RecognitionService:
             # Reconcile all cameras against one final gallery publication, not
             # separate revisions observed while returning individual outcomes.
             self._invalidate_gallery()
-            return [self._finalize_outcome(current.input.camera_id, current.outcome)
+            capture_current = (capture_staged and not face_unavailable
+                               and self._store_revision == admission_revision
+                               and self.collection_ready() and self.store.revision == admission_revision)
+            return [self._finalize_outcome(current, capture_current)
                     for current in frames]
 
     def _clear_unavailable_faces(self, current: _FrameWork, *, attempted: bool) -> None:
@@ -572,10 +622,13 @@ class RecognitionService:
                 jpeg = encode_evidence(before=None, after=None, face=aligned).face_jpeg
         if track.association_uncertain:
             reasons.append("ASSOCIATION_UNCERTAIN")
+        collection_bbox = (raw_box if item.collect_faces and not reasons
+                           and quality.min_size >= self._collection_policy[0] else None)
         return _FaceWork(item, generation, track.track_id, revision, quality, bbox,
-                         aligned, jpeg, tuple(dict.fromkeys(reasons)))
+                         aligned, jpeg, tuple(dict.fromkeys(reasons)), collection_bbox)
 
-    def _apply_face(self, work: _FaceWork, embedding: np.ndarray | None) -> FaceEvidence | None:
+    def _apply_face(self, current: _FrameWork, work: _FaceWork,
+                    embedding: np.ndarray | None) -> FaceEvidence | None:
         item, packet = work.input, work.input.packet
         camera_id, now = item.camera_id, packet.received_mono
         if (self._generations.get(camera_id) != work.generation
@@ -605,7 +658,8 @@ class RecognitionService:
                 runner_name = self.store.employee_name(match.runner_up_employee_id)
                 if match.employee_id is None or match.score < self.min_confidence:
                     reasons.append("LOW_FACE_SCORE")
-                if match.margin < self.live_face_margin:
+                insufficient_margin = match.margin < self.live_face_margin
+                if insufficient_margin:
                     reasons.append("AMBIGUOUS_FACE")
                 if (match.store_revision != work.store_revision
                         or match.store_revision != self.store.revision
@@ -613,6 +667,9 @@ class RecognitionService:
                             and not self.store.is_active(match.employee_id))):
                     reasons.append("GALLERY_CHANGED")
                     candidate_name = runner_name = None
+                elif (work.collection_bbox is not None and work.jpeg is not None
+                      and not track.association_uncertain):
+                    self._collect_face(current, work, embedding, match, insufficient_margin)
                 if match.store_revision != work.store_revision:
                     # Never label new-gallery scores with the admitted old
                     # revision, even though the result is already disqualified.
@@ -668,9 +725,44 @@ class RecognitionService:
             run.reason_codes,
         )
 
-    def _finalize_outcome(self, camera_id: int, outcome: FrameOutcome) -> FrameOutcome:
+    def _collect_face(self, current: _FrameWork, work: _FaceWork,
+                      embedding: np.ndarray, match: FaceMatch, insufficient_margin: bool) -> None:
+        if match.employee_id is None:
+            reason = "EMPTY_GALLERY"
+        elif insufficient_margin:
+            reason = "INSUFFICIENT_MARGIN"
+        elif match.score < self.min_confidence:
+            reason = "LOW_FACE_SCORE"
+        elif match.score < .65:
+            reason = "WEAK_MATCH"
+        else:
+            return
+        if not self.store.has_snapshot:
+            return
+
+        x1, y1, x2, y2 = work.collection_bbox
+        has_runner = match.runner_up_employee_id is not None
+        candidate = FaceCollectionCandidate(
+            track_id=work.track_id, native_width=int(x2 - x1), native_height=int(y2 - y1),
+            sharpness=work.quality.blur, det_score=work.quality.det_score, selection_reason=reason,
+            jpeg=work.jpeg, vector=embedding.astype("<f4", copy=False).tobytes(),
+            best_candidate_id=match.employee_id,
+            best_score=match.score if match.employee_id is not None else None,
+            second_candidate_id=match.runner_up_employee_id,
+            second_score=match.runner_up_score if has_runner else None,
+            margin=match.margin if has_runner else None,
+        )
+        if current.collection_candidates is None:
+            current.collection_candidates = [candidate]
+        else:
+            current.collection_candidates.append(candidate)
+
+    def _finalize_outcome(self, current: _FrameWork, capture_current: bool) -> FrameOutcome:
         """Reconcile earlier/cached results after every model call has finished."""
-        tracks = {track.track_id: track for track in self._trackers[camera_id].tracks}
+        outcome = current.outcome
+        if capture_current and current.collection_candidates:
+            outcome.collection_candidates = tuple(current.collection_candidates)
+        tracks = {track.track_id: track for track in self._trackers[current.input.camera_id].tracks}
         for result in outcome.observed_tracks or outcome.detections:
             evidence = result.fresh_face_evidence
             stale = evidence is not None and evidence.store_revision != self._store_revision

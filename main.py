@@ -36,12 +36,12 @@ from app.api.setup_transfer import router as setup_transfer_router
 from app.config import BASE_DIR, settings
 from app.database.database import SessionLocal, engine, init_db
 from app.database.face_collection_schema import ROOT_BINDING_ID
-from app.database.models import Camera, CameraProfile, FaceCollectionRequest
+from app.database.models import FaceCollectionRequest
 from app.rtsp.manager import ReaderManager
 from sqlalchemy.exc import SQLAlchemyError
 from app.services.face_material import MaterialUnavailable
 from app.rtsp.reader import CameraStatus
-from app.rtsp.source import CameraSource
+from app.services.camera_service import enabled_camera_sources
 from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
 from app.services.telegram_service import TelegramNotifier
 from app.media.process_guard import MediaProcessGuard
@@ -209,6 +209,8 @@ async def lifespan(app: FastAPI):
                 app.state.manager, app.state.presence, app.state.embedding_store,
                 bundle=bundle, session_factory=SessionLocal, journal=app.state.human_journal)
             if worker is not None:
+                if settings.face_collection_enabled:
+                    worker.collection_provider = lambda: app.state.face_collection
                 worker.start()
                 app.state.ai_worker = worker
                 app.state.detection_state = worker.state
@@ -226,12 +228,7 @@ async def lifespan(app: FastAPI):
         enroll=app.state.face_engine)
 
     with SessionLocal() as session:
-        saved_sources = [
-            CameraSource.from_camera(camera, source_revision=source_revision)
-            for camera, source_revision in session.query(Camera, CameraProfile.source_revision).join(
-                CameraProfile, CameraProfile.camera_id == Camera.id,
-            ).filter(Camera.enabled.is_(True)).all()
-        ]
+        saved_sources = enabled_camera_sources(session)
     for camera in saved_sources:
         app.state.manager.start(camera)
     app.state.presence_flusher = PresenceFlusher(app.state.presence)

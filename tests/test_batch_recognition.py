@@ -74,9 +74,9 @@ class Faces:
         return np.stack([vector() for _crop in crops])
 
 
-def process(service, seq, mono, *, camera=1, **kwargs):
+def process(service, seq, mono, *, camera=1, collect_faces=False, **kwargs):
     return service.process_batch([
-        RecognitionInput(camera, packet(seq, mono, **kwargs)),
+        RecognitionInput(camera, packet(seq, mono, **kwargs), collect_faces=collect_faces)
     ])[0]
 
 
@@ -474,6 +474,255 @@ def test_real_detector_preserves_neighbours_that_make_face_ownership_ambiguous()
                 outcome = process(service, seq, 10. + (seq - 1) * .5, frame=frame)
                 assert len(outcome.person_regions) == 2
                 assert all(track.employee_id is None for track in outcome.detections)
+
+
+@test
+def test_collection_requires_native_floor_and_larger_live_minimum():
+    with database([], revision=0) as engine:
+        store = load_store(engine)
+        for minimum, native_width, expected in ((40, 47, False), (40, 48, True),
+                                                (56, 55, False), (56, 56, True)):
+            native = np.array([30., 30., 30. + native_width, 110.])
+            observation = replace(face(bbox=native), bbox=np.array([30., 30., 130., 130.]))
+            faces = Faces([observation])
+            service = RecognitionService(Detector(), faces, store, min_hits=1,
+                                         live_face_min_size=minimum)
+            outcome = process(service, 1, 10., collect_faces=True)
+            assert bool(outcome.collection_candidates) is expected
+            if expected:
+                sample, = outcome.collection_candidates
+                assert (sample.native_width, sample.native_height) == (native_width, 80)
+            elif minimum == 40:
+                # The independent collection floor may not suppress a live embedding.
+                assert len(faces.chunks) == 1
+
+
+@test
+def test_collection_policy_fingerprint_updates_with_live_filters():
+    with database([], revision=0) as engine:
+        native = np.array([30., 30., 78., 110.])
+        faces = Faces([face(bbox=native)])
+        service = RecognitionService(
+            Detector(), faces, load_store(engine), min_hits=1, min_confidence=.60,
+            min_confirmations=4, retry_interval=.25, live_face_min_size=40,
+            live_face_margin=.07, live_face_window=2., live_face_recheck_interval=1.5,
+        )
+        admitted = getattr(service, "collection_policy", None)
+        assert admitted == (48, .60, .07, 4, .25, 2., 1.5)
+        assert process(service, 1, 10., collect_faces=True).collection_candidates
+        service.configure_live_faces(.70, 56)
+        assert admitted == (48, .60, .07, 4, .25, 2., 1.5)
+        assert service.collection_policy == (56, .70, .07, 4, .25, 2., 1.5)
+        outcome = process(service, 2, 10.5, collect_faces=True)
+        assert "FACE_TOO_SMALL" in outcome.detections[0].identity_reason_codes
+        assert not outcome.collection_candidates
+
+
+@test
+def test_collection_opt_in_reuses_the_same_jpeg_and_vector_without_changing_identity():
+    embedding = vector(.6, .8)
+    with database([(1, vector(-.23, .973))]) as engine:
+        store = load_store(engine)
+        disabled_faces, mixed_faces = Faces(), Faces()
+        disabled_faces.output_vectors = mixed_faces.output_vectors = [embedding, embedding]
+        disabled_detector, mixed_detector = Detector(), Detector()
+        disabled = RecognitionService(disabled_detector, disabled_faces, store, min_hits=1,
+                                      min_confirmations=2, live_face_recheck_interval=.5)
+        mixed = RecognitionService(mixed_detector, mixed_faces, store, min_hits=1,
+                                   min_confirmations=2, live_face_recheck_interval=.5)
+        for seq, mono in ((1, 10.), (2, 10.5)):
+            first, second = (packet(seq, mono, stream=stream) for stream in ("one", "two"))
+            ordinary, untouched = disabled.process_batch([
+                RecognitionInput(1, first), RecognitionInput(2, second),
+            ])
+            collected, plain = mixed.process_batch([
+                RecognitionInput(1, first, collect_faces=True), RecognitionInput(2, second),
+            ])
+            assert ordinary.observed_tracks == collected.observed_tracks
+            assert untouched.observed_tracks == plain.observed_tracks
+            track, = collected.observed_tracks
+            evidence = track.fresh_face_evidence
+            assert evidence.supporting_frame_sequences == tuple(range(1, seq + 1))
+            assert track.employee_id == (None if seq == 1 else 1)
+            assert not ordinary.collection_candidates and not plain.collection_candidates
+            sample, = collected.collection_candidates
+            assert sample.track_id == track.track_id
+            assert sample.jpeg is evidence.aligned_jpeg and sample.jpeg.startswith(b"\xff\xd8")
+            assert sample.vector == embedding.tobytes()
+            assert sample.selection_reason == "WEAK_MATCH" and sample.best_candidate_id == 1
+            assert .65 > sample.best_score > .60
+            assert (sample.second_candidate_id, sample.second_score, sample.margin) == (None, None, None)
+        replay = mixed.process_batch([RecognitionInput(1, first, collect_faces=True)])[0]
+        assert not replay.collection_candidates and not replay.observed_tracks
+        for detector, faces in ((disabled_detector, disabled_faces), (mixed_detector, mixed_faces)):
+            assert [len(batch) for batch in detector.calls] == [2, 2]
+            assert len(faces.crops) == 4 and [len(batch) for batch in faces.chunks] == [2, 2]
+
+
+@test
+def test_collection_distinguishes_match_margin_from_geometric_ambiguity():
+    with database([(1, vector(.8, .6)), (2, vector(.75, -.6614378))]) as engine:
+        store = load_store(engine)
+        faces = Faces()
+        service = RecognitionService(Detector(), faces, store, min_hits=1, live_face_margin=.08)
+        outcome = process(service, 1, 10., collect_faces=True)
+        assert outcome.detections[0].identity_reason_codes == ("AMBIGUOUS_FACE",)
+        sample, = outcome.collection_candidates
+        assert sample.selection_reason == "INSUFFICIENT_MARGIN"
+        assert (sample.best_candidate_id, sample.second_candidate_id) == (1, 2)
+        assert abs(sample.best_score - .8) < 1e-6
+        assert abs(sample.second_score - .75) < 1e-6 and abs(sample.margin - .05) < 1e-6
+        faces.observations = [face(), face(bbox=np.array([120., 30., 220., 130.]))]
+        outcome = process(service, 2, 10.5, collect_faces=True)
+        assert outcome.detections[0].identity_reason_codes == ("AMBIGUOUS_FACE",)
+        assert not outcome.collection_candidates and len(faces.chunks) == 1
+
+
+@test
+def test_collection_accepts_single_owner_rejected_by_the_live_margin():
+    with database([(1, vector(.7, np.sqrt(1. - .7 ** 2)))]) as engine:
+        store = load_store(engine)
+        disabled = RecognitionService(Detector(), Faces(), store, min_hits=1, live_face_margin=.8)
+        enabled = RecognitionService(Detector(), Faces(), store, min_hits=1, live_face_margin=.8)
+        before = process(disabled, 1, 10.)
+        after = process(enabled, 1, 10., collect_faces=True)
+        assert before.observed_tracks == after.observed_tracks
+        track, = after.detections
+        assert track.employee_id is None
+        assert track.identity_reason_codes == ("AMBIGUOUS_FACE",)
+        assert track.fresh_face_evidence.supporting_frame_sequences == ()
+        sample, = after.collection_candidates
+        assert sample.selection_reason == "INSUFFICIENT_MARGIN" and sample.best_candidate_id == 1
+        assert abs(sample.best_score - .7) < 1e-6
+        assert (sample.second_candidate_id, sample.second_score, sample.margin) == (None, None, None)
+
+
+@test
+def test_collection_accepts_real_score_rejection_but_not_a_confident_unconfirmed_vote():
+    with database([(1, vector(.651, np.sqrt(1. - .651 ** 2)))]) as engine:
+        store = load_store(engine)
+        accepted = RecognitionService(Detector(), Faces(), store, min_hits=1)
+        outcome = process(accepted, 1, 10., collect_faces=True)
+        track, = outcome.detections
+        assert track.employee_id is None
+        assert track.fresh_face_evidence.supporting_frame_sequences == (1,)
+        assert not outcome.collection_candidates
+
+        rejected = RecognitionService(Detector(), Faces(), store, min_hits=1, min_confidence=.85)
+        outcome = process(rejected, 1, 10., collect_faces=True)
+        assert outcome.detections[0].identity_reason_codes == ("LOW_FACE_SCORE",)
+        sample, = outcome.collection_candidates
+        assert sample.selection_reason == "LOW_FACE_SCORE" and abs(sample.best_score - .651) < 1e-6
+
+
+@test
+def test_collection_distinguishes_an_unpublished_gallery_from_healthy_empty_revision_zero():
+    from app.ai.face_recognition import EmbeddingStore
+
+    with database([], revision=0) as engine:
+        faces = Faces()
+        store = load_store(engine)
+        for unavailable_store, available_faces, expected in (
+            (None, faces, None),
+            (EmbeddingStore(MODEL_ID), faces, 0),
+            (store, None, 0),
+            (store, faces, 1),
+        ):
+            service = RecognitionService(Detector(), available_faces, unavailable_store, min_hits=1)
+            if expected is not None:
+                service.set_expected_gallery_revision(expected)
+            assert not process(service, 1, 10., collect_faces=True).collection_candidates
+            assert not service.collection_ready()
+        service = RecognitionService(Detector(), faces, store, min_hits=1)
+        service.set_expected_gallery_revision(0)
+        assert service.collection_ready()
+        outcome = process(service, 1, 10., collect_faces=True)
+        sample, = outcome.collection_candidates
+        assert sample.selection_reason == "EMPTY_GALLERY"
+        assert (sample.best_candidate_id, sample.best_score,
+                sample.second_candidate_id, sample.second_score, sample.margin) == (None,) * 5
+
+
+@test
+def test_collection_rejects_bad_quality_vector_and_model():
+    with database([]) as engine:
+        store = load_store(engine)
+        for observation, why in (
+            (face(det_score=.79), "LOW_FACE_DETECTION"),
+            (face(aligned=np.zeros((112, 112, 3), dtype=np.uint8)), "BLURRY_FACE"),
+            (face(aligned=None), "BAD_ALIGNMENT"),
+            (face(model_id="b" * 64), "FACE_MODEL_MISMATCH"),
+        ):
+            service = RecognitionService(Detector(), Faces([observation]), store, min_hits=1)
+            outcome = process(service, 1, 10., collect_faces=True)
+            assert why in outcome.detections[0].identity_reason_codes
+            assert not outcome.collection_candidates
+        faces = Faces()
+        faces.output_vectors = [np.zeros(512, dtype=np.float32)]
+        service = RecognitionService(Detector(), faces, store, min_hits=1)
+        outcome = process(service, 1, 10., collect_faces=True)
+        assert outcome.detections[0].identity_reason_codes == ("BAD_EMBEDDING",)
+        assert not outcome.collection_candidates
+        faces.output_vectors = None
+        faces.after_embed = lambda: setattr(faces, "alignment_id", "different")
+        outcome = process(service, 2, 10.5, collect_faces=True)
+        assert outcome.detections[0].identity_reason_codes == ("FACE_MODEL_MISMATCH",)
+        assert not outcome.collection_candidates and not service.collection_ready()
+
+
+@test
+def test_collection_drops_a_failed_embedding_batch_and_collects_after_recovery():
+    with database([]) as engine:
+        faces = Faces()
+        # This synthetic external model returns the wrong batch size.
+        faces.output_vectors = [vector()]
+        service = RecognitionService(Detector(), faces, load_store(engine), min_hits=1)
+        failed = service.process_batch([
+            RecognitionInput(camera, packet(stream=str(camera)), collect_faces=True)
+            for camera in (1, 2)
+        ])
+        assert all(item.face_unavailable and not item.collection_candidates for item in failed)
+        faces.output_vectors = None
+        recovered = service.process_batch([
+            RecognitionInput(camera, packet(2, 10.5, stream=str(camera)), collect_faces=True)
+            for camera in (1, 2)
+        ])
+        assert all(not item.face_unavailable for item in recovered)
+        assert [[sample.selection_reason for sample in item.collection_candidates]
+                for item in recovered] == [["EMPTY_GALLERY"], ["EMPTY_GALLERY"]]
+
+
+@test
+def test_collection_discards_earlier_camera_material_when_gallery_changes_within_batch():
+    from unittest.mock import patch
+    from sqlalchemy.orm import Session
+    from app.database.models import AttendanceRuntime
+
+    with database([]) as engine:
+        store = load_store(engine)
+        original_match = store.match
+        matched = 0
+
+        def publish_during_second_match(embedding):
+            nonlocal matched
+            matched += 1
+            if matched == 2:
+                with Session(engine) as db:
+                    db.get(AttendanceRuntime, 1).gallery_revision = 8
+                    db.commit()
+                    store.refresh(db)
+            return original_match(embedding)
+
+        service = RecognitionService(Detector(), Faces(), store, min_hits=1)
+        with patch.object(store, "match", side_effect=publish_during_second_match):
+            outcomes = service.process_batch([
+                RecognitionInput(camera, packet(stream=str(camera)), collect_faces=True)
+                for camera in (1, 2)
+            ])
+        assert matched == 2
+        assert all(not outcome.collection_candidates for outcome in outcomes)
+        assert all("GALLERY_CHANGED" in outcome.detections[0].identity_reason_codes
+                   for outcome in outcomes)
 
 
 if __name__ == "__main__":

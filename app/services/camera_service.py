@@ -253,6 +253,11 @@ def test_rtsp_connection(
 _camera_incarnations = table("operator_camera_incarnations", column("camera_id"), column("incarnation"))
 
 
+def _incarnation(db: Session, camera_id: int) -> str:
+    return db.execute(select(_camera_incarnations.c.incarnation).where(
+        _camera_incarnations.c.camera_id == camera_id)).scalar_one()
+
+
 def _require_camera_incarnation(writer: Session, camera_id: int, expected: str | None) -> None:
     if expected is None:
         return
@@ -472,14 +477,23 @@ def scheduled_recording_sources(db: Session, now: datetime, *, camera_id: int | 
     return query if camera_id is None else query.filter(Camera.id == camera_id)
 
 
+def _sources(db):
+    return db.query(Camera, CameraProfile.source_revision, _camera_incarnations.c.incarnation).join(
+        CameraProfile, CameraProfile.camera_id == Camera.id).join(
+        _camera_incarnations, _camera_incarnations.c.camera_id == Camera.id)
+
+
+def enabled_camera_sources(db: Session) -> list[CameraSource]:
+    return [CameraSource.from_camera(camera, source_revision=revision, incarnation=identity)
+            for camera, revision, identity in _sources(db).filter(Camera.enabled.is_(True))]
+
+
 def camera_snapshot(db: Session, camera_id: int) -> CameraSource | None:
-    row = db.query(Camera, CameraProfile.source_revision).join(
-        CameraProfile, CameraProfile.camera_id == Camera.id
-    ).filter(Camera.id == camera_id).populate_existing().one_or_none()
+    row = _sources(db).filter(Camera.id == camera_id).populate_existing().one_or_none()
     if row is None:
         return None
-    camera, source_revision = row
-    return CameraSource.from_camera(camera, source_revision=source_revision)
+    camera, source_revision, identity = row
+    return CameraSource.from_camera(camera, source_revision=source_revision, incarnation=identity)
 
 
 def _create_camera(writer: Session, data: CameraCreate) -> CameraSource:
@@ -492,7 +506,7 @@ def _create_camera(writer: Session, data: CameraCreate) -> CameraSource:
     writer.flush()
     return CameraSource.from_camera(camera, source_revision=profile.source_revision,
                                     publication_sequence=next(_publication_sequences),
-                                    is_creation=True)
+                                    is_creation=True, incarnation=_incarnation(writer, camera.id))
 
 
 def create_camera(db: Session, data: CameraCreate) -> CameraSource:
@@ -585,7 +599,9 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate, *,
             current = writer.get(Camera, camera_id)
             if current is None:
                 raise HTTPException(404, "Camera not found")
-            _require_camera_incarnation(writer, camera_id, expected_incarnation)
+            identity = _incarnation(writer, camera_id)
+            if expected_incarnation is not None and expected_incarnation != identity:
+                raise HTTPException(409, "Состав камер изменился. Выберите камеру заново.")
             profile = writer.get(CameraProfile, camera_id)
             if profile is None:
                 raise HTTPException(503, "Camera profile unavailable")
@@ -606,7 +622,7 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate, *,
                 profile.source_revision += 1
             writer.flush()
             snapshot = CameraSource.from_camera(
-                current, source_revision=profile.source_revision,
+                current, source_revision=profile.source_revision, incarnation=identity,
                 publication_sequence=next(_publication_sequences))
         db.expire_all()
         return snapshot, changed

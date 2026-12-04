@@ -96,6 +96,9 @@ def test_source_mutation_waits_but_ordinary_writer_commits_under_publication_gua
             current = camera_service.camera_snapshot(db, source.id)
             assert current.channel == 2
             assert current.source_revision == source.source_revision + 1
+            restored = next(camera for camera in camera_service.enabled_camera_sources(db) if camera.id == source.id)
+            assert current.incarnation == source.incarnation == restored.incarnation
+            assert len(current.incarnation) == 32
 
 
 @test

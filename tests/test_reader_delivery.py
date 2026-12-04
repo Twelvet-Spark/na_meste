@@ -114,6 +114,22 @@ def decode_attempt(reader, processes, on_frame=None):
 
 
 @test
+def test_packet_preserves_receipt_name_when_camera_is_renamed_before_publication():
+    reader = make_reader(hwaccel="none")
+    packets = []
+    def observe(_):
+        packet = reader.read()
+        with reader.collection_stream_guard(packet.stream_id) as current:
+            assert current
+        packets.append(packet)
+    with patch.object(reader, "_on_frame", side_effect=lambda *_: setattr(reader, "name", "New door")):
+        decode_attempt(reader, [Process(data=b"\0" * 24)], observe)
+    assert [packet.camera_name for packet in packets] == ["Door", "New door"]
+    with reader.collection_stream_guard(packets[-1].stream_id) as current:
+        assert not current  # EOF revoked capture for this connection.
+
+
+@test
 def test_slot_keeps_only_latest_without_copy_and_clear_never_reuses_sequence():
     buffer = FrameBuffer()
     frames = [np.full((3, 4, 3), index, np.uint8) for index in range(5)]

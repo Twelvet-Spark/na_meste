@@ -135,7 +135,7 @@ class SettingsService:
             result = self._snapshot(merged, version, candidate, effective, disk_sources, sources)
             result["applied_keys"] = list(updates)
             prepare = self.runtime.prepare(candidate, updates) if self.runtime and updates else nullcontext()
-            with prepare:
+            with prepare as capture_guard:
                 try:
                     result["version"] = _opaque_revision(replace_document(self.path, merged, version, Settings))
                 except OverrideError as exc:
@@ -144,7 +144,8 @@ class SettingsService:
                 if updates:
                     # Keep existing `from app.config import settings` users
                     # attached. Publish the whole validated field set at once.
-                    object.__setattr__(self.active, "__dict__", vars(candidate))
+                    with capture_guard if capture_guard is not None else nullcontext():
+                        object.__setattr__(self.active, "__dict__", vars(candidate))
                 self._running_sources = sources
             result.update(self._telegram_destination(effective.telegram_bot_token))
             logger.info("OPERATOR_SETTINGS_SAVED")
