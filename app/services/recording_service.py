@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, PrivateAttr
-from sqlalchemy import case, func, or_
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -153,16 +153,18 @@ class RecordingManager:
         with Session(self.engine) as db:
             return self._view(db, db.get(RecordingSession, str(session_id)))
 
-    def list_sessions(self, *, camera_ids=None, period=None, limit=50, offset=0):
+    def list_sessions(self, *, camera_ids=None, scope=None, period=None, limit=50, offset=0):
         with Session(self.engine) as db:
             query = db.query(RecordingSession)
             if camera_ids:
                 query = query.filter(RecordingSession.camera_id.in_(camera_ids))
+            if scope is not None:
+                query = query.filter(RecordingSession.camera_id.in_(scope))
             if period is not None:
+                # Admission, not first frame, starts the interval; connection gaps belong to it.
                 start, end = period
-                started = func.coalesce(RecordingSession.started_at, RecordingSession.requested_at)
-                query = query.filter(started < end, or_(started >= start,
-                    RecordingSession.ended_at.is_(None), RecordingSession.ended_at > start))
+                ended = func.max(func.coalesce(RecordingSession.ended_at, self.now()), RecordingSession.requested_at)
+                query = query.filter(RecordingSession.requested_at < end, ended > start)
             return self._views(db, query.order_by(*self._session_order()).offset(offset).limit(limit).all())
 
     def start(self, camera_id, request_id, duration_seconds=86400) -> SessionView:

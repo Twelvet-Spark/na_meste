@@ -47,6 +47,13 @@
       <p>Режим уже изменён в другом окне. Загрузите сохранённый режим. Ваш черновик не был применён.</p>
       <button id="recording-reload-mode" type="button" class="btn">Загрузить сохранённый режим</button>
     </div>
+    <div id="recording-switch" class="empty" hidden>
+      <p id="recording-switch-text"></p>
+      <div class="form-actions">
+        <button id="recording-switch-confirm" type="button" class="btn">Перейти и отбросить изменения</button>
+        <button id="recording-switch-cancel" type="button" class="btn">Остаться</button>
+      </div>
+    </div>
     <p id="recording-message" class="form-status" role="status"></p>
   </div>
   <button id="recording-retry" class="btn" type="button" hidden>Обновить состояние записи</button>

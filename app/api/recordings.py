@@ -1,6 +1,6 @@
 """Local recording, bounded catalog queries and process-local browser playback."""
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.operator_security import require_operator_request
 from app.database.database import get_db
+from app.database.operator_schema import MAX_GROUP_ID
 from app.media import recording_catalog
 from app.services.recording_service import RecordingManager, SessionView
 from app.media.playback import timestamp
@@ -17,6 +18,7 @@ router = APIRouter(prefix="/api/recordings", tags=["recordings"])
 
 
 CameraIds = Annotated[list[Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]] | None, Query(max_length=200)]
+GroupFilter = Annotated[int, Field(ge=1, le=MAX_GROUP_ID)] | Literal["none"] | None
 PageLimit = Annotated[int, Query(ge=1, le=5000)]
 PageOffset = Annotated[int, Query(ge=0, le=9_007_199_254_740_991)]
 
@@ -45,7 +47,7 @@ def start_session(payload: RecordingStart, response: Response, manager=Depends(g
 
 
 @router.get("/sessions", response_model=list[SessionView])
-def list_sessions(camera_id: CameraIds = None,
+def list_sessions(camera_id: CameraIds = None, group_id: GroupFilter = None, hidden: bool | None = None,
                   start: str | None = Query(default=None, alias="from"),
                   end: str | None = Query(default=None, alias="to"),
                   limit: int = Query(default=50, ge=1, le=200), offset: PageOffset = 0,
@@ -53,7 +55,8 @@ def list_sessions(camera_id: CameraIds = None,
     if (start is None) != (end is None):
         raise HTTPException(422, "RECORDING_RANGE_REQUIRED")
     period = recording_catalog.catalog_range(start, end) if start is not None else None
-    return manager.list_sessions(camera_ids=camera_id, period=period, limit=limit, offset=offset)
+    return manager.list_sessions(camera_ids=camera_id, scope=recording_catalog.camera_scope(group_id, hidden),
+                                 period=period, limit=limit, offset=offset)
 
 
 @router.get("/status")
@@ -93,23 +96,26 @@ def get_playback_manager(request: Request):
 
 @router.get("/timeline")
 def timeline(start: str = Query(alias="from"), end: str = Query(alias="to"),
-             camera_id: CameraIds = None, grouped: bool = False,
-             limit: PageLimit = 2000, offset: PageOffset = 0, db: Session = Depends(get_db)):
-    return recording_catalog.timeline(db, camera_id, start, end, grouped=grouped, limit=limit, offset=offset)
+             camera_id: CameraIds = None, group_id: GroupFilter = None, hidden: bool | None = None,
+             grouped: bool = False, limit: PageLimit = 2000, offset: PageOffset = 0, db: Session = Depends(get_db)):
+    return recording_catalog.timeline(db, camera_id, start, end, grouped=grouped, limit=limit, offset=offset,
+                                      scope=recording_catalog.camera_scope(group_id, hidden))
 
 
 @router.get("/days")
 def days(start: str = Query(alias="from"), end: str = Query(alias="to"),
-         camera_id: CameraIds = None, limit: PageLimit = 1000, offset: PageOffset = 0,
-         db: Session = Depends(get_db)):
-    return recording_catalog.days(db, camera_id, start, end, limit=limit, offset=offset)
+         camera_id: CameraIds = None, group_id: GroupFilter = None, hidden: bool | None = None,
+         limit: PageLimit = 1000, offset: PageOffset = 0, db: Session = Depends(get_db)):
+    return recording_catalog.days(db, camera_id, start, end, limit=limit, offset=offset,
+                                  scope=recording_catalog.camera_scope(group_id, hidden))
 
 
 @router.get("/cameras")
 def cameras(start: str = Query(alias="from"), end: str = Query(alias="to"),
-            camera_id: CameraIds = None, limit: PageLimit = 200, offset: PageOffset = 0,
-            db: Session = Depends(get_db)):
-    return recording_catalog.cameras(db, camera_id, start, end, limit=limit, offset=offset)
+            camera_id: CameraIds = None, group_id: GroupFilter = None, hidden: bool | None = None,
+            limit: PageLimit = 200, offset: PageOffset = 0, db: Session = Depends(get_db)):
+    return recording_catalog.cameras(db, camera_id, start, end, limit=limit, offset=offset,
+                                     scope=recording_catalog.camera_scope(group_id, hidden))
 
 
 @router.post("/playbacks", status_code=202, dependencies=[Depends(require_operator_request)])

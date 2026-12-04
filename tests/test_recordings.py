@@ -2243,6 +2243,84 @@ def test_session_archive_applies_half_open_period_and_camera_filter_before_pagin
         assert r.client.json("GET", "/api/recordings/sessions?from=2026-11-12T10:00:00", status=422)
 
 
+@test
+def test_session_archive_counts_connecting_time_but_not_unelapsed_future():
+    from app.database.database import immediate_session
+    from app.database.models import RecordingSession
+
+    with rig() as r:
+        active = start(r, seconds=120)
+        r.clock.advance(70)
+        with immediate_session(r.engine) as db:
+            db.get(RecordingSession, active["id"]).started_at = BASE + timedelta(minutes=1)
+        def archive(start_time, end_time):
+            return r.client.json("GET", "/api/recordings/sessions?" + urlencode({
+                "from": f"2026-11-12T{start_time}Z", "to": f"2026-11-12T{end_time}Z",
+            }))
+        assert [item["id"] for item in archive("10:00:00", "10:01:00")] == [active["id"]]
+        assert archive("10:01:10", "10:02:00") == []
+
+
+@test
+def test_group_and_hidden_scope_filter_every_archive_route_before_global_pages():
+    from app.database.models import RecordingConnection, RecordingSegment, RecordingSession
+
+    with rig() as r:
+        r.clock.advance(3600)  # an active session may count only up to this moment
+        group = r.client.json("POST", "/api/camera-groups", {"name": "Склад"}, status=201)["id"]
+        with Session(r.engine) as db:
+            members = [camera_service.create_camera(db, camera_service.CameraCreate(
+                name=f"Group {index}", nvr_host=f"group-{index // 60}.invalid", username="operator", password=SECRET,
+                channel=1 + index % 60)).id for index in range(201)]
+        first, last = members[0], members[-1]
+        with r.engine.begin() as db:
+            db.exec_driver_sql(f"UPDATE camera_profiles SET group_id=? WHERE camera_id IN ({','.join('?' * 201)})",
+                               (group, *members))
+            db.exec_driver_sql("UPDATE camera_profiles SET hidden=1 WHERE camera_id=?", (last,))
+
+        def add(camera_id, minute, *, active=False, segment=True):
+            identifier, connection = str(uuid4()), str(uuid4())
+            started, ended = BASE + timedelta(minutes=minute), BASE + timedelta(minutes=minute + 1)
+            with Session(r.engine) as db:
+                db.add(RecordingSession(id=identifier, camera_id=camera_id, camera_name=f"camera {camera_id}",
+                    source_revision=1, requested_at=started, started_at=started, deadline_at=ended,
+                    ended_at=None if active else ended, status="RECORDING" if active else "COMPLETED"))
+                db.flush()
+                db.add(RecordingConnection(id=connection, session_id=identifier, directory=f"{identifier}/{connection}",
+                    source_revision=1, created_at=started, anchor_utc=started, media_origin_seconds=0))
+                db.flush()
+                if segment:
+                    db.add(RecordingSegment(id=str(uuid4()), session_id=identifier, connection_id=connection,
+                        camera_id=camera_id, source_revision=1, storage_key=f"{identifier}/{connection}/segment-000000.mkv",
+                        started_at=started, ended_at=ended, duration_ms=60000, bytes=1, codec="h264", state="READY"))
+                db.commit()
+            return identifier
+
+        outside = add(r.source.id, 20)
+        newest = add(last, 30)
+        running = add(first, 5, active=True, segment=False)
+        base = "from=2026-11-12T09:00:00Z&to=2026-11-12T12:00:00Z"
+
+        def browse(route, suffix=""):
+            return r.client.json("GET", f"/api/recordings/{route}?{base}{suffix}")
+
+        scoped = f"&group_id={group}"
+        assert [item["id"] for item in browse("sessions", scoped + "&limit=1")] == [running]
+        assert [item["id"] for item in browse("sessions", scoped + "&limit=1&offset=1")] == [newest]
+        assert [item["id"] for item in browse("sessions", "&group_id=none")] == [outside]
+        assert [item["id"] for item in browse("sessions", scoped + "&hidden=true")] == [newest]
+        assert [item["id"] for item in browse("sessions", scoped + "&hidden=false")] == [running]
+        assert browse("sessions", f"{scoped}&camera_id={r.source.id}") == []
+        group_lanes = browse("timeline", scoped + "&grouped=true")
+        assert [lane["camera_id"] for lane in group_lanes["cameras"]] == [last] and group_lanes["next_offset"] is None
+        assert browse("days", scoped)["cameras"] == [{"camera_id": last, "days": ["2026-11-12"]}]
+        assert browse("cameras", scoped)["cameras"] == [{"camera_id": last, "camera_name": f"Group {200}"}]
+        assert browse("cameras", scoped + "&hidden=false")["cameras"] == []
+        assert [item["camera_id"] for item in browse("timeline", "&group_id=none&grouped=true")["cameras"]] == [r.source.id]
+        for bad in ("&group_id=0", "&group_id=bad", "&hidden=maybe"):
+            r.client.json("GET", f"/api/recordings/sessions?{base}{bad}", status=422)
+
+
 if __name__ == "__main__":
     if "--owned-parent" in sys.argv:
         owned_parent(sys.argv[2], sys.argv[3])

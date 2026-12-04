@@ -20,8 +20,8 @@
   const codeOf = (error) => typeof error.detail === 'string' ? error.detail : error.detail?.code;
   let generation = 0, transition = Promise.resolve();
   let session = null, hls = null, attached = null, nativeOrigin = null;
-  let position = null, nextAt = null;
-  let polling = false, tearingDown = false, leaving = false;
+  let position = null, pausedAt = null, nextAt = null;
+  let polling = false, tearingDown = false, leaving = false, resuming = false, userInputAt = 0;
   let playbackCamera = null, opener = null;
   const terminal = new Set(['ENDED', 'CANCELLED', 'FAILED', 'EXPIRED']);
   const states = { PREPARING: 'Подготовка первых фрагментов…', READY: 'Фрагмент подготовлен. Открываем видео…',
@@ -91,7 +91,7 @@
     detach();
     const old = session; session = null;
     if (clear) {
-      position = playbackCamera = null; offerNext(null); $('recordings-resume').hidden = true;
+      position = pausedAt = playbackCamera = null; offerNext(null); $('recordings-resume').hidden = true;
       player.hidden = true;
     }
     transition = transition.catch(() => {}).then(() => cancelServer(old?.id))
@@ -103,7 +103,7 @@
     const token = ++generation;
     const opening = player.hidden;
     if (trigger && !player.contains(trigger)) opener = trigger;
-    playbackCamera = cameraId;
+    playbackCamera = cameraId; pausedAt = null; resuming = false;
     $('recordings-player-heading').textContent = camerasById.get(cameraId)?.name || 'Просмотр видео';
     player.hidden = false;
     if (opening || (trigger && !player.contains(trigger))) $('recordings-player-heading').focus();
@@ -137,7 +137,7 @@
     const target = current + seconds * 1000;
     for (let index = 0; index < video.buffered.length; index++) {
       if (mediaTime >= video.buffered.start(index) && mediaTime < video.buffered.end(index)) {
-        video.currentTime = mediaTime; displayPosition(target); return;
+        video.currentTime = mediaTime; displayPosition(target); if (video.paused) pausedAt = target; return;
       }
     }
     requestAt(playbackCamera, target);
@@ -147,6 +147,26 @@
     closePlayer({ clear: false });
     message(text, true);
     $('recordings-resume').hidden = false;
+  }
+  // A paused long playback keeps running on the server; its rolling HLS window may no longer hold the point.
+  async function resumeFromPause() {
+    if (tearingDown || resuming || !attached || pausedAt === null) return;
+    const saved = pausedAt, token = generation, id = session?.id, cameraId = playbackCamera;
+    resuming = true;
+    video.pause();
+    let fresh = null;
+    try { if (id) fresh = await ui.api(`/api/recordings/playbacks/${id}`, { cache: 'no-store' }); }
+    catch (error) {
+      if (token !== generation) return;
+      resuming = false;
+      if (![404, 410].includes(error.status)) { message(errorText(error), true); return; }
+    }
+    if (token !== generation) { resuming = false; return; }
+    const inside = fresh?.available_from && saved >= Date.parse(fresh.available_from) && saved < Date.parse(fresh.available_to);
+    resuming = false;
+    if (!inside) { requestAt(cameraId, saved); return; }
+    session = fresh; pausedAt = null;
+    video.play().catch(() => message('Видео готово. Нажмите воспроизведение в плеере.'));
   }
   async function attach(result, token) {
     if (attached === result.id) return;
@@ -219,7 +239,7 @@
   const explicitAt = query.get('at') && Date.parse(query.get('at'));
   const initialDay = Number.isFinite(explicitAt) ? siteDate(explicitAt) : today;
   const camerasById = new Map();
-  let groups = [], selectedCamera = null, ready = false;
+  let groups = [], selectedCamera = null, ready = false, controlsRequested = false, catalogVersion = 0;
   let bounds, filter, calendarAbort, rangeAbort, timelineAbort, day = initialDay, month = day.slice(0, 7);
   let availableDays = null, timeline, sessions;
   const laneNodes = new Map();
@@ -255,28 +275,25 @@
       (!group || (group === 'none' ? camera.profile.group_id === null : String(camera.profile.group_id) === group)) &&
       (!hidden || (hidden === 'hidden') === camera.profile.hidden)).map((camera) => camera.id);
   }
-  function batches(ids) {
-    if (ids === null) return [null]; // No filter means all cameras, not the first 200.
-    const result = [];
-    for (let index = 0; index < ids.length; index += 200) result.push(ids.slice(index, index + 200));
-    return result;
-  }
-  function params(from, to, ids, limit, offset) {
+  // The server applies camera/group/hidden scope before paging, so any number of cameras is one ordered stream.
+  function params(from, to, limit, offset, scope = filter) {
     const result = new URLSearchParams({from: new Date(from).toISOString(), to: new Date(to).toISOString(), limit, offset});
-    ids?.forEach((id) => result.append('camera_id', id));
+    if (scope.camera !== null) result.set('camera_id', scope.camera);
+    else {
+      if (scope.group) result.set('group_id', scope.group);
+      if (scope.hidden) result.set('hidden', scope.hidden === 'hidden');
+    }
     return result;
   }
   const api = (name, query, signal) => ui.api(`/api/recordings/${name}?${query}`, {cache: 'no-store', signal});
-  async function collect(name, from, to, cameraBatches, signal, add) {
-    for (const ids of cameraBatches) {
-      let next = 0;
-      do {
-        const page = await api(name, params(from, to, ids, 1000, next), signal);
-        page.cameras.forEach(add);
-        next = page.next_offset;
-      } while (next !== null && !signal.aborted);
+  async function collect(name, from, to, signal, add, scope = filter) {
+    let next = 0;
+    do {
+      const page = await api(name, params(from, to, 5000, next, scope), signal);
       if (signal.aborted) return;
-    }
+      page.cameras.forEach(add);
+      next = page.next_offset;
+    } while (next !== null);
   }
   function markSelectedCamera() {
     $('recordings-all-cameras').setAttribute('aria-pressed', String(selectedCamera === null));
@@ -321,7 +338,7 @@
   async function loadAvailability(signal) {
     const found = new Set();
     try {
-      await collect('cameras', bounds.from, bounds.to, batches(filter.sidebar), signal, (item) => found.add(item.camera_id));
+      await collect('cameras', bounds.from, bounds.to, signal, (item) => found.add(item.camera_id), {...filter, camera: null});
       if (signal.aborted) return;
       for (const item of $('recordings-cameras').querySelectorAll('button[data-camera]')) {
         item.lastElementChild.textContent = found.has(Number(item.dataset.camera)) ? 'Есть записи' : 'Нет видео по индексу';
@@ -375,7 +392,7 @@
     msg('recordings-calendar-status', 'Проверяем наличие видео…');
     const found = new Map();
     try {
-      await collect('days', from, to, filter.pages, signal, (item) => {
+      await collect('days', from, to, signal, (item) => {
         for (const key of item.days) found.set(key, (found.get(key) || 0) + 1);
       });
       if (signal.aborted) return;
@@ -467,7 +484,7 @@
     timelineAbort?.abort();
     const signal = (timelineAbort = new AbortController()).signal;
     const from = Math.max(bounds.from, dayStart(day)), to = Math.min(bounds.to, dayStart(day) + dayMs);
-    timeline = {from, to, batch: 0, offset: 0, count: 0, signal, pages: filter.pages, busy: false};
+    timeline = {from, to, offset: 0, count: 0, signal, scope: filter, done: false, busy: false};
     for (const id of ['recordings-lanes', 'recordings-intervals', 'recordings-scale']) $(id).replaceChildren();
     laneNodes.clear();
     $('recordings-fragments').hidden = $('recordings-scale').hidden = $('recordings-more-timeline').hidden = true;
@@ -486,16 +503,16 @@
     page.busy = true; more.disabled = true;
     msg('recordings-timeline-status', 'Загрузка шкалы…');
     try {
-      if (page.batch < page.pages.length) {
-        const query = params(from, to, page.pages[page.batch], 80, page.offset);
+      if (!page.done) {
+        const query = params(from, to, 80, page.offset, page.scope);
         query.set('grouped', 'true');
         const data = await api('timeline', query, signal);
         if (signal.aborted) return;
         for (const camera of data.cameras) page.count += addLane(camera, from, to);
-        if (data.next_offset === null) { page.batch++; page.offset = 0; }
+        if (data.next_offset === null) page.done = true;
         else page.offset = data.next_offset;
       }
-      const pending = page.batch < page.pages.length;
+      const pending = !page.done;
       if (page.count && $('recordings-scale').hidden) {
         const clock = (at) => localInput(at).slice(11, 16);
         $('recordings-scale').append(node('span', clock(from)), node('span', clock((from + to) / 2)),
@@ -540,17 +557,17 @@
     const limit = 20;
     msg('recordings-sessions-status', 'Загрузка сеансов…');
     try {
-      if (page.batch < page.pages.length) {
-        const list = await api('sessions', params(from, to, page.pages[page.batch], limit + 1, page.offset), signal);
+      if (!page.done) {
+        const list = await api('sessions', params(from, to, limit + 1, page.offset, page.scope), signal);
         if (signal.aborted) return;
         const items = list.slice(0, limit);
         for (const item of items) addSession(item, from);
         page.count += items.length;
-        if (list.length <= limit) { page.batch++; page.offset = 0; }
+        if (list.length <= limit) page.done = true;
         else page.offset += limit;
       }
       $('recordings-table-wrap').hidden = !page.count;
-      const pending = page.batch < page.pages.length;
+      const pending = !page.done;
       more.textContent = 'Показать ещё сеансы'; more.hidden = !pending;
       msg('recordings-sessions-status', page.count ? `Показано сеансов: ${page.count}` :
         pending ? 'На этой странице нет сеансов.' : 'За выбранный период сеансов записи нет.');
@@ -576,8 +593,8 @@
     if (!ids.includes(selectedCamera)) selectedCamera = null;
     const matches = selectedCamera === null ? ids : [selectedCamera];
     const group = $('recordings-group').value, hidden = $('recordings-hidden').value;
-    const all = !group && !hidden, key = `${group}/${hidden}`;
-    filter = {ids: matches, key, pages: batches(!selectedCamera && all ? null : matches), sidebar: all ? null : ids};
+    const key = `${group}/${hidden}/${catalogVersion}`;
+    filter = {ids: matches, key, camera: selectedCamera, group, hidden};
     if (previous?.key !== key) renderCameras(ids);
     else markSelectedCamera();
     fillCameraSelect(playCamera, matches, 'Выберите камеру');
@@ -585,7 +602,7 @@
     month = day.slice(0, 7);
     rangeAbort?.abort();
     const signal = (rangeAbort = new AbortController()).signal;
-    sessions = {from, to, batch: 0, offset: 0, count: 0, signal, pages: filter.pages, busy: false};
+    sessions = {from, to, offset: 0, count: 0, signal, scope: filter, done: false, busy: false};
     $('recordings-sessions').tBodies[0].replaceChildren();
     $('recordings-table-wrap').hidden = $('recordings-more-sessions').hidden = true;
     closePlayer();
@@ -594,12 +611,22 @@
     loadCalendar();
     loadAvailability(signal);
   }
+  const controlsWidget = () => recording.controller($('recordings-controls').querySelector('[data-recording-controls]'));
+  // Management follows the selected camera; an unsaved draft is never replaced silently.
+  function retargetControls() {
+    const widget = controlsWidget();
+    $('recordings-controls').open = true;
+    if (!widget) return;
+    if (selectedCamera !== null && widget.cameraId !== selectedCamera) widget.select(selectedCamera);
+    if ($('recording-switch').hidden) $('recording-camera-choice').focus();
+  }
   function selectCamera(id) {
     selectedCamera = id;
     search();
+    if (id !== null && $('recordings-controls').open) retargetControls();
   }
 
-  $('recordings-search').onsubmit = (event) => { event.preventDefault(); search(); };
+  $('recordings-search').onsubmit = (event) => { event.preventDefault(); explicitRefresh(); };
   $('recordings-group').onchange = $('recordings-hidden').onchange = search;
   $('recordings-all-cameras').onclick = () => selectCamera(null);
   dayInput.onchange = () => pickDay(dayInput.value);
@@ -615,24 +642,32 @@
     requestAt(Number(playCamera.value), localInstant($('recordings-at')), event.submitter);
   };
   $('recordings-open-controls').onclick = () => {
-    const controls = $('recordings-controls'), picker = $('recording-camera-choice');
-    controls.open = true;
-    if (selectedCamera && !picker.value) {
-      picker.value = String(selectedCamera); picker.dispatchEvent(new Event('change'));
-    }
-    picker.focus();
+    $('recordings-controls').open = true;
+    if (!ready) { controlsRequested = true; return; }
+    retargetControls();
   };
   $('recordings-next').onclick = () => { if (nextAt !== null) requestAt(playbackCamera, nextAt); };
   $('recordings-back').onclick = () => skip(-10);
   $('recordings-forward').onclick = () => skip(10);
-  $('recordings-resume').onclick = () => { if (position !== null) requestAt(playbackCamera, position); };
+  $('recordings-resume').onclick = () => { const target = pausedAt ?? position; if (target !== null) requestAt(playbackCamera, target); };
   $('recordings-stop').onclick = () => {
     closePlayer();
     if (opener?.isConnected) opener.focus();
     else $('recordings-timeline-heading').focus();
     opener = null;
   };
-  video.addEventListener('timeupdate', () => { if (!tearingDown && attached) displayPosition(absoluteTime()); });
+  video.addEventListener('timeupdate', () => { if (!tearingDown && attached && !resuming && pausedAt === null) displayPosition(absoluteTime()); });
+  video.addEventListener('pause', () => { if (!tearingDown && attached && !resuming && !video.ended) pausedAt = absoluteTime(); });
+  for (const type of ['pointerdown', 'keydown', 'touchstart']) {
+    video.addEventListener(type, () => { userInputAt = performance.now(); }, true);
+  }
+  // Scrubbing a paused player moves the saved point only when the operator did it.
+  video.addEventListener('seeked', () => {
+    if (video.paused && pausedAt !== null && !tearingDown && !resuming && performance.now() - userInputAt < 3000) {
+      pausedAt = absoluteTime(); displayPosition(pausedAt);
+    }
+  });
+  video.addEventListener('play', resumeFromPause);
   video.addEventListener('loadedmetadata', () => {
     if (attached) $('recordings-back').hidden = $('recordings-forward').hidden = false;
   });
@@ -659,38 +694,58 @@
     calendarAbort?.abort(); rangeAbort?.abort(); timelineAbort?.abort();
     clearInterval(pollTimer);
     const id = session?.id; detach(); session = null;
-    position = playbackCamera = null;
+    position = pausedAt = playbackCamera = null;
     cancelServer(id, true).catch(() => {});
   });
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;
     leaving = false; polling = false;
     pollTimer = setInterval(poll, 1000);
-    search();
+    explicitRefresh();
   });
 
   let loadingCatalog = false;
+  async function loadCatalog() {
+    const [cameras, catalog] = await Promise.all([ui.api('/api/cameras?include_hidden=true'), ui.api('/api/camera-groups')]);
+    if (leaving) return false;
+    groups = catalog;
+    camerasById.clear();
+    for (const camera of cameras) camerasById.set(camera.id, camera);
+    const group = $('recordings-group'), chosen = group.value;
+    group.replaceChildren(new Option('Все группы', ''), ...groups.map((item) => new Option(item.name, item.id)),
+      new Option('Без группы', 'none'));
+    group.value = Array.from(group.options).some((item) => item.value === chosen) ? chosen : '';
+    fillCameraSelect($('recording-camera-choice'), [...camerasById.keys()], 'Выберите камеру');
+    const widget = controlsWidget();
+    if (widget?.cameraId && !camerasById.has(widget.cameraId)) widget.select(null, {discard: true});
+    catalogVersion++;
+    return true;
+  }
   async function initializeCatalog() {
     if (loadingCatalog) return;
     loadingCatalog = true;
     msg('recordings-search-status', 'Загрузка каталога камер…');
     try {
-      const [cameras, catalog] = await Promise.all([ui.api('/api/cameras?include_hidden=true'), ui.api('/api/camera-groups')]);
-      if (leaving) return;
-      groups = catalog;
-      for (const camera of cameras) camerasById.set(camera.id, camera);
-      const group = $('recordings-group');
-      for (const item of groups) group.add(new Option(item.name, item.id));
-      group.add(new Option('Без группы', 'none'));
+      if (!await loadCatalog()) return;
       for (const id of ['recordings-group', 'recordings-hidden', 'recordings-day', 'recordings-prev-month', 'recordings-next-month']) $(id).disabled = false;
       selectedCamera = Number(query.get('camera_id')) || null;
-      fillCameraSelect($('recording-camera-choice'), [...camerasById.keys()], 'Выберите камеру');
       ready = true;
       search();
       if (selectedCamera && Number.isFinite(explicitAt)) requestAt(selectedCamera, explicitAt);
+      if (controlsRequested) { controlsRequested = false; retargetControls(); }
     } catch (error) {
       msg('recordings-search-status', `${archiveError(error)} Нажмите «Обновить архив», чтобы повторить.`, true);
     } finally { loadingCatalog = false; }
+  }
+  // An explicit refresh also re-reads group membership, hidden flags and camera options.
+  async function explicitRefresh() {
+    if (!ready) { initializeCatalog(); return; }
+    if (loadingCatalog) return;
+    loadingCatalog = true;
+    let failure = null;
+    try { await loadCatalog(); } catch (error) { failure = error; } finally { loadingCatalog = false; }
+    search();
+    if (failure) msg('recordings-search-status', `${archiveError(failure)} Список камер не обновлён: показан прежний состав.`, true);
   }
   $('recordings-from').value = siteDate(dayStart(initialDay) - 6 * dayMs);
   $('recordings-to').value = initialDay;

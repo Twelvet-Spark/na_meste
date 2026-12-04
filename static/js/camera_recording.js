@@ -42,7 +42,9 @@
     const code = typeof error.detail === 'string' ? error.detail : error.detail?.code;
     return has(reasons, code) ? reason(code) : fallback;
   };
-  window.RecordingControls = { status, reason, zone };
+  // One controller per mounted widget lets the archive retarget it without owning its draft.
+  const controllers = new WeakMap();
+  window.RecordingControls = { status, reason, zone, controller: (root) => controllers.get(root) };
   const weekdays = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'];
   const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -59,7 +61,8 @@
     const gb = (bytes) => Number.isFinite(bytes) ? `${(bytes / 1e9).toLocaleString('ru-RU', {maximumFractionDigits: 1})} ГБ` : '—';
     let cameraId = Number(root.dataset.cameraId) || null;
     let camera, profile, session, current = false, editing = false, conflicted = false, busy = false;
-    let epoch = 0, reading = false;
+    let epoch = 0, reading = false, incarnation = null;
+    const switchBox = $('switch');
     const pendingStarts = new Map();
     const updateText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     const setMessage = (text, isError = false) => ui.message(operation, text, isError ? 'error' : '');
@@ -89,8 +92,9 @@
       return day;
     }
 
-    function showProfile(next) {
-      profile = next;
+    function showProfile(source) {
+      profile = source.profile;
+      incarnation = source.incarnation ?? null;
       editing = conflicted = false;
       savedConflict.hidden = true;
       selectMode(modeOf(profile));
@@ -161,9 +165,14 @@
       current = result.status === 'fulfilled' && Boolean(id);
       retry.hidden = result.status === 'fulfilled' && disk.status === 'fulfilled';
       if (current) {
-        camera = result.value;
-        session = camera.recording;
-        if ((!editing && profile?.revision !== camera.profile.revision) || discard) showProfile(camera.profile);
+        const next = result.value;
+        // A delayed answer to a request made before our newest confirmed save is not newer state.
+        const older = !discard && profile && (next.incarnation ?? null) === incarnation && next.profile.revision < profile.revision;
+        if (!older) {
+          camera = next;
+          session = camera.recording;
+          if ((!editing && profile?.revision !== camera.profile.revision) || discard || !profile) showProfile(camera);
+        }
       }
       if (disk.status === 'fulfilled') renderStorage(disk.value.storage);
       else updateText($('policy'), describe(disk.reason, 'Состояние диска недоступно.'));
@@ -215,7 +224,7 @@
       mutate(modeForm, async () => {
         camera = await ui.api(`/api/cameras/${cameraId}/profile`, json('PUT', body));
         session = camera.recording;
-        showProfile(camera.profile);
+        showProfile(camera);
         setMessage('Режим сохранён.');
       }, (error) => {
         if (error.status === 409) {
@@ -248,8 +257,13 @@
         pendingStarts.delete(id);
         setMessage(activeStates.has(session.status) ? 'Запрос на ручную запись принят.' : 'Этот сеанс уже завершён.');
       }, (error) => {
-        if (!error.connection) pendingStarts.delete(id);
-        setMessage(describe(error, 'Не удалось подтвердить запуск ручной записи.'), true);
+        // A lost, damaged or unclassified response may hide a created session: keep the UUID for the retry.
+        const code = typeof error.detail === 'string' ? error.detail : error.detail?.code;
+        const unknown = error.connection || (error.status >= 200 && error.status < 300) ||
+          (error.status >= 500 && !has(reasons, code)) || error.name === 'AbortError' || error.status === undefined;
+        if (!unknown) pendingStarts.delete(id);
+        setMessage(unknown ? 'Не удалось подтвердить запуск: ответ сервера не получен или повреждён. Состояние обновлено; повтор использует тот же запрос и не создаст вторую запись.'
+          : describe(error, 'Запуск ручной записи отклонён.'), true);
       });
     });
     $('stop').onclick = () => mutate(manualForm, async () => {
@@ -257,13 +271,39 @@
       setMessage(session.status === 'STOPPING' ? 'Запись завершается.' : 'Ручная запись остановлена.');
     }, (error) => { setMessage(describe(error, 'Не удалось остановить запись.'), true); });
 
-    if (picker) picker.addEventListener('change', () => {
-      cameraId = Number(picker.value) || null;
+    const cameraLabel = (id) => Array.from(picker.options).find((item) => item.value === String(id))?.textContent || 'камера';
+    function applyCamera(id) {
+      cameraId = id;
       camera = profile = session = null;
+      incarnation = null;
       current = editing = conflicted = false;
-      savedConflict.hidden = true; windows.replaceChildren();
-      selectMode('manual'); manualForm.reset(); setMessage(''); render(); refresh({force: true});
-    });
+      savedConflict.hidden = switchBox.hidden = true; windows.replaceChildren();
+      selectMode('manual'); manualForm.reset(); setMessage('');
+      picker.value = id ? String(id) : '';
+      render(); refresh({force: true});
+    }
+    // Never lose an unsaved mode draft to a camera change; the operator confirms the switch.
+    function selectCamera(value, { discard = false } = {}) {
+      const id = Number(value) || null;
+      picker.value = cameraId ? String(cameraId) : '';
+      if (id === cameraId) { switchBox.hidden = true; return true; }
+      if (busy) { setMessage('Дождитесь завершения текущей операции с записью.', true); return false; }
+      if (editing && id && !discard) {
+        $('switch-text').textContent = `Для камеры «${cameraLabel(cameraId)}» есть несохранённые изменения режима. Перейти к камере «${cameraLabel(id)}» и отбросить их?`;
+        $('switch-confirm').dataset.camera = id;
+        switchBox.hidden = false;
+        $('switch-cancel').focus();
+        return false;
+      }
+      applyCamera(id);
+      return true;
+    }
+    if (picker) {
+      picker.addEventListener('change', () => selectCamera(picker.value));
+      $('switch-confirm').onclick = () => selectCamera($('switch-confirm').dataset.camera, { discard: true });
+      $('switch-cancel').onclick = () => { switchBox.hidden = true; picker.focus(); };
+      controllers.set(root, { get cameraId() { return cameraId; }, get dirty() { return editing; }, select: selectCamera });
+    }
     retry.onclick = () => refresh({force: true});
     root.closest('details')?.addEventListener('toggle', () => { if (root.getClientRects().length) refresh(); });
     if (!picker) {
