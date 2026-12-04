@@ -27,6 +27,8 @@ from app.api.camera_groups import router as camera_groups_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
 from app.api.face_collection import router as face_collection_router
+import mimetypes
+from app.api.face_labels import router as face_labels_router
 from app.api.workplaces import router as workplaces_router
 from app.api.human_visits import router as human_visits_router
 from app.api.recordings import router as recordings_router
@@ -280,6 +282,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Мониторинг", lifespan=lifespan)
 
+# Windows may classify .mjs as text/plain; browsers refuse to execute it.
+mimetypes.add_type("text/javascript", ".mjs")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "app" / "templates")
 
@@ -287,6 +291,7 @@ app.include_router(cameras_router)
 app.include_router(camera_groups_router)
 app.include_router(employees_router)
 app.include_router(face_collection_router)
+app.include_router(face_labels_router)
 app.include_router(workplaces_router)
 app.include_router(human_visits_router, prefix="/api/global-persons")
 app.include_router(attendance_router)
@@ -298,7 +303,14 @@ app.include_router(setup_transfer_router)
 
 @app.get("/", include_in_schema=False)
 async def index(request: Request):
-    return templates.TemplateResponse(request, "index.html", {})
+    return templates.TemplateResponse(request, "index.html", {"face_collection_enabled": settings.face_collection_enabled})
+
+
+@app.get("/face-labels", include_in_schema=False)
+async def face_labels_page(request: Request):
+    return templates.TemplateResponse(request, "face_labels.html", {
+        "face_collection_enabled": settings.face_collection_enabled,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/cameras/{camera_id}", include_in_schema=False)

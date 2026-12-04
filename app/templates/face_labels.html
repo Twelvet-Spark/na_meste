@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% set active_page = 'cameras' %}
+{% block title %}Разметка лиц — На месте{% endblock %}
+{% block page_title %}Разметка лиц{% endblock %}
+{% block page_actions %}<a href="/" class="btn">К камерам</a>{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="/static/css/pages/face-labels.css">{% endblock %}
+{% block content %}
+<div class="container face-labels">
+  <section id="face-labels-disabled" class="panel" aria-labelledby="face-disabled-heading"{% if face_collection_enabled %} hidden{% endif %}>
+    <div class="panel-head"><h2 id="face-disabled-heading">Сбор и разметка лиц отключены</h2></div>
+    <p>На этой установке доступ к материалам сбора не включён. Обратитесь к администратору.</p>
+  </section>
+  {% if face_collection_enabled %}
+  <div id="face-labels-workspace">
+    <section class="panel" aria-labelledby="face-sessions-heading">
+      <div class="panel-head">
+        <h2 id="face-sessions-heading">Сеансы сбора</h2>
+        <button class="btn" id="face-sessions-refresh" type="button">Обновить сеансы</button>
+      </div>
+      <p class="form-status" id="face-sessions-status" role="status">Загрузка сеансов…</p>
+      <ul class="face-list" id="face-session-list"></ul>
+      <button class="btn" id="face-sessions-more" type="button" aria-expanded="false" aria-controls="face-session-list" hidden>Показать завершённые</button>
+      <details class="face-session-tools" id="face-session-tools">
+        <summary>Новый сеанс</summary>
+        <form id="face-session-form" aria-describedby="face-session-message">
+          <div class="filters">
+            <label class="field">Назначение сеанса
+              <select id="face-session-role" required>
+                <option value="">Выберите назначение</option>
+                <option value="REFERENCE">Для эталонов</option>
+                <option value="EVALUATION">Для проверки</option>
+              </select>
+            </label>
+            <label class="field">Длительность, мин<input type="number" min="1" max="480" step="1" value="30" id="face-session-duration" required></label>
+            <label class="field">Пилот<select id="face-session-pilot"><option value="">Новый пилот</option></select></label>
+          </div>
+          <fieldset class="plain-fieldset" id="face-camera-fieldset" disabled>
+            <legend>Камеры для сбора</legend>
+            <label class="field">Поиск камер<input type="search" id="face-camera-search"></label>
+            <div id="face-camera-choices" class="face-camera-choices"></div>
+          </fieldset>
+          <p id="face-camera-message" class="form-status small" role="status"></p>
+          <div class="form-actions">
+            <button class="btn primary" id="face-session-start" type="submit" disabled>Начать сбор</button>
+            <button class="btn" id="face-cameras-refresh" type="button">Обновить список камер</button>
+          </div>
+          <p class="form-status" id="face-session-message" role="status"></p>
+        </form>
+      </details>
+    </section>
+
+    <section class="panel" aria-labelledby="face-queue-heading">
+      <div class="panel-head">
+        <h2 id="face-queue-heading">Очередь разметки</h2>
+        <button class="btn" id="face-groups-refresh" type="button">Обновить очередь</button>
+      </div>
+      <form class="filters" id="face-filters" role="search" aria-label="Фильтры очереди">
+        <label class="field">Камера<select id="face-filter-camera" name="camera_id"><option value="">Все камеры</option></select></label>
+        <label class="field">Сеанс<select id="face-filter-session" name="session_id"><option value="">Все сеансы</option></select></label>
+        <label class="field">Статус
+          <select id="face-filter-status" name="status">
+            <option value="">Любой статус</option><option value="UNLABELED">Без метки</option>
+            <option value="EMPLOYEE">Сотрудник</option><option value="NON_EMPLOYEE">Не сотрудник</option><option value="SKIPPED">Пропущено</option>
+          </select>
+        </label>
+        <label class="field">Кандидат<select id="face-filter-candidate" name="candidate_id" aria-describedby="face-candidate-help" disabled>
+          <option value="">Все группы</option><option value="none">Без кандидата</option>
+        </select></label>
+      </form>
+      <p class="small muted face-filter-help" id="face-candidate-help">Фильтр по кандидату показывает только группы для эталонов.</p>
+      <p class="form-status" id="face-candidate-status" role="status"></p>
+      <button class="btn" id="face-candidate-retry" type="button" hidden>Повторить загрузку кандидатов</button>
+
+      <div class="face-queue">
+        <div class="face-queue-list">
+          <p class="form-status" id="face-groups-status" role="status">Загрузка очереди…</p>
+          <ul id="face-groups" class="face-list" aria-label="Группы лиц"></ul>
+          <div class="pagination">
+            <button class="btn" id="face-groups-more" type="button" hidden>Загрузить ещё</button>
+            <button class="btn" id="face-groups-retry" type="button" hidden>Повторить загрузку очереди</button>
+          </div>
+        </div>
+        <section id="face-group-detail" aria-labelledby="face-group-heading" hidden>
+          <div class="panel-head">
+            <h3 tabindex="-1" id="face-group-heading"></h3>
+            <button class="btn ghost" id="face-group-close" type="button">Закрыть группу</button>
+          </div>
+          <p id="face-group-note" class="small muted"></p>
+          <p id="face-samples-status" class="form-status" role="status"></p>
+          <button class="btn" id="face-samples-retry" type="button" hidden>Повторить загрузку образцов</button>
+          <ul class="face-samples" id="face-samples" aria-label="Образцы лиц"></ul>
+          <form id="face-label-form" aria-describedby="face-label-help face-label-status" hidden>
+            <div class="face-select-actions">
+              <strong id="face-label-count" role="status" data-bulk-count></strong>
+              <button class="btn" id="face-select-all" type="button">Выбрать все доступные</button>
+              <button class="btn ghost" id="face-select-clear" type="button">Снять выбор</button>
+            </div>
+            <div class="filters">
+              <label class="field">Решение
+                <select id="face-decision" required>
+                  <option value="">Выберите решение</option><option value="EMPLOYEE">Сотрудник</option>
+                  <option value="NON_EMPLOYEE">Не сотрудник</option><option value="SKIPPED">Пропустить</option>
+                </select>
+              </label>
+              <label class="field" id="face-employee-field" hidden>Сотрудник
+                <select id="face-employee" required disabled><option value="">Выберите сотрудника</option></select>
+              </label>
+              <button class="btn primary" id="face-label-save" type="submit" disabled>Сохранить метку</button>
+            </div>
+            <p class="small muted face-filter-help" id="face-label-help">Не уверены, кто на фото? Выберите «Пропустить». Вне полей: 1 — сотрудник, 2 — не сотрудник, 3 — пропустить.</p>
+            <p id="face-employee-status" class="form-status small" role="status"></p>
+            <button class="btn" id="face-employee-retry" type="button" hidden>Повторить загрузку сотрудников</button>
+            <p id="face-label-status" class="form-status" role="status"></p>
+          </form>
+        </section>
+      </div>
+    </section>
+  </div>
+  <dialog id="face-label-confirm" class="modal" aria-labelledby="face-label-confirm-heading" aria-describedby="face-label-confirm-text">
+    <h2 id="face-label-confirm-heading">Подтвердите разметку</h2>
+    <p id="face-label-confirm-text"></p>
+    <p id="face-label-confirm-status" class="form-status" role="status"></p>
+    <div class="modal-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>Отмена</button>
+      <button class="btn primary" id="face-label-confirm-apply" type="button">Подтвердить</button>
+    </div>
+  </dialog>
+  <dialog id="face-session-delete" class="modal" aria-labelledby="face-session-delete-heading" aria-describedby="face-session-delete-text">
+    <h2 id="face-session-delete-heading">Удалить сеанс?</h2>
+    <p id="face-session-delete-text"></p>
+    <p id="face-session-delete-status" class="form-status" role="status"></p>
+    <div class="modal-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>Отмена</button>
+      <button class="btn danger" id="face-session-delete-apply" type="button">Удалить сеанс</button>
+    </div>
+  </dialog>
+  <noscript><p class="panel">Для работы с сеансами и разметкой включите JavaScript.</p></noscript>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}{% if face_collection_enabled %}<script type="module" src="/static/js/face_labels.js"></script>{% endif %}{% endblock %}

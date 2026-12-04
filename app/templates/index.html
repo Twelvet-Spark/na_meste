@@ -6,6 +6,7 @@
 {% block page_styles %}<link rel="stylesheet" href="/static/css/pages/cameras.css">{% endblock %}
 
 {% block page_actions %}
+  {% if face_collection_enabled %}<a class="btn" href="/face-labels">Разметка лиц</a>{% endif %}
   <button id="btn-add" class="btn primary" type="button">Добавить устройство</button>
 {% endblock %}
 
