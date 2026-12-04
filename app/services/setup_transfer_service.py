@@ -16,6 +16,7 @@ from app.ai.face_recognition import is_normalized_embedding
 
 from app.database import attendance_schema, operator_schema
 from app.database.database import immediate_session
+from app.database.face_collection_schema import ROOT_BINDING_ID, ROOT_BOUND_ID
 from app.database.models import (AttendanceRuntime, Camera, CameraGroup, CameraProfile, CameraRecordingInterval,
                                  Employee, EmployeeFace, EmployeeWorkplace, FaceModelMetadata,
                                  OperatorRequest, Workplace)
@@ -67,6 +68,12 @@ def _schema(connection):
 def _empty(connection):
     for (name,) in connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'"):
         if name.startswith("sqlite_") or name in {"operator_schema", "attendance_runtime"}:
+            continue
+        if name == "face_collection_requests":
+            if connection.exec_driver_sql(
+                    "SELECT 1 FROM face_collection_requests WHERE id NOT IN (?, ?) LIMIT 1",
+                    (ROOT_BINDING_ID, ROOT_BOUND_ID)).first() is not None:
+                return False
             continue
         quoted = connection.dialect.identifier_preparer.quote_identifier(name)
         if connection.exec_driver_sql(f"SELECT 1 FROM {quoted} LIMIT 1").first() is not None:

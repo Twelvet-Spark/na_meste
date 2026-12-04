@@ -47,10 +47,26 @@ class Settings(BaseSettings):
     recording_max_bytes: int = Field(default=150000000000, ge=10000000000, le=100000000000000)
     recording_min_free_bytes: int = Field(default=2000000000, ge=0)
 
-    @field_validator("recording_root", mode="after")
+    # Deployment opt-in, independent of live recognition and video recording.
+    face_collection_enabled: bool = False
+    face_collection_root: Path = BASE_DIR / "data" / "face-collection"
+    face_collection_max_bytes: int = Field(default=512 * 1024**2, ge=1, le=16 * 1024**3)
+    face_collection_min_free_bytes: int = Field(default=2_000_000_000, ge=0)
+    face_collection_top_n: int = Field(default=3, ge=1, le=10)
+    face_collection_unlabeled_days: int = Field(default=7, ge=1, le=30)
+    face_collection_labeled_days: int = Field(default=30, ge=1, le=90)
+
+    @field_validator("recording_root", "face_collection_root", mode="after")
     @classmethod
-    def resolve_recording_root(cls, value: Path) -> Path:
+    def resolve_storage_root(cls, value: Path) -> Path:
         return value if value.is_absolute() else BASE_DIR / value
+
+    @field_validator("face_collection_root", mode="after")
+    @classmethod
+    def private_material_root(cls, value: Path) -> Path:
+        if value.resolve().is_relative_to((BASE_DIR / "static").resolve()):
+            raise ValueError("face_collection_root cannot be served as static content")
+        return value
 
     # --- AI (детекция людей, трекинг, распознавание лиц) ---
     ai_enabled: bool = True
@@ -116,6 +132,7 @@ def load_settings(*, path=None, env_file=BASE_DIR / ".env"):
                 _env_file=None,
                 database_url=f"sqlite:///{(root / 'evaluation.db').as_posix()}",
                 recording_root=root / "media",
+                face_collection_root=root / "face-collection",
                 ai_device=os.environ.get("NA_MESTE_EVALUATION_DEVICE", "cpu"),
                 telegram_enabled=False,
             )

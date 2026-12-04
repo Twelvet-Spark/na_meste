@@ -388,6 +388,7 @@ def application_entrypoint_registers_transfer_service_and_routes():
         env = {**os.environ, "DATABASE_URL": "sqlite:///" + str(Path(directory)/"app.db"),
                "OPERATOR_SETTINGS_PATH": str(Path(directory)/"settings.json"),
                "RECORDING_ROOT": str(Path(directory)/"recordings"), "AI_ENABLED": "false",
+               "FACE_COLLECTION_ROOT": str(Path(directory)/"face-collection"), "FACE_COLLECTION_ENABLED": "false",
                "TELEGRAM_ENABLED": "false", "AI_MODEL_MANIFEST": str(Path(directory)/"missing-model-manifest.json"),
                "PYTHONPATH": str(root) + os.pathsep + str(root/"tests")}
         code = """

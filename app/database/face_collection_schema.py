@@ -1,5 +1,9 @@
 """Frozen SQLite DDL for operator-v12 face collection, in creation order."""
 
+# Internal bootstrap receipts are not operator requests or transferable material.
+ROOT_BINDING_ID = "material-root-v1"
+ROOT_BOUND_ID = "material-root-bound-v1"
+
 TABLES = {
     "face_collection_pilots": """CREATE TABLE face_collection_pilots (
         id VARCHAR(36) NOT NULL PRIMARY KEY,

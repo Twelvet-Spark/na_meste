@@ -26,6 +26,7 @@ from app.api.attendance import router as attendance_router
 from app.api.camera_groups import router as camera_groups_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
+from app.api.face_collection import router as face_collection_router
 from app.api.workplaces import router as workplaces_router
 from app.api.human_visits import router as human_visits_router
 from app.api.recordings import router as recordings_router
@@ -34,8 +35,12 @@ from app.api.debug import router as debug_router
 from app.api.setup_transfer import router as setup_transfer_router
 from app.config import BASE_DIR, settings
 from app.database.database import SessionLocal, engine, init_db
-from app.database.models import Camera, CameraProfile
+from app.database.face_collection_schema import ROOT_BINDING_ID
+from app.database.models import Camera, CameraProfile, FaceCollectionRequest
 from app.rtsp.manager import ReaderManager
+from sqlalchemy.exc import SQLAlchemyError
+from app.services.face_material import MaterialUnavailable
+from app.rtsp.reader import CameraStatus
 from app.rtsp.source import CameraSource
 from app.services.presence_recorder import PresenceFlusher, PresenceRecorder
 from app.services.telegram_service import TelegramNotifier
@@ -47,6 +52,7 @@ from app.services.settings_runtime import SettingsRuntime
 from app.services.diagnostics_service import DiagnosticsService, SafeLogFilter
 from app.services.setup_transfer_service import SetupTransferService
 from app.services.gallery_migration import rebuild_gallery
+from app.services.face_collection import FaceCollection
 from app.services.human_journal import HumanJournal
 
 logging.basicConfig(
@@ -149,6 +155,53 @@ async def lifespan(app: FastAPI):
             engine, face_model_id=bundle.face_model_id,
             face_engine=app.state.face_engine, enrollment_semaphore=app.state.enrollment_lock)
 
+    app.state.face_collection = None
+    collection = None
+    collection_retry = None
+    stop_collection_retry = threading.Event()
+    # Disabling operator access does not suspend retention for existing material.
+    def needs_collection():
+        if settings.face_collection_enabled:
+            return True
+        with SessionLocal() as db:
+            return db.get(FaceCollectionRequest, ROOT_BINDING_ID) is not None
+
+    try:
+        maintain_collection = needs_collection()
+    except SQLAlchemyError:
+        maintain_collection = True  # Retry the receipt check, not initial binding.
+    if maintain_collection:
+        def connected(camera_id, revision):
+            reader = app.state.manager.get(camera_id)
+            return (reader is not None and reader.source_revision == revision
+                    and reader.is_alive() and reader.status() is CameraStatus.ONLINE)
+
+        def open_collection():
+            nonlocal collection
+            try:
+                if not needs_collection():
+                    return True
+                candidate = FaceCollection(engine, settings, is_connected=connected)
+                candidate.startup()
+            except (MaterialUnavailable, SQLAlchemyError):
+                return False
+            collection = candidate
+            if settings.face_collection_enabled:
+                app.state.face_collection = candidate
+            return True
+
+        if not open_collection():
+            logger.error("Face collection and retention unavailable: FACE_COLLECTION_STORAGE_UNAVAILABLE")
+
+            def recover_collection():
+                while not stop_collection_retry.wait(5):
+                    if open_collection():
+                        logger.info("Face collection storage recovered")
+                        return
+
+            collection_retry = threading.Thread(target=recover_collection, name="face-storage-recovery", daemon=True)
+            collection_retry.start()
+
     app.state.ai_startup_error = None
     if settings.ai_enabled:
         try:
@@ -208,6 +261,14 @@ async def lifespan(app: FastAPI):
         # stop timestamp before stopping readers or notification delivery.
         if app.state.ai_worker is not None:
             app.state.ai_worker.stop()
+        if collection_retry is not None:
+            stop_collection_retry.set()
+            collection_retry.join()
+        if collection is not None:
+            try:
+                collection.close()
+            except (MaterialUnavailable, SQLAlchemyError):
+                logger.error("Face collection shutdown incomplete: FACE_COLLECTION_STORAGE_UNAVAILABLE")
         app.state.journal_close_result = asdict(app.state.human_journal.close())
         if not app.state.journal_close_result["drained"]:
             logger.error("Journal shutdown incomplete: %s", app.state.journal_close_result)
@@ -228,6 +289,7 @@ templates = Jinja2Templates(directory=BASE_DIR / "app" / "templates")
 app.include_router(cameras_router)
 app.include_router(camera_groups_router)
 app.include_router(employees_router)
+app.include_router(face_collection_router)
 app.include_router(workplaces_router)
 app.include_router(human_visits_router, prefix="/api/global-persons")
 app.include_router(attendance_router)
