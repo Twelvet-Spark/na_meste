@@ -25,8 +25,14 @@ _KNOWN_TABLES = frozenset(frozen.V1_TABLES) | frozenset(frozen.V3_TABLES) | {"wo
 # predates the first operator schema; 0/0 may be empty or pre-attendance.
 _ATTENDANCE_BY_OPERATOR = {
     0: {0, 1}, 1: {1}, 2: {1}, 3: {1}, 4: {1},
-    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4}, 10: {4},
+    5: {2}, 6: {3}, 7: {3}, 8: {3}, 9: {4}, 10: {4}, 11: {4},
 }
+# Plain (employee, last sighting) index for bounded "who is present now" lookups. It is
+# not part of frozen attendance v4; operator v11 requires it and installs it in the same
+# backed-up transaction, while this module tolerates it only with exactly this definition.
+PRESENCE_LAST_SEEN_INDEX = "ix_presence_segments_employee_last_seen"
+PRESENCE_LAST_SEEN_DDL = (f"CREATE INDEX {PRESENCE_LAST_SEEN_INDEX} "
+                          "ON attendance_presence_segments (employee_id, last_seen_at)")
 _ROLE_TRIGGER = """CREATE TRIGGER attendance_camera_role_retained
 BEFORE UPDATE OF role ON attendance_cameras
 WHEN OLD.role IS NOT NULL AND NEW.role IS NULL
@@ -91,9 +97,21 @@ def _preflight(connection) -> int:
         trigger = catalog.get("attendance_camera_role_retained")
         if trigger is None or trigger[0] != "trigger" or _sql_key(trigger[1] or "") != _sql_key(_ROLE_TRIGGER):
             raise _refuse(f"assigned-camera role protection differs from version {version}")
+    optional = catalog.get(PRESENCE_LAST_SEEN_INDEX)
+    if optional is not None:
+        if (optional[0] != "index" or optional[2] != "attendance_presence_segments"
+                or _sql_key(optional[1] or "") != _sql_key(PRESENCE_LAST_SEEN_DDL)):
+            raise _refuse(f"index {PRESENCE_LAST_SEEN_INDEX} differs from its canonical definition")
+        expected_objects.add(PRESENCE_LAST_SEEN_INDEX)
     if attendance_objects != expected_objects:
         raise _refuse(f"unexpected attendance schema objects {sorted(attendance_objects - expected_objects)!r}")
     return version
+
+
+def _ensure_presence_last_seen_index(connection) -> None:
+    if connection.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                                  (PRESENCE_LAST_SEEN_INDEX,)).first() is None:
+        connection.exec_driver_sql(PRESENCE_LAST_SEEN_DDL)
 
 
 def _has_rows(connection) -> bool:
@@ -188,6 +206,7 @@ def initialize_attendance_schema(engine: Engine) -> None:
             operator_schema.install(connection, operator_installed, attendance_installed=bool(attendance))
             if attendance != SCHEMA_VERSION:
                 _install_attendance(connection, attendance)
+            _ensure_presence_last_seen_index(connection)
             if (_preflight(connection) != SCHEMA_VERSION
                     or operator_schema.preflight(connection) != operator_schema.VERSION):
                 raise _refuse("installation did not reach the current versions")

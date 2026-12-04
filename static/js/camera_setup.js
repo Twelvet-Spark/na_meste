@@ -90,9 +90,9 @@
   }
   function updatePasswordRequirement() {
     if (!editing) return;
-    const host = field('nvr_host').value.trim().toLowerCase().replace(/^\[(.+)\]$/, '$1').replace(/\.$/, '');
+    const normalizeAuthorityHost = value => value.trim().toLowerCase().replace(/^\[(.+)\]$/, '$1').replace(/\.+$/, '');
     const password = field('password');
-    password.required = host !== editing.nvr_host.toLowerCase()
+    password.required = normalizeAuthorityHost(field('nvr_host').value) !== normalizeAuthorityHost(editing.nvr_host)
       || Number(field('rtsp_port').value) !== editing.rtsp_port || field('username').value !== editing.username;
     password.placeholder = password.required ? '' : 'Пусто — оставить сохранённый пароль';
     $('setup-password-help').textContent = password.required

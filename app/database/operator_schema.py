@@ -6,7 +6,7 @@ Recording metadata is installed explicitly by version 3, never via create_all.
 from app.operator_settings import legacy_ai_camera_ids
 from app.time_utils import utcnow
 
-VERSION = 10
+VERSION = 11
 MAX_GROUP_ID = 2**53 - 1  # Exact JSON/JavaScript integer; also the .nmsetup ID limit.
 LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
     id INTEGER NOT NULL,
@@ -475,11 +475,27 @@ V10_TABLES = {**V9_TABLES, "camera_groups": V9_TABLES["camera_groups"].replace(
     "CREATE TABLE camera_groups", 'CREATE TABLE "camera_groups"', 1).replace(
     "id INTEGER NOT NULL PRIMARY KEY,", f"id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT CHECK ({_GROUP_ID_CHECK}),")}
 
+_CAMERA_INCARNATIONS_DDL = """CREATE TABLE operator_camera_incarnations (
+    camera_id INTEGER NOT NULL PRIMARY KEY REFERENCES cameras (id) ON DELETE CASCADE,
+    incarnation VARCHAR(32) NOT NULL UNIQUE CHECK (
+        typeof(incarnation) = 'text' AND length(incarnation) = 32 AND incarnation NOT GLOB '*[^0-9a-f]*')
+)"""
+# Every INSERT is a new camera incarnation. REPLACE also covers an orphan left by a
+# raw deletion made with foreign keys disabled, so a reused ID can never keep an old token.
+_CAMERA_INCARNATION_TRIGGER = """CREATE TRIGGER operator_camera_incarnation_after_insert
+AFTER INSERT ON cameras
+BEGIN
+    INSERT OR REPLACE INTO operator_camera_incarnations (camera_id, incarnation)
+    VALUES (NEW.id, lower(hex(randomblob(16))));
+END"""
+V11_TABLES = {**V10_TABLES, "operator_camera_incarnations": _CAMERA_INCARNATIONS_DDL}
+V11_TRIGGERS = {**V9_TRIGGERS, "operator_camera_incarnation_after_insert": _CAMERA_INCARNATION_TRIGGER}
+
 INDEXES = {1: {}, 2: {}, 3: V3_INDEXES, 4: V4_INDEXES, 5: V5_INDEXES, 6: V6_INDEXES, 7: V7_INDEXES,
-           8: V8_INDEXES, 9: V9_INDEXES, 10: V9_INDEXES}
+           8: V8_INDEXES, 9: V9_INDEXES, 10: V9_INDEXES, 11: V9_INDEXES}
 SCHEMAS = {1: V1_TABLES, 2: V2_TABLES, 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES, 6: V6_TABLES, 7: V7_TABLES,
-           8: V8_TABLES, 9: V9_TABLES, 10: V10_TABLES}
-TABLES = frozenset(V8_TABLES.keys() | V9_TABLES.keys())
+           8: V8_TABLES, 9: V9_TABLES, 10: V10_TABLES, 11: V11_TABLES}
+TABLES = frozenset(V8_TABLES.keys() | V11_TABLES.keys())
 
 
 def _refuse(detail):
@@ -541,7 +557,7 @@ def check_legacy_source_revisions(connection, installed):
 
 
 def preflight(connection):
-    from app.database.attendance_schema import _catalog, _sql_key
+    from app.database.attendance_schema import PRESENCE_LAST_SEEN_DDL, PRESENCE_LAST_SEEN_INDEX, _catalog, _sql_key
 
     catalog = _catalog(connection)
     owned = {name for name, (_kind, _sql, table) in catalog.items()
@@ -559,7 +575,7 @@ def preflight(connection):
         installed = versions[0][1]
         expected_tables = SCHEMAS[installed]
         expected_indexes = INDEXES[installed]
-        expected_triggers = V9_TRIGGERS if installed >= 9 else {}
+        expected_triggers = V11_TRIGGERS if installed >= 11 else V9_TRIGGERS if installed >= 9 else {}
         if owned != set(expected_tables) | set(expected_indexes) | set(expected_triggers):
             raise _refuse("partial or unexpected operator objects")
         for name, expected in expected_tables.items():
@@ -574,6 +590,11 @@ def preflight(connection):
             stored = catalog.get(name)
             if stored is None or stored[0] != "trigger" or _sql_key(stored[1] or "") != _sql_key(expected):
                 raise _refuse(f"trigger {name} differs from committed version {installed}")
+        if installed >= 11:
+            stored = catalog.get(PRESENCE_LAST_SEEN_INDEX)
+            if (stored is None or stored[0] != "index" or stored[2] != "attendance_presence_segments"
+                    or _sql_key(stored[1] or "") != _sql_key(PRESENCE_LAST_SEEN_DDL)):
+                raise _refuse(f"index {PRESENCE_LAST_SEEN_INDEX} differs from committed version {installed}")
     _check_global_schema(catalog, installed, _sql_key)
     if installed >= 9:
         _require_profiles(connection, catalog)
@@ -700,6 +721,14 @@ def _seed_profiles(connection, attendance_installed):
             "VALUES (?, ?, ?, 0, ?, ?)", (camera_id, ai, ai, now, revision))
 
 
+def _install_camera_incarnations(connection):
+    connection.exec_driver_sql(_CAMERA_INCARNATIONS_DDL)
+    connection.exec_driver_sql(
+        "INSERT INTO operator_camera_incarnations (camera_id, incarnation) "
+        "SELECT id, lower(hex(randomblob(16))) FROM cameras")
+    connection.exec_driver_sql(_CAMERA_INCARNATION_TRIGGER)
+
+
 def install(connection, installed=0, *, attendance_installed=False):
     now = utcnow().isoformat(sep=" ")
     if installed == 9:
@@ -709,6 +738,8 @@ def install(connection, installed=0, *, attendance_installed=False):
         columns = "id, name, sort_order, created_at, updated_at, revision"
         _rebuild_table(connection, "camera_groups", V10_TABLES["camera_groups"], columns,
                        f"SELECT {columns} FROM camera_groups")
+    if installed in (9, 10):
+        _install_camera_incarnations(connection)
         connection.exec_driver_sql("UPDATE operator_schema SET version=?,updated_at=? WHERE id=1", (VERSION, now))
         return
     if installed == 0:
@@ -740,3 +771,4 @@ def install(connection, installed=0, *, attendance_installed=False):
     for ddl in (*indexes, *V9_TRIGGERS.values()):
         connection.exec_driver_sql(ddl)
     _seed_profiles(connection, attendance_installed)
+    _install_camera_incarnations(connection)

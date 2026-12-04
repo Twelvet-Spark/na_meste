@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.database import attendance_schema as schema
 from app.database import attendance_schema_frozen as frozen
 from app.database import operator_schema
-from app.database.database import Base
+from app.database.database import Base, register_sqlite_collations
 
 TESTS = []
 LEGACY_EMPLOYEE_DDL = """CREATE TABLE employees (
@@ -114,7 +114,7 @@ V8_TABLES = {"operator_learning_runtime", "human_visit_photo_metadata", "recogni
              "recognition_examples"}
 RETIRED = (REMOVED_ATTENDANCE | V8_TABLES | {"camera_archives", "camera_scenes", "human_visit_identity_revisions",
                                            "global_persons", "global_observations", "global_events"})
-NEW_TABLES = {"camera_groups", "camera_recording_intervals"}
+NEW_TABLES = {"camera_groups", "camera_recording_intervals", "operator_camera_incarnations"}
 OPERATOR_TABLES = (OPERATOR_V1_TABLES | MEDIA_TABLES | V4_TABLES | NEW_TABLES | {"camera_profiles"}) - RETIRED
 STAMP = datetime(2026, 11, 11, 4, 5, 6, 123456)
 
@@ -365,7 +365,7 @@ def assert_operator_current(engine):
     tables = set(inspect(engine).get_table_names())
     assert OPERATOR_TABLES <= tables, f"Missing additive operator tables: {OPERATOR_TABLES - tables}"
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 10)]
+        assert connection.exec_driver_sql("SELECT id,version FROM operator_schema").all() == [(1, 11)]
         assert connection.exec_driver_sql("SELECT schema_version FROM attendance_runtime").scalar_one() == 4
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     assert ATTENDANCE_TABLES <= tables, f"Missing attendance tables: {ATTENDANCE_TABLES - tables}"
@@ -857,7 +857,9 @@ def test_v3_upgrade_backs_up_before_v4_and_preserves_existing_ddl():
         old_sql = tuple(row for row in catalog(engine) if row[2] not in changed)
         schema.initialize_attendance_schema(engine)
         assert_operator_current(engine)
-        assert tuple(row for row in catalog(engine) if row[2] not in changed) == old_sql
+        # The only addition to a predecessor-owned table is the camera-identity trigger.
+        assert tuple(row for row in catalog(engine) if row[2] not in changed
+                     and row[1] != "operator_camera_incarnation_after_insert") == old_sql
         backups = list((root / "backups").glob("*.db"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -1514,8 +1516,8 @@ def test_current_preflight_refuses_missing_overlap_trigger_and_retired_tables():
 
 @test
 def test_deployed_catalogs_v1_to_v7_are_still_recognized():
-    assert sorted(operator_schema.SCHEMAS) == list(range(1, 11)) == sorted(operator_schema.INDEXES)
-    assert operator_schema.VERSION == 10
+    assert sorted(operator_schema.SCHEMAS) == list(range(1, 12)) == sorted(operator_schema.INDEXES)
+    assert operator_schema.VERSION == 11
     assert set(operator_schema.V8_TABLES) - set(operator_schema.V7_TABLES) == V8_TABLES
     assert RETIRED.isdisjoint(operator_schema.V9_TABLES)
     for version in range(1, 8):
@@ -1749,6 +1751,121 @@ def test_restart_with_a_missing_source_profile_fails_closed():
             connection.exec_driver_sql("DELETE FROM camera_profiles WHERE camera_id=12")
         refused_without_mutation(engine)
         assert len(list((root / "backups").glob("*.db"))) == 1
+
+
+@test
+def test_operator_v10_identity_migration_backs_up_and_rolls_back_without_touching_history():
+    with database() as (engine, root):
+        legacy(engine)
+        schema.initialize_attendance_schema(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER IF EXISTS operator_camera_incarnation_after_insert")
+            connection.exec_driver_sql("DROP TABLE IF EXISTS operator_camera_incarnations")
+            connection.exec_driver_sql("DROP INDEX IF EXISTS ix_presence_segments_employee_last_seen")
+            connection.exec_driver_sql("UPDATE operator_schema SET version=10")
+        before = dump(engine)
+        backups = set((root / "backups").glob("*.db"))
+        failure_seen = []
+
+        def fail_after_backfill(_conn, _cursor, statement, _args, _context, _many):
+            if statement.startswith("CREATE TRIGGER operator_camera_incarnation_after_insert"):
+                failure_seen.append(statement)
+                raise RuntimeError("test: abort after backfill")
+
+        event.listen(engine, "before_cursor_execute", fail_after_backfill)
+        try:
+            try:
+                schema.initialize_attendance_schema(engine)
+            except RuntimeError as exc:
+                assert str(exc) == "test: abort after backfill"
+            else:
+                raise AssertionError("Migration committed despite the injected failure")
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_after_backfill)
+        assert failure_seen and dump(engine) == before
+        saved = set((root / "backups").glob("*.db")) - backups
+        assert len(saved) == 1
+        with closing(sqlite3.connect(saved.pop())) as backup:
+            register_sqlite_collations(backup)
+            assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert tuple(backup.iterdump()) == before
+        schema.initialize_attendance_schema(engine)
+        assert_operator_current(engine)
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE name='ix_presence_segments_employee_last_seen'").scalar_one() == (
+                "CREATE INDEX ix_presence_segments_employee_last_seen "
+                "ON attendance_presence_segments (employee_id, last_seen_at)")
+            plan = " ".join(row[3] for row in connection.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT employee_id, last_seen_at FROM attendance_presence_segments "
+                "WHERE employee_id=? AND last_seen_at>=? ORDER BY last_seen_at DESC", (1, STAMP)))
+            assert "ix_presence_segments_employee_last_seen" in plan and "USE TEMP B-TREE" not in plan
+        with engine.connect() as connection:
+            tokens = connection.exec_driver_sql("SELECT camera_id, incarnation FROM operator_camera_incarnations").all()
+            assert len(tokens) == 1 and tokens[0][0] == 12 and len(tokens[0][1]) == 32
+        engine.dispose()
+        schema.initialize_attendance_schema(engine)
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT camera_id, incarnation FROM operator_camera_incarnations").all() == tokens
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+@test
+def test_presence_last_seen_index_is_exact_and_a_missing_or_altered_copy_fails_closed():
+    with database() as (engine, _root):
+        legacy(engine)
+        schema.initialize_attendance_schema(engine)
+        for statements in (
+            ("DROP INDEX ix_presence_segments_employee_last_seen",),
+            ("DROP INDEX ix_presence_segments_employee_last_seen",
+             "CREATE INDEX ix_presence_segments_employee_last_seen ON attendance_presence_segments (last_seen_at)"),
+            ("DROP INDEX ix_presence_segments_employee_last_seen",
+             "CREATE INDEX ix_presence_segments_employee_last_seen ON attendance_presence_segments "
+             "(employee_id, last_seen_at) WHERE face_seen = 1"),
+        ):
+            with engine.begin() as connection:
+                for statement in statements:
+                    connection.exec_driver_sql(statement)
+            refused_without_mutation(engine)
+            with engine.begin() as connection:
+                connection.exec_driver_sql("DROP INDEX IF EXISTS ix_presence_segments_employee_last_seen")
+                connection.exec_driver_sql(
+                    "CREATE INDEX ix_presence_segments_employee_last_seen "
+                    "ON attendance_presence_segments (employee_id, last_seen_at)")
+        schema.initialize_attendance_schema(engine)
+        assert_operator_current(engine)
+
+
+@test
+def test_camera_incarnation_survives_reuse_of_id_and_timestamp_even_when_foreign_keys_are_off():
+    with database() as (engine, _root):
+        legacy(engine)
+        schema.initialize_attendance_schema(engine)
+        with engine.begin() as connection:
+            old, created = connection.exec_driver_sql(
+                "SELECT incarnation, created_at FROM cameras JOIN operator_camera_incarnations ON camera_id = id "
+                "WHERE id=12").one()
+            connection.exec_driver_sql("DELETE FROM camera_profiles WHERE camera_id=12")
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            connection.exec_driver_sql("DELETE FROM cameras WHERE id=12")
+            assert connection.exec_driver_sql("SELECT count(*) FROM operator_camera_incarnations").scalar_one() == 0
+            connection.exec_driver_sql(
+                "INSERT INTO cameras (id,name,nvr_host,rtsp_port,username,password,channel,stream_type,enabled,"
+                "created_at,updated_at) VALUES (12,'Same','unused',554,'u','p',1,'main',1,?,?)", (created, created))
+            first = connection.exec_driver_sql("SELECT incarnation FROM operator_camera_incarnations WHERE camera_id=12").scalar_one()
+        assert first != old and len(first) == 32
+        with engine.connect() as connection:
+            raw = connection.connection.driver_connection
+            raw.execute("PRAGMA foreign_keys=OFF")
+            connection.exec_driver_sql("DELETE FROM cameras WHERE id=12")
+            assert connection.exec_driver_sql("SELECT incarnation FROM operator_camera_incarnations").scalar_one() == first
+            connection.exec_driver_sql(
+                "INSERT INTO cameras (id,name,nvr_host,rtsp_port,username,password,channel,stream_type,enabled,"
+                "created_at,updated_at) VALUES (12,'Again','unused',554,'u','p',1,'main',1,?,?)", (created, created))
+            second = connection.exec_driver_sql("SELECT incarnation FROM operator_camera_incarnations").scalar_one()
+            connection.commit()
+            raw.execute("PRAGMA foreign_keys=ON")
+        assert second not in (old, first)
 
 
 if __name__ == "__main__":

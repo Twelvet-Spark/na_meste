@@ -10,6 +10,7 @@ import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -89,6 +90,71 @@ def fixture(cameras=3):
 
         app.dependency_overrides[get_db] = isolated_db
         yield SimpleNamespace(client=Client(app), app=app, engine=engine, manager=manager)
+
+def targets(f, ids):
+    catalog = {camera["id"]: camera.get("incarnation")
+               for camera in f.client.json("GET", "/api/cameras?include_hidden=true")}
+    return {"camera_ids": ids, "camera_incarnations": [catalog.get(key) or "0" * 32 for key in ids]}
+
+
+@test
+def bulk_locks_camera_incarnation_and_refuses_a_replacement_even_with_same_timestamp():
+    for action in ("HIDE", "DISABLE"):
+        with fixture() as f:
+            payload = {**targets(f, [3, 2]), "action": action}
+            with Session(f.engine) as db:
+                old = db.get(Camera, 3)
+                stamp = old.created_at
+            assert payload["camera_incarnations"][0] != "0" * 32
+            immediate_session = camera_service.immediate_session
+            replaced = False
+
+            @contextmanager
+            def replace_before_writer(bind, **kwargs):
+                nonlocal replaced
+                if not replaced:
+                    replaced = True
+                    # A different connection commits after the route accepted the request,
+                    # immediately before the original mutation obtains the write lock.
+                    with immediate_session(bind, publish=True) as writer:
+                        writer.delete(writer.get(CameraProfile, 3))
+                        writer.flush()
+                        writer.delete(writer.get(Camera, 3))
+                        writer.flush()
+                        writer.add(Camera(name="Replacement", nvr_host="unused", username="u",
+                                          password="p", channel=3, stream_type="main", created_at=stamp))
+                        writer.flush()
+                        assert writer.query(Camera.id).filter_by(name="Replacement").scalar() == 3
+                        writer.add(CameraProfile(camera_id=3, ai_enabled=True, time_tracking=False, revision=0))
+                with immediate_session(bind, **kwargs) as writer:
+                    yield writer
+
+            with patch.object(camera_service, "immediate_session", replace_before_writer):
+                stale, current = f.client.json("POST", "/api/cameras/bulk", payload)["results"]
+            assert replaced and stale["code"] == "CAMERA_REPLACED" and not stale["ok"]
+            assert current["ok"]
+            replacement = f.client.json("GET", "/api/cameras/3")
+            assert replacement["incarnation"] != payload["camera_incarnations"][0]
+            assert replacement["enabled"] and not replacement["profile"]["hidden"]
+            assert (3, False, {"enabled"}) not in f.manager.synced
+            legacy = dict(camera_ids=[3], action=action)
+            f.client.json("POST", "/api/cameras/bulk", legacy, status=422)
+            fresh = {**targets(f, [3]), "action": action}
+            assert f.client.json("POST", "/api/cameras/bulk", fresh)["results"][0]["ok"]
+            replacement = f.client.json("GET", "/api/cameras/3")
+            assert (replacement["enabled"], replacement["profile"]["hidden"]) == (action == "HIDE", action == "HIDE")
+
+
+@test
+def bulk_fails_closed_when_an_existing_camera_has_no_incarnation():
+    with fixture() as f:
+        payload = {**targets(f, [3, 2]), "action": "HIDE"}
+        with f.engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM operator_camera_incarnations WHERE camera_id = 3")
+        invalid, current = f.client.json("POST", "/api/cameras/bulk", payload)["results"]
+        assert not invalid["ok"] and current["ok"]
+        saved = f.client.json("GET", "/api/cameras/3")
+        assert saved["incarnation"] is None and not saved["profile"]["hidden"]
 
 
 def profile(f, camera_id):
@@ -207,44 +273,44 @@ def reconnect_restarts_only_a_running_enabled_camera():
 def bulk_actions_report_each_camera_and_never_stop_at_the_first_failure():
     with fixture() as f:
         result = f.client.json("POST", "/api/cameras/bulk", dict(
-            camera_ids=[1, 999, 2], action="ASSIGN_WORKPLACE", workplace_id=1))
+            **targets(f, [1, 999, 2]), action="ASSIGN_WORKPLACE", workplace_id=1))
         assert [(r["camera_id"], r["ok"]) for r in result["results"]] == [(1, True), (999, False), (2, True)]
         assert result["results"][1]["detail"] and result["results"][0]["detail"] is None
         assert profile(f, 1)["workplace_id"] == 1 and profile(f, 2)["workplace_id"] == 1
         archived = f.client.json("POST", "/api/cameras/bulk", dict(
-            camera_ids=[3], action="ASSIGN_WORKPLACE", workplace_id=3))
+            **targets(f, [3]), action="ASSIGN_WORKPLACE", workplace_id=3))
         assert archived["results"][0]["ok"] is False
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 2], action="ASSIGN_WORKPLACE", workplace_id=None))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 2]), action="ASSIGN_WORKPLACE", workplace_id=None))
         assert profile(f, 1)["workplace_id"] is None
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1], action="SET_ENTRANCE"), status=422)
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="AI_OFF"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1]), action="SET_ENTRANCE"), status=422)
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 3]), action="AI_OFF"))
         assert not profile(f, 1)["ai_enabled"] and not profile(f, 3)["ai_enabled"]
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="AI_ON"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 3]), action="AI_ON"))
         assert profile(f, 1)["ai_enabled"] and profile(f, 3)["ai_enabled"]
 
 
 @test
 def bulk_enable_and_disable_use_the_camera_update_path():
     with fixture() as f:
-        result = f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="DISABLE"))
+        result = f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 3]), action="DISABLE"))
         assert all(r["ok"] for r in result["results"])
         assert (1, False, {"enabled"}) in f.manager.synced
         assert not any(c["enabled"] for c in f.client.json("GET", "/api/cameras") if c["id"] in (1, 3))
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[3], action="ENABLE"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [3]), action="ENABLE"))
         assert (3, True, {"enabled"}) in f.manager.synced and 3 in f.manager.running
 
 
 @test
 def bulk_time_actions_follow_the_profile_rules_for_every_camera():
     with fixture() as f:
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1], action="AI_OFF"))
-        result = f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 2, 999], action="TIME_ON"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1]), action="AI_OFF"))
+        result = f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 2, 999]), action="TIME_ON"))
         assert [(r["camera_id"], r["ok"]) for r in result["results"]] == [(1, True), (2, True), (999, False)]
         assert [(profile(f, i)["time_tracking"], profile(f, i)["ai_enabled"]) for i in (1, 2)] == [
             (True, True), (True, True)]
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[2], action="AI_OFF"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [2]), action="AI_OFF"))
         assert (profile(f, 2)["ai_enabled"], profile(f, 2)["time_tracking"]) == (False, False)
-        f.client.json("POST", "/api/cameras/bulk", dict(camera_ids=[1, 3], action="TIME_OFF"))
+        f.client.json("POST", "/api/cameras/bulk", dict(**targets(f, [1, 3]), action="TIME_OFF"))
         assert (profile(f, 1)["time_tracking"], profile(f, 1)["ai_enabled"]) == (False, True)
         assert profile(f, 3)["revision"] == 0, "Switching an already-off camera off is not a change"
         listed = {c["id"]: c["profile"]["time_tracking"] for c in f.client.json("GET", "/api/cameras")}
@@ -254,11 +320,14 @@ def bulk_time_actions_follow_the_profile_rules_for_every_camera():
 @test
 def bulk_request_is_bounded_and_strictly_validated():
     with fixture() as f:
-        for bad in (dict(camera_ids=[], action="AI_ON"), dict(camera_ids=[1, 1], action="AI_ON"),
-                    dict(camera_ids=[0], action="AI_ON"), dict(camera_ids=list(range(1, 202)), action="AI_ON"),
-                    dict(camera_ids=[1], action="DELETE"), dict(camera_ids=[1], action="ASSIGN_WORKPLACE"),
-                    dict(camera_ids=[1], action="AI_ON", workplace_id=1), dict(camera_ids=[1], action="AI_ON", extra=1),
-                    dict(camera_ids=[1], action="TIME_ON", workplace_id=1), dict(camera_ids=[1], action="TIME_OFF", extra=1)):
+        one = targets(f, [1])
+        for bad in (dict(**targets(f, []), action="AI_ON"), dict(**targets(f, [1, 1]), action="AI_ON"),
+                    dict(**targets(f, [0]), action="AI_ON"), dict(**targets(f, list(range(1, 202))), action="AI_ON"),
+                    dict(**one, action="DELETE"), dict(**one, action="ASSIGN_WORKPLACE"),
+                    dict(**one, action="AI_ON", workplace_id=1), dict(**one, action="AI_ON", extra=1),
+                    dict(**one, action="TIME_ON", workplace_id=1), dict(**one, action="TIME_OFF", extra=1),
+                    {**one, "action": "HIDE", "camera_incarnations": ["0" * 32, "1" * 32]},
+                    {**one, "action": "HIDE", "camera_incarnations": ["bad"]}):
             f.client.json("POST", "/api/cameras/bulk", bad, status=422)
 
 
@@ -288,7 +357,7 @@ def weekly_recording_is_atomic_and_bulk_toggles_24h_without_erasing_intervals():
         ):
             f.client.json("PUT", "/api/cameras/1/profile", {"expected_revision": 1, **change}, status=422)
             assert profile(f, 1) == saved
-        request = {"camera_ids": [1, 999, 2]}
+        request = targets(f, [1, 999, 2])
         result = f.client.json("POST", "/api/cameras/bulk", {**request, "action": "RECORD_ON"})
         assert [item["ok"] for item in result["results"]] == [True, False, True]
         assert profile(f, 1)["continuous_recording"] and profile(f, 2)["continuous_recording"]
@@ -352,7 +421,7 @@ def deleted_groups_cannot_be_targeted_after_restart_and_recreation():
         f.client.json("PUT", f"{path}/{old['id']}",
                       {"name": "Не та группа", "expected_revision": old["revision"]}, status=404)
         bulk = f.client.json("POST", "/api/cameras/bulk",
-                             {"camera_ids": [1, 2], "action": "SET_GROUP", "group_id": old["id"]})
+                             {**targets(f, [1, 2]), "action": "SET_GROUP", "group_id": old["id"]})
         assert [row["ok"] for row in bulk["results"]] == [False, False]
         assert new["id"] > old["id"] and new["id"] <= 2**53 - 1
         assert f.client.json("GET", path) == [new]
@@ -370,10 +439,10 @@ def group_ids_are_js_safe_and_bulk_isolates_an_out_of_sqlite_range_camera():
             f.client.json("DELETE", f"{path}/{group_id}", status=422)
             f.client.json("PUT", f"{path}/order", {"ids": [group_id]}, status=422)
             f.client.json("PUT", "/api/cameras/1/profile", {"expected_revision": 0, "group_id": group_id}, status=422)
-            f.client.json("POST", "/api/cameras/bulk", {"camera_ids": [1], "action": "SET_GROUP",
+            f.client.json("POST", "/api/cameras/bulk", {**targets(f, [1]), "action": "SET_GROUP",
                                                        "group_id": group_id}, status=422)
         result = f.client.json("POST", "/api/cameras/bulk",
-                               {"camera_ids": [1, outside_sqlite, 2], "action": "HIDE"})["results"]
+                               {**targets(f, [1, outside_sqlite, 2]), "action": "HIDE"})["results"]
         assert [r["camera_id"] for r in result] == [1, str(outside_sqlite), 2]
         assert [r["ok"] for r in result] == [True, False, True]
         assert profile(f, 1)["hidden"] and profile(f, 2)["hidden"]
@@ -412,7 +481,7 @@ def bulk_group_hide_show_continue_past_a_missing_camera():
     with fixture() as f:
         group_id = f.client.json("POST", "/api/camera-groups", {"name": "Двор"}, status=201)["id"]
         url = "/api/cameras/bulk"
-        candidates = {"camera_ids": [1, 999, 2]}
+        candidates = targets(f, [1, 999, 2])
         for changes in ({"action": "SET_GROUP"}, {"action": "SHOW", "group_id": None}):
             f.client.json("POST", url, {**candidates, **changes}, status=422)
         for changes, expected in (

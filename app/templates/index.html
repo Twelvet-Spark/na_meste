@@ -100,6 +100,10 @@
         <label class="field" id="camera-bulk-workplace-field" hidden>Рабочее место<select id="camera-bulk-workplace"><option value="">Выберите рабочее место</option></select></label>
         <button class="btn primary" id="camera-bulk-apply" type="submit" disabled>Применить</button>
       </form>
+      <div id="camera-workplace-load" class="camera-workplace-load" hidden>
+        <p id="camera-workplace-message" class="form-status" role="status"></p>
+        <button class="btn" id="camera-workplace-retry" type="button" hidden>Повторить загрузку рабочих мест</button>
+      </div>
       <p id="camera-bulk-result" class="form-status" role="status"></p>
       <ul id="camera-bulk-failures" class="camera-bulk-failures" hidden></ul>
       <button id="camera-result-dismiss" class="btn ghost" type="button" hidden>Закрыть результат</button>

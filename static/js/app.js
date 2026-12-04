@@ -14,7 +14,6 @@
   const groupMessage = $('camera-group-message'), groupStatus = $('camera-group-list-status');
   const selected = new Map(), previews = new Set(), displayed = new Map();
   const collapsed = { ai: new Set(), manage: new Set() };
-  const selection = ui.selection(roots.manage);
   const fpsFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
   const streamStatus = { ONLINE: ['Онлайн', 'online'], OFFLINE: ['Офлайн', 'offline'],
     CONNECTING: ['Подключение', 'connecting'], RECONNECTING: ['Переподключение', 'reconnecting'],
@@ -24,9 +23,10 @@
     PROCESSING: ['AI работает', 'ai'], DEGRADED: ['AI: снижена частота', 'connecting'], ERROR: ['Ошибка AI', 'error'] };
   const batchSize = 200, previewLimit = 4;
   let cameras = [], groups = [], mode, page = 0, pageSize = 0, pageCount = 0, renderKey;
+  let orderedCameras = [], selectionAnchor = null;
   let ready = false, loading = false, filterRevision = 0, groupRevision = 0, catalogRequest, searchDelay;
   let bulkBusy = false, selecting = false, groupBusy = false, groupSubmitting = false, editGroup = null;
-  let previewRequests = 0, groupsLoaded = false, workplacesLoaded = false;
+  let previewRequests = 0, groupsLoaded = false, workplacesLoaded = false, workplacesLoading = false;
   let groupsById = new Map(), liveVisited = false;
 
   const groupDialog = ui.dialog($('camera-group-dialog'), null, { isBusy: () => groupSubmitting });
@@ -236,6 +236,7 @@
     if (!ready) return;
     const grouped = mode !== 'live';
     const buckets = sortedGroups();
+    if (mode === 'manage') orderedCameras = [...buckets.values()].flat();
     pageSize = grouped ? (mode === 'manage' ? 50 : 24) : Number(layout.value);
     pageCount = Math.ceil(cameras.length / pageSize);
     page = Math.min(page, Math.max(0, pageCount - 1));
@@ -251,7 +252,8 @@
       }
       offset = next;
     }
-    const key = JSON.stringify([mode, pageSize, entries.map(e => [e.key, e.name, e.count, e.total, e.members.map(cam => cam.id)])]);
+    const key = JSON.stringify([mode, pageSize, entries.map(e => [e.key, e.name, e.count, e.total,
+      e.members.map(cam => [cam.id, cam.incarnation])])]);
     if (key !== renderKey) {
       for (const tile of previews) clearPreview(tile);
       previews.clear(); displayed.clear();
@@ -277,7 +279,11 @@
       }
       renderKey = key;
     }
-    for (const entry of entries) for (const cam of entry.members) displayed.get(cam.id).update(cam);
+    for (const entry of entries) for (const cam of entry.members) {
+      const item = displayed.get(cam.id);
+      item.camera = cam;
+      item.update(cam);
+    }
     roots.live.dataset.layout = layout.value;
     const count = cameras.length, online = cameras.reduce((n, cam) => n + (cam.enabled && cam.status === 'ONLINE'), 0);
     setText($('camera-count'), `Камер: ${count} · онлайн: ${online}`);
@@ -300,7 +306,7 @@
     const blocked = bulkBusy || selecting || !ready;
     for (const [id, item] of displayed) if (item.box) {
       item.box.checked = selected.has(id);
-      item.box.disabled = blocked;
+      item.box.disabled = blocked || !item.camera.incarnation;
     }
     $('camera-select-all').disabled = blocked || cameras.length === 0;
     for (const select of roots.manage.querySelectorAll('[data-select-group]')) select.disabled = blocked;
@@ -315,8 +321,11 @@
     bulkAction.disabled = blocked;
     $('camera-bulk-group-field').hidden = bulkAction.value !== 'SET_GROUP';
     $('camera-bulk-workplace-field').hidden = bulkAction.value !== 'ASSIGN_WORKPLACE';
+    $('camera-workplace-load').hidden = bulkAction.value !== 'ASSIGN_WORKPLACE' || workplacesLoaded;
     $('camera-bulk-group').disabled = blocked || !groupsLoaded;
     $('camera-bulk-workplace').disabled = blocked || !workplacesLoaded;
+    $('camera-workplace-retry').disabled = workplacesLoading;
+    $('camera-workplace-retry').hidden = workplacesLoading;
     $('camera-bulk-apply').disabled = blocked || !bulkAction.value
       || (bulkAction.value === 'SET_GROUP' && (!groupsLoaded || !$('camera-bulk-group').value))
       || (bulkAction.value === 'ASSIGN_WORKPLACE' && (!workplacesLoaded || !$('camera-bulk-workplace').value));
@@ -326,10 +335,10 @@
     $('camera-result-dismiss').hidden = true;
   }
   function clearSelection() {
-    selected.clear(); selection.clear(); renderSelection();
+    selected.clear(); selectionAnchor = null; renderSelection();
   }
   function selectCameras(items) {
-    for (const cam of items) selected.set(cam.id, cam.name);
+    for (const cam of items) if (cam.incarnation) selected.set(cam.id, { name: cam.name, incarnation: cam.incarnation });
     renderSelection();
   }
   async function selectGroup(id) {
@@ -352,34 +361,39 @@
     const payload = { action: bulkAction.value };
     if (payload.action === 'SET_GROUP') payload.group_id = Number($('camera-bulk-group').value) || null;
     if (payload.action === 'ASSIGN_WORKPLACE') payload.workplace_id = Number($('camera-bulk-workplace').value) || null;
-    const ids = [...selected.keys()];
-    const names = new Map(selected);
+    const targets = [...selected];
+    const count = targets.length;
     const revision = filterRevision;
     const opener = document.activeElement;
     resetResult();
     bulkBusy = true; renderSelection();
-    ui.message(result, `Применение к ${ids.length} камерам…`);
+    ui.message(result, `Применение к ${count} камерам…`);
     let applied = 0, unconfirmed = 0;
-    function addFailure(id, detail) {
-      failures.append(node('li', '', `${names.get(id) || `Камера №${id}`}: ${cameraErrorText(detail)}`));
+    function addFailure(name, detail) {
+      failures.append(node('li', '', `${name}: ${cameraErrorText(detail)}`));
     }
-    for (let i = 0; i < ids.length; i += batchSize) {
-      const camera_ids = ids.slice(i, i + batchSize);
+    for (let i = 0; i < count; i += batchSize) {
+      const batch = targets.slice(i, i + batchSize);
+      const camera_ids = batch.map(([id]) => id);
+      const camera_incarnations = batch.map(([, camera]) => camera.incarnation);
       try {
-        const response = await write('/api/cameras/bulk', 'POST', { ...payload, camera_ids });
-        for (const item of response.results) {
-          if (item.ok) {
-            applied++;
-            if (revision === filterRevision) selected.delete(item.camera_id);
-          } else addFailure(item.camera_id, item.detail);
-        }
+        const response = await write('/api/cameras/bulk', 'POST', { ...payload, camera_ids, camera_incarnations });
+        response.results.forEach((item, index) => {
+          const [id, camera] = batch[index];
+          if (item.ok) applied++;
+          else addFailure(camera.name, item.detail);
+          if (revision === filterRevision && (item.ok || ['CAMERA_NOT_FOUND', 'CAMERA_REPLACED'].includes(item.code))) {
+            selected.delete(id);
+            if (selectionAnchor?.id === id) selectionAnchor = null;
+          }
+        });
       } catch (error) {
-        unconfirmed += camera_ids.length;
-        for (const id of camera_ids) addFailure(id, `Результат не подтверждён. ${error.message}`);
+        unconfirmed += batch.length;
+        for (const [, camera] of batch) addFailure(camera.name, `Результат не подтверждён. ${error.message}`);
       }
     }
-    const denied = ids.length - applied - unconfirmed;
-    ui.message(result, `Успешно: ${applied} из ${ids.length}${denied ? ` · не выполнено: ${denied}` : ''}${unconfirmed ? ` · не подтверждено: ${unconfirmed}` : ''}`,
+    const denied = count - applied - unconfirmed;
+    ui.message(result, `Успешно: ${applied} из ${count}${denied ? ` · не выполнено: ${denied}` : ''}${unconfirmed ? ` · не подтверждено: ${unconfirmed}` : ''}`,
       denied || unconfirmed ? 'error' : '');
     failures.hidden = failures.childElementCount === 0;
     $('camera-result-dismiss').hidden = false;
@@ -524,12 +538,26 @@
     }
   });
   async function loadWorkplaces() {
+    if (workplacesLoading) return;
+    workplacesLoading = true;
+    const retry = $('camera-workplace-retry'), restoreFocus = document.activeElement === retry;
+    const message = $('camera-workplace-message');
+    ui.message(message, 'Загрузка рабочих мест…');
+    renderSelection();
     try {
       const places = await ui.api('/api/workplaces');
       options($('camera-bulk-workplace'), [['', 'Выберите рабочее место'], ['none', 'Без рабочего места'], ...places.filter(p => p.active).map(p => [p.id, p.name])]);
       workplacesLoaded = true;
+      ui.message(message, '');
+    } catch (error) {
+      ui.message(message, `Рабочие места не загружены. ${error.message}`, 'error');
+    } finally {
+      workplacesLoading = false;
       renderSelection();
-    } catch (error) { ui.toast(`Рабочие места не загружены. ${error.message}`, { tone: 'error' }); }
+      if (restoreFocus && document.activeElement === document.body && !bulk.hidden) {
+        (workplacesLoaded ? $('camera-bulk-workplace') : retry).focus({ preventScroll: true });
+      }
+    }
   }
 
   function previewEnabled(tile) {
@@ -564,7 +592,7 @@
   async function refreshPreview(tile, now) {
     const controller = new AbortController(), signal = controller.signal;
     tile.controller = controller; tile.lastRequest = now; previewRequests++;
-    let expired = false, nextUrl;
+    let expired = false, nextUrl, frameReady = false;
     const limit = setTimeout(() => { expired = true; controller.abort(); }, 2500);
     try {
       const size = mode === 'live' && layout.value === '1' ? 'preview' : 'thumbnail';
@@ -579,6 +607,7 @@
       if (tile.imageUrl) URL.revokeObjectURL(tile.imageUrl);
       tile.imageUrl = nextUrl; nextUrl = null;
       tile.image.hidden = false; tile.placeholder.hidden = true;
+      frameReady = true;
       if (tile.boxes && tile.camera.profile.ai_enabled) {
         tile.boxes.replaceChildren();
         clearTimeout(tile.boxesExpiry);
@@ -590,7 +619,7 @@
         }
       }
     } catch (_) {
-      if ((!signal.aborted || expired) && previewVisible(tile) && (nextUrl || tile.image.hidden || !tile.boxes)) {
+      if (!frameReady && (!signal.aborted || expired) && previewVisible(tile)) {
         releaseImage(tile); setText(tile.placeholder, 'Нет свежего видео');
       }
     } finally {
@@ -628,6 +657,7 @@
       const next = await ui.api(catalogUrl(), { signal: controller.signal });
       if (controller.signal.aborted) return;
       cameras = mode === 'live' && liveGroups.size > 1 ? next.filter(cam => liveGroups.has(groupKey(cam))) : next;
+      if (mode === 'manage' && !bulkBusy && selected.size) reconcileSelection();
       ready = true;
       ui.message($('camera-error'), ''); $('camera-retry').hidden = true;
       renderCatalog();
@@ -642,6 +672,15 @@
         catalogRequest = null; loading = false; $('camera-loading').hidden = true;
       }
     }
+  }
+  function reconcileSelection() {
+    const complete = !search.value.trim() && !groupFilter.value && visibility.value === 'all';
+    const seen = new Map(cameras.map(camera => [camera.id, camera.incarnation]));
+    for (const [id, camera] of selected) {
+      if (seen.has(id) ? seen.get(id) !== camera.incarnation : complete) selected.delete(id);
+    }
+    if (selectionAnchor && (seen.has(selectionAnchor.id)
+        ? seen.get(selectionAnchor.id) !== selectionAnchor.incarnation : complete)) selectionAnchor = null;
   }
   function filtersChanged(delay = 0) {
     filterRevision++; catalogRequest?.abort(); catalogRequest = null;
@@ -698,10 +737,8 @@
     if (mode === 'live') { liveGroups.clear(); updateLiveGroups(); }
     filtersChanged(); search.focus();
   });
-  $('camera-retry').addEventListener('click', () => {
-    loadCameras({ replace: true }); loadGroups();
-    if (!workplacesLoaded) loadWorkplaces();
-  });
+  $('camera-retry').addEventListener('click', () => { loadCameras({ replace: true }); loadGroups(); });
+  $('camera-workplace-retry').addEventListener('click', loadWorkplaces);
   $('camera-prev').addEventListener('click', () => goPage(-1));
   $('camera-next').addEventListener('click', () => goPage(1));
   function goPage(step) {
@@ -710,14 +747,25 @@
     root.tabIndex = -1; root.focus({ preventScroll: true });
     root.scrollIntoView({ block: 'start' });
   }
-  roots.manage.addEventListener('change', event => {
-    if (!event.target.matches('[data-select-item]') || bulkBusy || selecting) return;
-    for (const [id, item] of displayed) {
-      if (item.box.checked) {
-        if (!selected.has(id)) selected.set(id, item.el.querySelector('.cam-name').textContent);
-      } else selected.delete(id);
+  roots.manage.addEventListener('click', event => {
+    const box = event.target.closest('[data-select-item]');
+    if (!box || box.disabled || bulkBusy || selecting) return;
+    const camera = displayed.get(Number(box.value)).camera;
+    let range = [camera];
+    if (event.shiftKey && selectionAnchor) {
+      const start = orderedCameras.findIndex(cam => cam.id === selectionAnchor.id && cam.incarnation === selectionAnchor.incarnation);
+      const end = orderedCameras.indexOf(camera);
+      if (start !== -1 && end !== -1) {
+        range = orderedCameras.slice(Math.min(start, end), Math.max(start, end) + 1)
+          .filter(cam => !collapsed.manage.has(groupKey(cam)));
+      }
     }
-    renderSelection();
+    selectionAnchor = { id: camera.id, incarnation: camera.incarnation };
+    if (box.checked) selectCameras(range);
+    else {
+      for (const cam of range) selected.delete(cam.id);
+      renderSelection();
+    }
   });
   $('camera-select-all').addEventListener('click', () => selectCameras(cameras));
   $('camera-selection-clear').addEventListener('click', () => {

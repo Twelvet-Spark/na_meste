@@ -339,9 +339,12 @@ def api_get_camera(
 
 
 def _apply_camera_update(request: Request, db: Session, manager: ReaderManager, camera_id: int,
-                         payload: service.CameraUpdate):
+                         payload: service.CameraUpdate, *, expected_incarnation: str | None = None):
     camera = _camera_or_404(db, camera_id)
-    camera, changed = service.update_camera(db, camera, payload)
+    if expected_incarnation is None:
+        camera, changed = service.update_camera(db, camera, payload)
+    else:
+        camera, changed = service.update_camera(db, camera, payload, expected_incarnation=expected_incarnation)
     _setup(request).source_changed(camera)
     _publish_recording_source(request, camera)
     manager.sync(camera, changed)
@@ -391,6 +394,8 @@ class BulkCameraAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     camera_ids: list[StrictInt] = Field(min_length=1, max_length=200)
+    camera_incarnations: list[Annotated[str, Field(strict=True, min_length=32, max_length=32, pattern="^[0-9a-f]+$")]] = Field(
+        min_length=1, max_length=200)
     action: Literal["ENABLE", "DISABLE", "ASSIGN_WORKPLACE", "AI_ON", "AI_OFF", "TIME_ON", "TIME_OFF",
                     "RECORD_ON", "RECORD_OFF", "SET_GROUP", "HIDE", "SHOW"]
     workplace_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -400,6 +405,8 @@ class BulkCameraAction(BaseModel):
     def validate_action(self):
         if len(set(self.camera_ids)) != len(self.camera_ids) or any(item <= 0 for item in self.camera_ids):
             raise ValueError("camera_ids must be unique positive identifiers")
+        if len(self.camera_incarnations) != len(self.camera_ids):
+            raise ValueError("Each camera ID must have exactly one incarnation")
         if (self.action == "ASSIGN_WORKPLACE") != ("workplace_id" in self.model_fields_set):
             raise ValueError("workplace_id is required for, and only for, ASSIGN_WORKPLACE")
         if (self.action == "SET_GROUP") != ("group_id" in self.model_fields_set):
@@ -432,18 +439,22 @@ def api_bulk_cameras(
     else:
         update = service.CameraUpdate(enabled=payload.action == "ENABLE")
     results = []
-    for camera_id in payload.camera_ids:
+    for camera_id, incarnation in zip(payload.camera_ids, payload.camera_incarnations, strict=True):
         if camera_id >= 2**63:
             results.append({"camera_id": str(camera_id), "ok": False, "detail": "Некорректный номер камеры"})
             continue
         try:
             if payload.action in ("ENABLE", "DISABLE"):
-                _apply_camera_update(request, db, manager, camera_id, update)
+                _apply_camera_update(request, db, manager, camera_id, update, expected_incarnation=incarnation)
             else:
-                service.update_profile(db, camera_id, update, expected_revision=None)
+                service.update_profile(db, camera_id, update, expected_revision=None, expected_incarnation=incarnation)
             results.append({"camera_id": camera_id, "ok": True, "detail": None})
         except HTTPException as exc:
-            results.append({"camera_id": camera_id, "ok": False, "detail": str(exc.detail)})
+            failure = {"camera_id": camera_id, "ok": False, "detail": str(exc.detail)}
+            code = {404: "CAMERA_NOT_FOUND", 409: "CAMERA_REPLACED"}.get(exc.status_code)
+            if code:
+                failure["code"] = code
+            results.append(failure)
     return {"results": results}
 
 

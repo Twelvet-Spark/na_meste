@@ -10,7 +10,7 @@ from uuid import UUID
 from typing import Literal
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import column, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, field_validator, model_validator
 from sqlalchemy.orm import Session
@@ -250,14 +250,29 @@ def test_rtsp_connection(
 
 # -------------------------------------------------------------------- CRUD
 
+_camera_incarnations = table("operator_camera_incarnations", column("camera_id"), column("incarnation"))
+
+
+def _require_camera_incarnation(writer: Session, camera_id: int, expected: str | None) -> None:
+    if expected is None:
+        return
+    identity = writer.scalar(select(_camera_incarnations.c.incarnation).where(
+        _camera_incarnations.c.camera_id == camera_id))
+    if identity != expected:
+        raise HTTPException(409, "Состав камер изменился. Выберите камеру заново.")
+
+
 def get_camera(db: Session, camera_id: int) -> Optional[Camera]:
     return db.get(Camera, camera_id)
 
 
 def _profile_query(db: Session, *entities):
-    return db.query(*entities, CameraProfile, Workplace.name, Workplace.active, CameraGroup.name).select_from(
-        CameraProfile).outerjoin(Workplace, Workplace.id == CameraProfile.workplace_id).outerjoin(
-        CameraGroup, CameraGroup.id == CameraProfile.group_id)
+    identity = _camera_incarnations.c
+    return db.query(*entities, CameraProfile, Workplace.name, Workplace.active, CameraGroup.name,
+                    identity.incarnation).select_from(CameraProfile).outerjoin(
+        Workplace, Workplace.id == CameraProfile.workplace_id).outerjoin(
+        CameraGroup, CameraGroup.id == CameraProfile.group_id).outerjoin(
+        _camera_incarnations, identity.camera_id == CameraProfile.camera_id)
 
 
 def camera_catalog(db: Session, *, group_id: int | Literal["none"] | None, hidden: bool | None,
@@ -271,13 +286,13 @@ def camera_catalog(db: Session, *, group_id: int | Literal["none"] | None, hidde
         query = query.filter(CameraProfile.ai_enabled == ai)
     needle = q.strip().casefold() if q else ""
     cameras, profiles = [], {}
-    for camera, profile, workplace_name, workplace_active, group_name in query.order_by(Camera.channel, Camera.id):
+    for camera, profile, workplace_name, workplace_active, group_name, incarnation in query.order_by(Camera.channel, Camera.id):
         # SQLite LIKE/LOWER are ASCII-only. This catalog search is literal, not glob syntax.
         if needle and not (needle in camera.name.casefold() or needle in camera.nvr_host.casefold()
                            or needle in str(camera.channel)):
             continue
         cameras.append(camera)
-        profiles[camera.id] = _profile_view(profile, workplace_name, workplace_active, group_name)
+        profiles[camera.id] = _profile_view(profile, workplace_name, workplace_active, group_name, incarnation)
     _add_recording_intervals(db, profiles)
     return cameras, profiles
 
@@ -296,7 +311,7 @@ def _add_recording_intervals(db: Session, profiles: dict[int, dict]) -> None:
             {"weekday": weekday, "start_minute": start, "end_minute": end})
 
 
-def _profile_view(profile, workplace_name, workplace_active, group_name) -> dict:
+def _profile_view(profile, workplace_name, workplace_active, group_name, incarnation) -> dict:
     return {
         "profile": {"workplace_id": profile.workplace_id, "workplace_name": workplace_name,
                     "workplace_active": workplace_active,
@@ -305,12 +320,13 @@ def _profile_view(profile, workplace_name, workplace_active, group_name) -> dict
                     "time_tracking": profile.time_tracking, "revision": profile.revision,
                     "continuous_recording": profile.continuous_recording, "recording_intervals": []},
         "attendance": {"source_revision": profile.source_revision},
+        "incarnation": incarnation,
     }
 
 
 def profiles_by_camera(db: Session, ids) -> dict[int, dict]:
-    profiles = {profile.camera_id: _profile_view(profile, workplace_name, workplace_active, group_name)
-                for profile, workplace_name, workplace_active, group_name in
+    profiles = {profile.camera_id: _profile_view(profile, workplace_name, workplace_active, group_name, incarnation)
+                for profile, workplace_name, workplace_active, group_name, incarnation in
                 _profile_query(db).filter(CameraProfile.camera_id.in_(ids))}
     _add_recording_intervals(db, profiles)
     return profiles
@@ -320,7 +336,7 @@ def camera_out(db: Session, camera: Camera | CameraSource, profiles: dict | None
     data = CameraOut.model_validate(camera).model_dump(mode="json")
     if profiles is None:
         profiles = profiles_by_camera(db, [camera.id])
-    data.update(profiles.get(camera.id, {"profile": None, "attendance": None}))
+    data.update(profiles.get(camera.id, {"profile": None, "attendance": None, "incarnation": None}))
     return data
 
 
@@ -381,7 +397,7 @@ class CameraProfileInput(CameraProfileUpdate):
 
 
 def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
-                   expected_revision: int | None) -> None:
+                   expected_revision: int | None, expected_incarnation: str | None = None) -> None:
     """One compare-and-set transaction; bulk actions pass None because they are not stale-draft saves."""
     engine = db.get_bind().engine
     db.rollback()
@@ -391,6 +407,7 @@ def update_profile(db: Session, camera_id: int, data: CameraProfileUpdate, *,
         with immediate_session(engine, publish=True) as writer:
             if writer.get(Camera, camera_id) is None:
                 raise HTTPException(404, "Camera not found")
+            _require_camera_incarnation(writer, camera_id, expected_incarnation)
             row = writer.get(CameraProfile, camera_id)
             if row is None:
                 raise HTTPException(503, "Camera profile unavailable")
@@ -547,7 +564,7 @@ def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[Came
                 raise HTTPException(409, "Этот канал и поток уже добавлены")
             shared = data.model_dump(exclude={"request_id", "channels"})
             snapshots = [_create_camera(writer, CameraCreate(**shared, **item.model_dump())) for item in data.channels]
-            result = {"cameras": [camera_out(writer, source) for source in snapshots]}
+            result = _batch_result({"cameras": [camera_out(writer, source) for source in snapshots]})
             writer.add(OperatorRequest(id=str(data.request_id), operation="camera.batch",
                                        payload_sha256=digest, result=result))
         db.expire_all()
@@ -556,7 +573,8 @@ def create_camera_batch(db: Session, data: CameraBatch) -> tuple[dict, list[Came
         raise HTTPException(503, "Database unavailable; recorder was not created") from exc
 
 
-def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[CameraSource, set[str]]:
+def update_camera(db: Session, camera: Camera, data: CameraUpdate, *,
+                  expected_incarnation: str | None = None) -> tuple[CameraSource, set[str]]:
     """Capture the source/revision pair under the write lock, then commit it."""
     camera_id = camera.id
     engine = db.get_bind().engine
@@ -567,6 +585,7 @@ def update_camera(db: Session, camera: Camera, data: CameraUpdate) -> tuple[Came
             current = writer.get(Camera, camera_id)
             if current is None:
                 raise HTTPException(404, "Camera not found")
+            _require_camera_incarnation(writer, camera_id, expected_incarnation)
             profile = writer.get(CameraProfile, camera_id)
             if profile is None:
                 raise HTTPException(503, "Camera profile unavailable")

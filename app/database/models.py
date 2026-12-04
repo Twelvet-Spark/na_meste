@@ -204,6 +204,7 @@ class PresenceSegment(Base):
         CheckConstraint("face_seen IN (0, 1)", name="ck_presence_segment_face"),
         Index("ix_presence_segments_employee_start", "employee_id", "started_at"),
         Index("ix_presence_segments_start", "started_at"),
+        Index("ix_presence_segments_employee_last_seen", "employee_id", "last_seen_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

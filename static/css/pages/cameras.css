@@ -99,6 +99,7 @@
 .camera-bulk-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .camera-bulk-heading > .btn { margin-inline-start: auto; }
 .camera-bulk .filters, .camera-bulk p { margin: 0; }
+.camera-workplace-load { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .camera-bulk-failures { margin: 0; padding-inline-start: var(--space-5); color: var(--md-error); font-size: var(--text-small); overflow-wrap: anywhere; }
 #camera-result-dismiss { justify-self: start; }
 
