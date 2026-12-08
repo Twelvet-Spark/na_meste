@@ -42,6 +42,15 @@ SESSION_STATES = frozenset({"STARTING", "RECORDING", "RECONNECTING", "STOPPING",
 PLAYBACK_STATES = frozenset({"PREPARING", "READY", "ENDED", "FAILED", "CANCELLED", "EXPIRED"})
 MODEL_COMPONENTS = ("person", "face_detection", "face_recognition")
 MODEL_STATUSES = frozenset({"READY", "MODEL_MISSING", "MODEL_HASH_MISMATCH", "MODEL_CONTRACT_INVALID"})
+FACE_OUTCOMES = ("no_face", "face_rejected", "no_match_available", "below_threshold", "pending", "confirmed")
+# Overlapping detail codes only; anything else is dropped, never echoed.
+FACE_REASONS = frozenset({
+    "NO_FACE", "FACE_TOO_SMALL", "BLURRY_FACE", "LOW_FACE_DETECTION", "BAD_ALIGNMENT", "AMBIGUOUS_FACE",
+    "ASSOCIATION_UNCERTAIN", "BAD_EMBEDDING", "LOW_FACE_SCORE", "INSUFFICIENT_MARGIN", "WEAK_MATCH",
+    "EMPTY_GALLERY", "GALLERY_CHANGED", "FACE_MODEL_MISMATCH", "FACE_MODEL_UNAVAILABLE", "GALLERY_UNAVAILABLE",
+})
+FACE_STATISTIC_COUNTERS = ("frames", "unavailable_frames", "deferred", "attempts")
+MAX_FACE_WINDOW_SECONDS = 86400
 _URL = re.compile(r"\b(?:rtsp|rtsps|https?)://[^\s<>\"']+", re.IGNORECASE)
 _HEADERS = re.compile(r"\b(?:authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=][^\r\n]*", re.IGNORECASE)
 _CREDENTIAL = re.compile(r"\b(?:token|password|passwd|secret|telegram_bot_token)[\"']?\s*[:=][^\r\n]*", re.IGNORECASE)
@@ -104,6 +113,62 @@ def provider_summary(value):
 
 def model_identifier(value):
     return value if type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+
+def face_statistics(raw, *, eligible, camera_id, incarnation, source_revision, worker_available=True):
+    """Project one camera's attempt window.
+
+    ``NO_AI``, ``NO_MEASUREMENT`` and a measured zero are different answers and
+    never share a representation: only MEASURED carries attempt counts. A
+    window of another camera instance or source generation is discarded rather
+    than shown under the current camera. Counters are kept when every frame of
+    the window was unavailable, so that case differs from an empty window.
+    """
+    def silent(state, cause):
+        return {"state": state, "cause": cause, "window_start": None, "window_seconds": None,
+                "frames": None, "unavailable_frames": None, "deferred": None, "attempts": None,
+                "outcomes": None, "reasons": {}, "threshold": None}
+    if not eligible:
+        return silent("NO_AI", None)
+    if not worker_available:
+        return silent("NO_MEASUREMENT", "WORKER_UNAVAILABLE")
+    if type(raw) is not dict:
+        return silent("NO_MEASUREMENT", "NOT_REPORTED")
+    if type(raw.get("camera_id")) is not int or raw["camera_id"] != camera_id:
+        return silent("NO_MEASUREMENT", "INVALID_SNAPSHOT")
+    if (type(incarnation) is not str or raw.get("camera_incarnation") != incarnation
+            or type(source_revision) is not int or raw.get("source_revision") != source_revision):
+        return silent("NO_MEASUREMENT", "SOURCE_CHANGED")
+    counters = {key: number(raw.get(key), integer=True) for key in FACE_STATISTIC_COUNTERS}
+    source_outcomes = raw.get("outcomes")
+    outcomes = {key: number(source_outcomes.get(key), integer=True) if type(source_outcomes) is dict else None
+                for key in FACE_OUTCOMES}
+    start, seconds = timestamp(raw.get("window_start")), number(raw.get("window_seconds"))
+    if (raw.get("state") not in ("MEASURED", "NO_MEASUREMENT") or start is None or seconds is None
+            or seconds > MAX_FACE_WINDOW_SECONDS
+            or any(value is None for value in (*counters.values(), *outcomes.values()))
+            or sum(outcomes.values()) != counters["attempts"]
+            or counters["unavailable_frames"] > counters["frames"]
+            or (raw["state"] == "MEASURED") != (counters["frames"] > counters["unavailable_frames"])):
+        return silent("NO_MEASUREMENT", "INVALID_SNAPSHOT")
+    source_reasons = raw.get("reasons")
+    reasons = {}
+    if type(source_reasons) is dict:
+        for key, value in source_reasons.items():
+            value = number(value, integer=True)
+            if type(key) is str and key in FACE_REASONS and value is not None:
+                reasons[key] = value
+    threshold = number(raw.get("threshold"))
+    result = {"state": raw["state"], "cause": None, "window_start": start, "window_seconds": seconds,
+              **counters, "outcomes": outcomes, "reasons": dict(sorted(reasons.items())),
+              "threshold": threshold if threshold is not None and threshold <= 1 else None}
+    if raw["state"] == "MEASURED":
+        return result
+    if counters["frames"]:
+        return {**result, "attempts": None, "outcomes": None, "cause": "ALL_FRAMES_UNAVAILABLE"}
+    return {**silent("NO_MEASUREMENT", "EMPTY_WINDOW"), "window_start": start, "window_seconds": seconds,
+            "threshold": result["threshold"]}
+
 
 # Keep logging's standard metadata, not arbitrary request/header/body extras.
 # In particular, color_message and cached message are independent rendering paths.
@@ -307,18 +372,20 @@ class DiagnosticsService:
         from sqlalchemy.orm import Session
         from app.database.models import Camera, CameraProfile
         with Session(self.engine) as db:
-            cameras = db.query(Camera.id, Camera.enabled, CameraProfile.ai_enabled, CameraProfile.ai_fps).outerjoin(
+            cameras = db.query(Camera.id, Camera.enabled, CameraProfile.ai_enabled, CameraProfile.ai_fps,
+                               CameraProfile.source_revision).outerjoin(
                 CameraProfile, CameraProfile.camera_id == Camera.id).order_by(Camera.id).all()
         manager = getattr(self.state, "manager", None)
         worker = getattr(self.state, "ai_worker", None)
         available = worker is not None and worker.is_alive()
         inference = self._isolated(worker.inference_snapshot, {}) if available else {}
         face_unavailable = worker.face_inference_unavailable() if available else None
+        face_windows, incarnations = self._face_windows(worker if available else None), self._incarnations()
         result = []
         eligible = measured = processing = pending = 0
         target = actual = 0.
         oldest_pending = None
-        for camera_id, enabled, ai_enabled, ai_fps in cameras:
+        for camera_id, enabled, ai_enabled, ai_fps, source_revision in cameras:
             eligible_for_ai = bool(enabled and ai_enabled)
             if eligible_for_ai:
                 eligible += 1
@@ -364,6 +431,11 @@ class DiagnosticsService:
             except Exception:
                 row = {"id": camera_id, "enabled": bool(enabled), "status": "ERROR", "error": "DIAGNOSTICS_UNAVAILABLE"}
             row["ai_eligible"] = eligible_for_ai
+            row["face_statistics"] = face_statistics(
+                face_windows.get(camera_id) if face_windows else None,
+                eligible=eligible_for_ai and bool(self.active.ai_enabled), camera_id=camera_id,
+                incarnation=incarnations.get(camera_id), source_revision=source_revision,
+                worker_available=face_windows is not None)
             result.append(row)
         return result, {
             "worker_available": available, "eligible_cameras": eligible, "target_fps": round(target, 3),
@@ -373,6 +445,29 @@ class DiagnosticsService:
             "pending_cameras": pending if measured else None, "oldest_pending_seconds": oldest_pending,
             "face_inference_unavailable": face_unavailable if type(face_unavailable) is bool else None,
         }
+
+    @staticmethod
+    def _face_windows(worker):
+        """One thread-safe read of the worker's attempt windows; None when it cannot report."""
+        read = getattr(worker, "face_statistics_snapshot", None)
+        if read is None:
+            return None
+        try:
+            snapshot = read()
+        except Exception:
+            return None
+        return snapshot if type(snapshot) is dict else None
+
+    def _incarnations(self):
+        from sqlalchemy import column, select, table
+        from sqlalchemy.orm import Session
+        identity = table("operator_camera_incarnations", column("camera_id"), column("incarnation"))
+        try:
+            with Session(self.engine) as db:
+                return {camera_id: value for camera_id, value in db.execute(
+                    select(identity.c.camera_id, identity.c.incarnation))}
+        except Exception:
+            return {}
 
     def _telegram(self):
         from app.operator_settings import valid_telegram_chat

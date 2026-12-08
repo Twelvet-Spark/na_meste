@@ -38,6 +38,45 @@
 .diagnostic-rows h3 { margin: 0; font-size: 1rem; }
 .diagnostic-rows p { margin: 0; overflow-wrap: anywhere; }
 
+/* Recognition attempts per camera: compact rows, outcomes share one denominator. */
+.face-stats { margin-block-end: var(--space-4); }
+.face-stat-summary { list-style: none; display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) 0 var(--space-3); padding: 0; }
+.face-stat-summary .status { white-space: normal; }
+.face-stat-scroll { max-height: 30rem; overflow: auto; overscroll-behavior: contain; border-block: 1px solid var(--md-outline-variant); }
+.face-stats details:not(.face-stat-reasons) { margin-block-start: var(--space-3); }
+.face-stat-list { list-style: none; margin: 0; padding: 0; font-variant-numeric: tabular-nums; }
+.face-stat { padding: var(--space-3) var(--space-2); border-bottom: 1px solid var(--md-outline-variant); overflow-wrap: anywhere; }
+.face-stat:last-child { border-bottom: 0; }
+.face-stat > * { margin-block: 0; }
+.face-stat > * + * { margin-block-start: var(--space-2); }
+.face-stat-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.face-stat-head a { font-weight: 600; }
+.face-stat-head .status { white-space: normal; }
+.face-stat-issue { font-weight: 600; }
+.face-stat[data-state="NO_AI"] { color: var(--md-on-surface-variant); }
+.face-stat-bar { display: flex; height: .5rem; overflow: hidden; border-radius: var(--radius-control); background: var(--md-surface-container-high); }
+.face-stat-bar > span { min-width: 2px; }
+.face-bar-no_face { background: var(--st-offline-fg); }
+.face-bar-face_rejected { background: var(--st-error-fg); }
+.face-bar-no_match_available { background: var(--st-reconnecting-fg); }
+.face-bar-below_threshold { background: var(--st-connecting-fg); }
+.face-bar-pending { background: var(--md-outline); }
+.face-bar-confirmed { background: var(--st-online-fg); }
+.face-stat-outcomes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr)); gap: var(--space-2); margin: 0; }
+.face-stat-outcomes > div { padding: var(--space-1) var(--space-2); border-radius: var(--radius-control); background: var(--md-surface-container-low); border-inline-start: 3px solid var(--md-outline-variant); }
+.face-stat-outcomes dt { font-size: var(--text-small); color: var(--md-on-surface-variant); }
+.face-stat-outcomes dd { margin: 0; font-size: 1.125rem; font-weight: 600; }
+.face-stat-outcomes .face-stat-total { border-inline-start-color: var(--md-primary); }
+.face-outcome-no_face { border-inline-start-color: var(--st-offline-fg); }
+.face-outcome-face_rejected { border-inline-start-color: var(--st-error-fg); }
+.face-outcome-no_match_available { border-inline-start-color: var(--st-reconnecting-fg); }
+.face-outcome-below_threshold { border-inline-start-color: var(--st-connecting-fg); }
+.face-outcome-pending { border-inline-start-color: var(--md-outline); }
+.face-outcome-confirmed { border-inline-start-color: var(--st-online-fg); }
+.face-stat-reasons summary { min-height: auto; padding-block: var(--space-1); font-size: var(--text-small); }
+.face-stat-reasons ul { margin: var(--space-1) 0 0; padding-inline-start: var(--space-5); }
+.face-stat-reasons p { margin-block: var(--space-1) 0; }
+
 @media (max-width: 960px) {
   .diagnostics-systems { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }

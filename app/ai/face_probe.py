@@ -4,7 +4,10 @@ import argparse
 import json
 import os
 import sys
+import threading
+from collections import deque
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep, time
@@ -16,6 +19,8 @@ if TYPE_CHECKING:
 
 DIRECTORY = Path(__file__).resolve().parents[2] / 'data' / 'face-probe'
 WINDOW_SECONDS = 60
+BUCKET_SECONDS = 60
+BUCKET_COUNT = 15
 REQUEST_SECONDS = 5
 MAX_MESSAGE_BYTES = 8192
 OUTCOMES = (
@@ -24,14 +29,77 @@ OUTCOMES = (
 UNAVAILABLE = frozenset({'FACE_MODEL_UNAVAILABLE', 'GALLERY_UNAVAILABLE', 'FACE_MODEL_MISMATCH'})
 
 
-class ProbeWindow:
+def is_scored(evidence) -> bool:
+    return (evidence.candidate_employee_id is not None
+            or evidence.runner_up_employee_id is not None or evidence.score != 0.)
+
+
+def classify(evidence) -> str:
+    """The one rule that turns a fresh face attempt into exactly one outcome."""
+    reasons = evidence.reason_codes
+    if 'NO_FACE' in reasons:
+        return 'no_face'
+    if 'LOW_FACE_SCORE' in reasons:
+        if evidence.candidate_employee_id is not None:
+            return 'below_threshold'
+        return 'face_rejected' if is_scored(evidence) else 'no_match_available'
+    if reasons:
+        return 'face_rejected'
+    return 'pending' if evidence.confirmed_employee_id is None else 'confirmed'
+
+
+class AttemptCounters:
+    """Counters of one set of frames; the CLI window and every statistics bucket share this core."""
+    __slots__ = ('frames', 'unavailable_frames', 'deferred', 'reasons', 'outcomes')
+
     def __init__(self):
         self.frames = 0
         self.unavailable_frames = 0
         self.deferred = 0
         self.reasons: dict[str, int] = {}
-        self.threshold: float | None = None
         self.outcomes = dict.fromkeys(OUTCOMES, 0)
+
+    @property
+    def attempts(self) -> int:
+        return sum(self.outcomes.values())
+
+    def skipped(self) -> None:
+        """A frame whose batch produced no outcome: counted, never as a measured zero."""
+        self.frames += 1
+        self.unavailable_frames += 1
+
+    def observe(self, outcome: 'FrameOutcome', sample=None) -> None:
+        """O(observed tracks), no allocation: only existing keys are incremented."""
+        self.frames += 1
+        self.deferred += outcome.face_deferred
+        unavailable = outcome.face_unavailable
+        reasons = self.reasons
+        for detection in outcome.observed_tracks:
+            for reason in detection.identity_reason_codes:
+                if reason in UNAVAILABLE:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                    unavailable = True
+        if unavailable:
+            self.unavailable_frames += 1
+            return
+        outcomes = self.outcomes
+        for detection in outcome.observed_tracks:
+            evidence = detection.fresh_face_evidence
+            if evidence is None:
+                continue
+            for reason in evidence.reason_codes:
+                reasons[reason] = reasons.get(reason, 0) + 1
+            if sample is not None:
+                sample(evidence)
+            outcomes[classify(evidence)] += 1
+
+
+class ProbeWindow(AttemptCounters):
+    """One CLI minute: the shared counters plus the size/score ranges the report prints."""
+
+    def __init__(self):
+        super().__init__()
+        self.threshold: float | None = None
         self.metrics: dict[str, tuple[float, float]] = {}
 
     def _sample(self, key: str, value: float) -> None:
@@ -40,57 +108,134 @@ class ProbeWindow:
             min(bounds[0], value), max(bounds[1], value),
         )
 
+    def _measure(self, evidence) -> None:
+        if evidence.face_bbox is not None:
+            x1, y1, x2, y2 = evidence.face_bbox
+            self._sample('width', x2 - x1)
+            self._sample('height', y2 - y1)
+            self._sample('det_score', evidence.quality.det_score)
+        if is_scored(evidence):
+            self._sample('similarity', evidence.score)
+
     def observe(self, outcome: 'FrameOutcome', threshold: float) -> None:
         self.threshold = threshold
-        self.frames += 1
-        self.deferred += outcome.face_deferred
-        unavailable = outcome.face_unavailable
-        for detection in outcome.observed_tracks:
-            for reason in detection.identity_reason_codes:
-                if reason in UNAVAILABLE:
-                    self.reasons[reason] = self.reasons.get(reason, 0) + 1
-                    unavailable = True
-        if unavailable:
-            self.unavailable_frames += 1
-            return
-        for detection in outcome.observed_tracks:
-            evidence = detection.fresh_face_evidence
-            if evidence is None:
-                continue
-            reasons = evidence.reason_codes
-            for reason in reasons:
-                self.reasons[reason] = self.reasons.get(reason, 0) + 1
-            if evidence.face_bbox is not None:
-                x1, y1, x2, y2 = evidence.face_bbox
-                self._sample('width', x2 - x1)
-                self._sample('height', y2 - y1)
-                self._sample('det_score', evidence.quality.det_score)
-            scored = (evidence.candidate_employee_id is not None
-                      or evidence.runner_up_employee_id is not None or evidence.score != 0.)
-            if scored:
-                self._sample('similarity', evidence.score)
-            if 'NO_FACE' in reasons:
-                key = 'no_face'
-            elif 'LOW_FACE_SCORE' in reasons:
-                if evidence.candidate_employee_id is not None:
-                    key = 'below_threshold'
-                else:
-                    key = 'face_rejected' if scored else 'no_match_available'
-            elif reasons:
-                key = 'face_rejected'
-            elif evidence.confirmed_employee_id is None:
-                key = 'pending'
-            else:
-                key = 'confirmed'
-            self.outcomes[key] += 1
+        super().observe(outcome, self._measure)
 
     def report(self) -> dict:
         return {
-            'frames': self.frames, 'attempts': sum(self.outcomes.values()),
+            'frames': self.frames, 'attempts': self.attempts,
             'unavailable_frames': self.unavailable_frames, 'deferred': self.deferred,
             'reasons': self.reasons,
             'threshold': self.threshold, 'outcomes': self.outcomes, 'metrics': self.metrics,
         }
+
+
+class _Bucket(AttemptCounters):
+    __slots__ = ('index',)
+
+    def __init__(self, index: int):
+        super().__init__()
+        self.index = index
+
+
+class _Window:
+    __slots__ = ('identity', 'signature', 'threshold', 'opened_mono', 'opened_utc', 'buckets')
+
+    def __init__(self, identity, signature, threshold, opened_mono, opened_utc):
+        self.identity, self.signature, self.threshold = identity, signature, threshold
+        self.opened_mono, self.opened_utc = opened_mono, opened_utc
+        self.buckets: deque[_Bucket] = deque()
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class FaceStatistics:
+    """Always-on recent attempt counters per AI camera: the last 15 one-minute buckets, in memory only.
+
+    Written by the AIWorker thread, read from any thread. It holds counts only: no images, names,
+    vectors or database writes. A window belongs to one camera instance and one model/policy; if
+    either changes, a new window with a new start mark replaces it and no old number survives.
+    """
+
+    def __init__(self, utcnow=_utc_now):
+        self._utcnow = utcnow
+        self._lock = threading.Lock()
+        self._windows: dict[int, _Window] = {}
+
+    def update(self, cameras: dict, signature, threshold: float | None, now: float) -> None:
+        """`cameras` maps every AI-running camera id to its identity; others lose their window."""
+        with self._lock:
+            windows = self._windows
+            for camera_id, identity in cameras.items():
+                window = windows.get(camera_id)
+                if window is None or window.identity != identity or window.signature != signature:
+                    windows[camera_id] = _Window(identity, signature, threshold, now, self._utcnow())
+            if len(windows) != len(cameras):
+                for camera_id in [key for key in windows if key not in cameras]:
+                    del windows[camera_id]
+
+    def _bucket(self, camera_id: int, identity, now: float) -> _Bucket | None:
+        window = self._windows.get(camera_id)
+        if window is None or window.identity != identity:
+            return None
+        index = int(now // BUCKET_SECONDS)
+        buckets = window.buckets
+        if buckets and buckets[-1].index == index:
+            return buckets[-1]
+        bucket = _Bucket(index)
+        buckets.append(bucket)
+        while buckets[0].index <= index - BUCKET_COUNT:
+            buckets.popleft()
+        return bucket
+
+    def observe(self, camera_id: int, identity, outcome: 'FrameOutcome', now: float) -> None:
+        with self._lock:
+            bucket = self._bucket(camera_id, identity, now)
+            if bucket is not None:
+                bucket.observe(outcome)
+
+    def skipped(self, camera_id: int, identity, now: float) -> None:
+        with self._lock:
+            bucket = self._bucket(camera_id, identity, now)
+            if bucket is not None:
+                bucket.skipped()
+
+    def snapshot(self, now: float) -> dict[int, dict]:
+        """Plain-dict totals of the buckets still inside 15 minutes; expiry needs no new frames."""
+        newest = int(now // BUCKET_SECONDS)
+        oldest_start = (newest - BUCKET_COUNT + 1) * BUCKET_SECONDS
+        result = {}
+        with self._lock:
+            for camera_id, window in self._windows.items():
+                total = AttemptCounters()
+                for bucket in window.buckets:
+                    if bucket.index <= newest - BUCKET_COUNT:
+                        continue
+                    total.frames += bucket.frames
+                    total.unavailable_frames += bucket.unavailable_frames
+                    total.deferred += bucket.deferred
+                    for key, value in bucket.outcomes.items():
+                        total.outcomes[key] += value
+                    for key, value in bucket.reasons.items():
+                        total.reasons[key] = total.reasons.get(key, 0) + value
+                start = max(window.opened_mono, oldest_start)
+                started = window.opened_utc + timedelta(seconds=start - window.opened_mono)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                incarnation, source_revision = window.identity
+                result[camera_id] = {
+                    'camera_id': camera_id, 'camera_incarnation': incarnation,
+                    'source_revision': source_revision,
+                    'window_start': started.astimezone(timezone.utc).isoformat(timespec='seconds'),
+                    'window_seconds': round(max(0., now - start), 1), 'threshold': window.threshold,
+                    'frames': total.frames, 'unavailable_frames': total.unavailable_frames,
+                    'deferred': total.deferred, 'attempts': total.attempts,
+                    'outcomes': total.outcomes, 'reasons': total.reasons,
+                    'state': 'MEASURED' if total.frames > total.unavailable_frames else 'NO_MEASUREMENT',
+                }
+        return result
 
 
 def _read_json(path: Path) -> dict:

@@ -40,6 +40,21 @@
       <dl id="debug-ai-load" class="diagnostic-facts"></dl>
     </section>
   </div>
+  <section class="panel face-stats" aria-labelledby="debug-faces-heading">
+    <div class="panel-head"><h2 id="debug-faces-heading">Попытки распознавания лиц</h2><a href="/face-labels">Разметка лиц</a></div>
+    <p class="muted small">Считаются все свежие попытки на камерах с AI за последние 15 минут, а не сохранённые лица. Попытка — это не человек: один и тот же человек даёт много попыток, а подтверждённые попытки не равны числу людей.</p>
+    <p id="debug-faces-message" class="form-status" role="status">Загрузка…</p>
+    <ul id="debug-faces-summary" class="face-stat-summary" aria-label="Сводка по камерам" hidden></ul>
+    <div id="debug-faces-problems" class="face-stat-scroll" tabindex="0" role="region" aria-label="Камеры, где теряются попытки" hidden>
+      <ul id="debug-faces-problem-list" class="face-stat-list"></ul>
+    </div>
+    <details id="debug-faces-other" hidden>
+      <summary id="debug-faces-other-count">Остальные камеры</summary>
+      <div class="face-stat-scroll" tabindex="0" role="region" aria-label="Остальные камеры">
+        <ul id="debug-faces-other-list" class="face-stat-list"></ul>
+      </div>
+    </details>
+  </section>
   <section class="panel" aria-labelledby="debug-events-heading">
     <h2 id="debug-events-heading">Последние события</h2>
     <p id="debug-events-status" class="form-status" role="status">Загрузка…</p>
@@ -72,4 +87,4 @@
   </details>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/debug.js"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/debug.js"></script>{% endblock %}

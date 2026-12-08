@@ -1534,6 +1534,122 @@ def test_uvicorn_import_startup_preserves_sanitized_logging_after_real_config_lo
     startup_logging_output("import")
 
 
+def _face_window(incarnation, revision, **changes):
+    raw = {"camera_id": 1, "camera_incarnation": incarnation, "source_revision": revision,
+           "window_start": "2026-12-08T10:00:00+00:00", "window_seconds": 120.5, "frames": 40,
+           "unavailable_frames": 2, "deferred": 3, "attempts": 12, "threshold": 0.6,
+           "outcomes": {"no_face": 1, "face_rejected": 2, "no_match_available": 3, "below_threshold": 4,
+                        "pending": 0, "confirmed": 2},
+           "reasons": {"FACE_TOO_SMALL": 2, "BLURRY_FACE": 2, "LOW_FACE_SCORE": 4}, "state": "MEASURED"}
+    raw.update(changes)
+    return raw
+
+
+@test
+def test_face_statistics_projection_keeps_states_apart_and_never_sums_overlapping_reasons():
+    module = feature("app.services.diagnostics_service")
+    ident = "a" * 32
+    project = lambda raw, **kw: module.face_statistics(
+        raw, **{"eligible": True, "camera_id": 1, "incarnation": ident, "source_revision": 4, **kw})
+    measured = project(_face_window(ident, 4))
+    assert measured["state"] == "MEASURED" and measured["attempts"] == 12 and measured["frames"] == 40
+    assert sum(measured["outcomes"].values()) == measured["attempts"] and len(measured["outcomes"]) == 6
+    assert measured["reasons"] == {"BLURRY_FACE": 2, "FACE_TOO_SMALL": 2, "LOW_FACE_SCORE": 4}
+    assert "people" not in measured and "persons" not in measured
+    # A measured zero keeps its counters; absence of a window never does.
+    zero = project(_face_window(ident, 4, attempts=0, reasons={}, outcomes=dict.fromkeys(measured["outcomes"], 0)))
+    assert zero["state"] == "MEASURED" and zero["attempts"] == 0 and zero["frames"] == 40
+    empty = project(_face_window(ident, 4, frames=0, unavailable_frames=0, attempts=0, deferred=0, reasons={},
+                                 outcomes=dict.fromkeys(measured["outcomes"], 0), state="NO_MEASUREMENT"))
+    assert (empty["state"], empty["cause"], empty["attempts"], empty["frames"]) == ("NO_MEASUREMENT", "EMPTY_WINDOW", None, None)
+    blocked = project(_face_window(ident, 4, frames=5, unavailable_frames=5, attempts=0, deferred=0,
+                                   outcomes=dict.fromkeys(measured["outcomes"], 0), state="NO_MEASUREMENT",
+                                   reasons={"GALLERY_UNAVAILABLE": 5}))
+    assert (blocked["state"], blocked["cause"], blocked["attempts"], blocked["frames"]) == (
+        "NO_MEASUREMENT", "ALL_FRAMES_UNAVAILABLE", None, 5)
+    assert blocked["reasons"] == {"GALLERY_UNAVAILABLE": 5}
+    assert project(None)["cause"] == "NOT_REPORTED" and project(None, worker_available=False)["cause"] == "WORKER_UNAVAILABLE"
+    off = project(_face_window(ident, 4), eligible=False)
+    assert off["state"] == "NO_AI" and off["attempts"] is None and off["outcomes"] is None
+    # Another camera instance or source generation never inherits the old numbers.
+    assert project(_face_window("b" * 32, 4))["cause"] == "SOURCE_CHANGED"
+    assert project(_face_window(ident, 3))["cause"] == "SOURCE_CHANGED"
+    assert project(_face_window(ident, 4, camera_id=2))["cause"] == "INVALID_SNAPSHOT"
+    # Incoherent snapshots are hidden, not repaired or displayed.
+    broken = (_face_window(ident, 4, attempts=13), _face_window(ident, 4, frames=-1), _face_window(ident, 4, deferred=True),
+              _face_window(ident, 4, window_seconds=float("nan")), _face_window(ident, 4, window_start="x"),
+              _face_window(ident, 4, unavailable_frames=41), _face_window(ident, 4, state="NO_AI"),
+              _face_window(ident, 4, outcomes={"confirmed": 12}), _face_window(ident, 4, state="NO_MEASUREMENT"))
+    for raw in broken:
+        hidden = project(raw)
+        assert hidden["state"] == "NO_MEASUREMENT" and hidden["cause"] == "INVALID_SNAPSHOT" and hidden["attempts"] is None, raw
+    # Free text, unknown reason keys and extra fields are dropped; no name or vector leaves.
+    noisy = project(_face_window(ident, 4, reasons={"FACE_TOO_SMALL": 1, URL: 5, "Иван Иванов": 2, "NO_FACE": -1},
+                                 name="Иван Иванов", embedding=[0.1], image=TOKEN))
+    assert noisy["reasons"] == {"FACE_TOO_SMALL": 1}
+    assert not {"name", "embedding", "image", "camera_incarnation"} & noisy.keys()
+    no_secrets(noisy)
+
+
+@test
+def test_diagnostics_projects_face_statistics_per_camera_without_old_numbers_after_replacement():
+    from app.database.models import CameraProfile
+    from sqlalchemy import text
+    with diagnostics() as f:
+        state = f.app.state
+        f.active.ai_enabled = True
+        with Session(f.engine) as db:
+            db.get(Camera, 1).enabled = True
+            db.add(Camera(id=2, name="Без AI", nvr_host="127.0.0.1", username=USERNAME, password=PASSWORD,
+                          channel=2, enabled=True))
+            db.flush()
+            db.add_all([CameraProfile(camera_id=1, ai_enabled=True, ai_fps=4, time_tracking=False, hidden=True),
+                        CameraProfile(camera_id=2, ai_enabled=False, ai_fps=None, time_tracking=False, hidden=True)])
+            db.commit()
+            ident = db.execute(text("SELECT incarnation FROM operator_camera_incarnations WHERE camera_id=1")).scalar_one()
+            revision = db.get(CameraProfile, 1).source_revision
+        reported = {1: _face_window(ident, revision), 2: _face_window("c" * 32, 1, camera_id=2)}
+        state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: {},
+                                          face_inference_unavailable=lambda: None,
+                                          face_statistics_snapshot=lambda: reported)
+        cameras = {row["id"]: row for row in f.client.json("GET", "/api/debug/status")["cameras"]}
+        assert cameras[1]["face_statistics"]["state"] == "MEASURED" and cameras[1]["face_statistics"]["attempts"] == 12
+        assert cameras[2]["face_statistics"]["state"] == "NO_AI" and cameras[2]["face_statistics"]["outcomes"] is None
+        # Only collection-independent state: no collection service is configured at all.
+        assert getattr(state, "face_collection", None) is None
+        # Camera replaced under the same ID: the old window must not appear under the new camera.
+        with Session(f.engine) as db:
+            db.execute(text("UPDATE operator_camera_incarnations SET incarnation=:v WHERE camera_id=1"), {"v": "d" * 32})
+            db.commit()
+        replaced = f.client.json("GET", "/api/debug/export")["status"]["cameras"][0]["face_statistics"]
+        assert (replaced["state"], replaced["cause"], replaced["attempts"]) == ("NO_MEASUREMENT", "SOURCE_CHANGED", None)
+        # A worker that cannot report, or raises, never takes the camera table down.
+        state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: {},
+                                          face_inference_unavailable=lambda: None)
+        assert f.client.json("GET", "/api/debug/status")["cameras"][0]["face_statistics"]["cause"] == "WORKER_UNAVAILABLE"
+        def broken():
+            raise RuntimeError(URL)
+        state.ai_worker.face_statistics_snapshot = broken
+        view = f.client.json("GET", "/api/debug/status")
+        assert view["cameras"][0]["face_statistics"]["cause"] == "WORKER_UNAVAILABLE"
+        no_secrets(view)
+
+
+@test
+def test_face_statistics_are_no_ai_for_every_camera_while_ai_is_disabled_in_settings():
+    from app.database.models import CameraProfile
+    with diagnostics() as f:
+        f.active.ai_enabled = False
+        with Session(f.engine) as db:
+            db.get(Camera, 1).enabled = True
+            db.add(CameraProfile(camera_id=1, ai_enabled=True, ai_fps=4, time_tracking=False, hidden=True))
+            db.commit()
+        f.app.state.ai_worker = SimpleNamespace(is_alive=lambda: True, inference_snapshot=lambda: {},
+                                                face_inference_unavailable=lambda: None,
+                                                face_statistics_snapshot=lambda: {1: _face_window("a" * 32, 1)})
+        assert f.client.json("GET", "/api/debug/status")["cameras"][0]["face_statistics"]["state"] == "NO_AI"
+
+
 if __name__ == "__main__":
     failures = 0
     for case in TESTS:

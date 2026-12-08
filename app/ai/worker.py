@@ -19,7 +19,7 @@ import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.ai.face_detector import FaceEngine
-from app.ai.face_probe import DIRECTORY as FACE_PROBE_DIRECTORY, FaceProbe
+from app.ai.face_probe import DIRECTORY as FACE_PROBE_DIRECTORY, FaceProbe, FaceStatistics
 from app.ai.face_recognition import EmbeddingStore
 from app.ai.model_bundle import ModelBundle
 from app.ai.providers import provider_label, resolve_providers, setup_cuda_dlls
@@ -205,6 +205,7 @@ class AIWorker(threading.Thread):
         self.metrics = InferenceMetrics()
         self._face_observation: tuple[float, bool] | None = None
         self._face_probe: FaceProbe | None = None
+        self._face_statistics = FaceStatistics()
         self.model_ids = {}
         self._runnable_ids = set()
 
@@ -281,6 +282,15 @@ class AIWorker(threading.Thread):
             metric["providers"] = loaded_providers(
                 detector=self.service.detector, live=self.service.faces)
         return result
+
+    def face_statistics_snapshot(self) -> dict[int, dict]:
+        """Thread-safe plain-dict attempt totals for the last 15 minutes of every AI camera."""
+        return self._face_statistics.snapshot(time.monotonic())
+
+    @staticmethod
+    def _face_identity(reader, config):
+        # A camera instance and its source generation: a replacement never inherits old counters.
+        return getattr(reader, "source_incarnation", None), config.source_revision
 
     def face_inference_unavailable(self) -> bool | None:
         """Recent result for the shared live face models; no fresh batch means unknown."""
@@ -388,11 +398,11 @@ class AIWorker(threading.Thread):
         except Exception:
             logger.exception("Inference batch unavailable")
             completed = time.monotonic()
-            for camera_id, packet, config, _reader, _epoch, _token in submissions:
+            for camera_id, packet, config, reader, _epoch, _token in submissions:
                 window = self._face_probe.window_for(camera_id) if self._face_probe is not None else None
                 if window is not None:
-                    window.frames += 1
-                    window.unavailable_frames += 1
+                    window.skipped()
+                self._face_statistics.skipped(camera_id, self._face_identity(reader, config), completed)
                 self._reset_camera(camera_id, "AI_UNAVAILABLE")
                 self._retry_after[camera_id] = completed + 1.
                 fps = self._fps(config)
@@ -451,6 +461,8 @@ class AIWorker(threading.Thread):
                     window = self._face_probe.window_for(camera_id)
                     if window is not None:
                         window.observe(outcome, self.service.min_confidence)
+                self._face_statistics.observe(
+                    camera_id, self._face_identity(reader, config), outcome, finished)
                 if token is not None and outcome.collection_candidates:
                     self._offer_collection(collection, token, camera_id, reader, packet, epoch, outcome)
 
@@ -646,6 +658,12 @@ class AIWorker(threading.Thread):
         camera_ids = self._camera_ids(reader_ids, configurations)
         included = {key for key in camera_ids if configurations[key].enabled}
         self.scheduler.retain(included, now)
+        faces = self.service.faces
+        self._face_statistics.update(
+            {key: self._face_identity(self.manager.get(key), configurations[key]) for key in included},
+            (getattr(faces, "model_id", None), getattr(faces, "alignment_id", None),
+             self.service.collection_policy),
+            self.service.min_confidence, now)
         for camera_id in set(self._configurations) - included:
             self._reset_camera(camera_id, "CAMERA_DISABLED")
             self.metrics.drop(camera_id)

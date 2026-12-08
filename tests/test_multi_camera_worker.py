@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.ai.face_probe import FaceProbe
+from app.ai.face_probe import FaceProbe, FaceStatistics
 from app.ai.face_quality import FaceQuality
 from app.ai.recognition_service import FaceEvidence
 from app.ai.scheduler import DeadlineScheduler
@@ -429,6 +429,177 @@ def test_track_identity_ends_with_an_expired_track_and_with_a_camera_reset():
         step(worker, manager, observations, clock, .25, stream="source-b")
         assert not any(item.employee_id for item in worker._identities.values())
         assert len(worker.presence.observed) == reported, "A new stream starts unidentified"
+
+
+def statistics_worker(engine, clock):
+    worker, manager, observations, faces = tracking_worker(engine, clock)
+    worker._face_statistics = FaceStatistics(clock.utcnow)
+    return worker, manager, observations, faces
+
+
+def snapshot(worker, clock, camera_id=1):
+    with contexts(clock):
+        return worker.face_statistics_snapshot().get(camera_id)
+
+
+def test_worker_snapshot_equals_the_cli_probe_for_the_same_window_and_sums_to_attempts():
+    with TemporaryDirectory() as directory, database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, _observations, faces = statistics_worker(engine, clock)
+        path = Path(directory)
+        worker._face_probe = FaceProbe(path)
+        (path / "request.json").write_text(json.dumps({
+            "id": "c" * 32, "camera": 1, "expires": time.time() + 5}), encoding="utf-8")
+        script = [dict(employee=1), dict(employee=1), {}, dict(reasons=("GALLERY_UNAVAILABLE",))]
+        for verdict in script:
+            faces.clear(1)
+            if verdict:
+                faces.set(1, **verdict)
+            tick(worker, manager, clock, 1)
+        stats = snapshot(worker, clock)
+        clock.advance(60.)
+        with contexts(clock):
+            worker.step()
+        cli = json.loads((path / "reply.json").read_text(encoding="utf-8"))
+        assert cli["state"] == "done"
+        for key in ("frames", "unavailable_frames", "deferred", "attempts", "outcomes", "reasons"):
+            assert cli[key] == stats[key], key
+        assert (stats["frames"], stats["unavailable_frames"], stats["attempts"]) == (4, 1, 3)
+        assert stats["outcomes"]["confirmed"] == 2 and stats["outcomes"]["no_face"] == 1
+        assert sum(stats["outcomes"].values()) == stats["attempts"]
+        assert stats["state"] == "MEASURED" and stats["reasons"] == {"NO_FACE": 1, "GALLERY_UNAVAILABLE": 1}
+        assert stats["window_seconds"] > 0 and stats["window_start"].endswith("+00:00")
+        assert stats["camera_id"] == 1 and stats["threshold"] == worker.service.min_confidence
+
+
+def test_statistics_exist_only_for_ai_cameras_among_120_and_never_report_no_ai_zeros():
+    with database() as (engine, _presence):
+        clock = Clock()
+        with patch.object(settings, "ai_batch_size", 16):
+            worker, manager, observations, _faces = statistics_worker(engine, clock)
+        enabled = {1, 2}
+        for camera_id in range(3, 121):
+            on = camera_id % 3 == 0
+            interior_camera(engine, manager, camera_id, ai_enabled=on)
+            if on:
+                enabled.add(camera_id)
+        assert len(manager.reader_ids()) == 120 and len(enabled) == 42
+        observations.y = .3
+        run_rounds(worker, manager, clock, [], [.3, .3, .3])
+        with contexts(clock):
+            result = worker.face_statistics_snapshot()
+        assert set(result) == enabled, "Cameras without AI have no entry, not a measured zero"
+        assert all(item["state"] == "MEASURED" and item["frames"] >= 1 for item in result.values())
+        assert all(item["attempts"] == sum(item["outcomes"].values()) for item in result.values())
+
+
+def test_statistics_do_not_depend_on_face_collection_being_enabled():
+    results = []
+    for enabled in (False, True):
+        with database() as (engine, _presence), patch.object(settings, "face_collection_enabled", enabled):
+            clock = Clock()
+            worker, manager, _observations, faces = statistics_worker(engine, clock)
+            if enabled:
+                worker.collection_provider = lambda: SimpleNamespace(capture_token=lambda *args: None)
+            faces.set(1, employee=1)
+            tick(worker, manager, clock, 1, 2)
+            tick(worker, manager, clock, 1, 2)
+            item = snapshot(worker, clock)
+            results.append({key: item[key] for key in ("frames", "attempts", "outcomes", "reasons", "state")})
+    assert results[0] == results[1] and results[0]["outcomes"]["confirmed"] == 2
+
+
+def test_replaced_disabled_or_deleted_camera_does_not_leak_old_numbers():
+    with database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, _observations, faces = statistics_worker(engine, clock)
+        manager.readers[1].source_incarnation = "instance-1"
+        faces.set(1, employee=1)
+        for _ in range(3):
+            tick(worker, manager, clock, 1, 2)
+        old = snapshot(worker, clock)
+        assert old["camera_incarnation"] == "instance-1" and old["attempts"] == 3
+        replacement = BufferedReader()
+        replacement.source_incarnation = "instance-2"
+        manager.readers[1] = replacement
+        faces.clear(1)
+        clock.advance(2.)
+        publish(manager, clock, 1, stream="instance-2")
+        publish(manager, clock, 2)
+        with contexts(clock):
+            while worker.step():
+                pass
+        new = snapshot(worker, clock)
+        assert new["camera_incarnation"] == "instance-2"
+        assert (new["frames"], new["attempts"], new["outcomes"]["confirmed"]) == (1, 1, 0)
+        assert new["window_start"] > old["window_start"]
+        with immediate_session(engine) as db:
+            profile = db.get(CameraProfile, 2)
+            profile.time_tracking, profile.ai_enabled = False, False
+        tick(worker, manager, clock, 1, 2)
+        assert snapshot(worker, clock, 2) is None
+        with immediate_session(engine) as db:
+            db.get(CameraProfile, 2).ai_enabled = True
+        tick(worker, manager, clock, 1, 2)
+        assert snapshot(worker, clock, 2)["frames"] == 1, "Re-enabling starts a fresh window"
+        del manager.readers[2]
+        tick(worker, manager, clock, 1)
+        assert snapshot(worker, clock, 2) is None and snapshot(worker, clock, 1) is not None
+
+
+def test_changing_the_threshold_opens_a_new_window_and_a_restart_starts_empty():
+    with database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, _observations, faces = statistics_worker(engine, clock)
+        faces.set(1, employee=1)
+        for _ in range(3):
+            tick(worker, manager, clock, 1)
+        before = snapshot(worker, clock)
+        assert before["attempts"] == 3 and before["threshold"] == worker.service.min_confidence
+        clock.advance(2.)
+        with worker.batch_boundary:
+            worker.service.configure_live_faces(.75, worker.service.live_face_min_size)
+        tick(worker, manager, clock, 1)
+        after = snapshot(worker, clock)
+        assert after["threshold"] == .75 and (after["frames"], after["attempts"]) == (1, 1)
+        assert after["window_start"] > before["window_start"]
+        restarted, manager2, _observations2, _faces2 = statistics_worker(engine, clock)
+        assert snapshot(restarted, clock) is None, "A new worker never inherits counters"
+
+
+def test_batch_failure_and_missing_face_model_are_unavailable_not_measured_zero():
+    import logging
+    from unittest import TestCase
+    with database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, _observations, _faces = statistics_worker(engine, clock)
+        publish(manager, clock)
+        with contexts(clock), patch.object(worker.service, "process_batch", side_effect=RuntimeError("no batch")), \
+                TestCase().assertLogs("app.ai.worker", level=logging.ERROR):
+            assert worker.step()
+        failed = snapshot(worker, clock)
+        assert (failed["state"], failed["frames"], failed["unavailable_frames"], failed["attempts"]) == (
+            "NO_MEASUREMENT", 1, 1, 0)
+    with database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, _observations, _faces = statistics_worker(engine, clock)
+        assert snapshot(worker, clock) is None
+        worker.service.faces = None
+        tick(worker, manager, clock, 1)
+        missing = snapshot(worker, clock)
+        assert missing["state"] == "NO_MEASUREMENT"
+        assert missing["unavailable_frames"] == missing["frames"] == 1 and missing["attempts"] == 0
+        assert missing["reasons"] == {"FACE_MODEL_UNAVAILABLE": 1}
+
+
+def test_a_frame_without_people_is_a_measured_zero():
+    with database() as (engine, _presence):
+        clock = Clock()
+        worker, manager, observations, _faces = statistics_worker(engine, clock)
+        observations.y = None
+        tick(worker, manager, clock, 1)
+        zero = snapshot(worker, clock)
+        assert (zero["state"], zero["frames"], zero["unavailable_frames"], zero["attempts"]) == ("MEASURED", 1, 0, 0)
 
 if __name__ == "__main__":
     import traceback
