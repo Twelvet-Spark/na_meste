@@ -86,7 +86,8 @@ def stop_session(session_id: UUID, collection: Collection):
 
 
 @router.delete("/sessions/{session_id}", status_code=204, dependencies=[Depends(require_operator_request)])
-def delete_session(session_id: UUID, collection: Collection):
+def delete_session(session_id: UUID, collection: Collection,
+                   acknowledge_report_loss: Literal["true", "false"] = "false"):
     with _service_errors():
-        collection.delete_session(str(session_id))
+        collection.delete_session(str(session_id), acknowledge_report_loss=acknowledge_report_loss == "true")
     return Response(status_code=204)

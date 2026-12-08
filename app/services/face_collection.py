@@ -12,7 +12,7 @@ from threading import Condition, Lock, RLock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import column, delete, select, table, update
+from sqlalchemy import column, delete, func, select, table, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -22,8 +22,8 @@ from app.database.database import immediate_session, read_snapshot
 from app.database.face_collection_schema import ROOT_BINDING_ID, ROOT_BOUND_ID
 from app.database.models import (
     AttendanceRuntime, Camera, CameraProfile, Employee, FaceCollectionGroup, FaceCollectionPilot,
-    FaceCollectionReferenceCrop, FaceCollectionReportInput, FaceCollectionRequest, FaceCollectionSample,
-    FaceCollectionSession, FaceCollectionSessionCamera, FaceCollectionTrack,
+    FaceCollectionReferenceCrop, FaceCollectionReport, FaceCollectionReportInput, FaceCollectionRequest,
+    FaceCollectionSample, FaceCollectionSession, FaceCollectionSessionCamera, FaceCollectionTrack,
 )
 from app.services import face_baseline
 from app.services.face_material import FaceMaterialStore, InvalidMaterial, MaterialFull, MaterialUnavailable
@@ -37,6 +37,8 @@ _LOSS_SESSIONS = 256
 _CLEANUP_BATCH = 128
 _START_OPERATION = "START_SESSION"
 _BIND_OPERATION = "MATERIAL_ROOT_BINDING"
+_LINEAGE_OPERATION = "TRACK_LINEAGE_INCOMPLETE"
+_IN_CHUNK = 400
 
 _identity = table("operator_camera_incarnations", column("camera_id"), column("incarnation"))
 _catalog = (select(Camera.id, Camera.name, Camera.enabled, CameraProfile.ai_enabled,
@@ -112,6 +114,11 @@ class _Discard(Exception):
 
 def _iso(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat() if value is not None else None
+
+
+def _lineage_id(track_id: str) -> str:
+    """Internal, non-UUID receipt key; it names no image, vector, hash, camera or person."""
+    return "tl:" + track_id.replace("-", "")
 
 
 def _rank(sample: CaptureSample | FaceCollectionSample) -> tuple[int, float, float, int]:
@@ -370,19 +377,33 @@ class FaceCollection:
                     self._pending_stops.move_to_end(session_id)
                 logger.warning("Face collection stop is not yet durable")
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id: str, *, acknowledge_report_loss: bool = False) -> None:
         with self.storage_guard():
             with immediate_session(self.engine) as db:
                 row = self._get_session(db, session_id)
                 sample_ids = (select(FaceCollectionSample.id).join(FaceCollectionGroup)
                               .where(FaceCollectionGroup.session_id == session_id))
-                if db.scalar(select(FaceCollectionReportInput.report_id).where(
+                reports = set(db.scalars(select(FaceCollectionReportInput.report_id).where(
                     FaceCollectionReportInput.sample_id.in_(sample_ids),
-                ).limit(1)) is not None:
-                    raise FaceCollectionError("REPORT_DEPENDENCY", "Сеанс используется в отчёте. Сначала удалите отчёт.", 409)
+                )))
+                # Even zero-sample windows are part of a report's frozen comparison.
+                periods = db.execute(select(FaceCollectionReport.id,
+                                            func.json_extract(FaceCollectionReport.input_manifest, "$.periods"))
+                                     .where(FaceCollectionReport.pilot_id == row.pilot_id))
+                reports.update(report_id for report_id, windows in periods if windows is not None
+                               and any(window["session_id"] == session_id for window in json.loads(windows)))
+                if reports:
+                    if not acknowledge_report_loss:
+                        raise FaceCollectionError("REPORT_DEPENDENCY", "Подтвердите удаление сеанса: сохранённые "
+                                                  "итоги останутся, но связанные отчёты нельзя будет воспроизвести.", 409)
+                    db.execute(update(FaceCollectionReport).where(FaceCollectionReport.id.in_(reports))
+                               .values(is_current=False, reproducible=False))
                 keys = db.scalars(select(FaceCollectionSample.material_key).where(
                     FaceCollectionSample.id.in_(sample_ids),
                 )).all()
+                # Same transaction as the cascade: a purged unreferenced track keeps no image data,
+                # only a bit that it can no longer become reference evidence.
+                self._record_incomplete_tracks(db, FaceCollectionGroup.session_id == session_id, self.clock())
                 db.delete(row)  # Permanent origins and gallery faces do not cascade with a session.
             with self._condition:
                 self._withdraw_locked(session_id, "DELETED")
@@ -638,6 +659,8 @@ class FaceCollection:
                     FaceCollectionReferenceCrop, (token.pilot_id, published.crop_sha256),
                 ) is not None:
                     raise _Discard("REFERENCE_CROP")
+                if role == "REFERENCE" and track is not None and not track.reference_seen:
+                    self._retain_track_crops(db, token.pilot_id, track.id)
                 candidates = self._candidates(db, token.pilot_id, sample)
                 if track is None:
                     track = FaceCollectionTrack(id=str(uuid4()), **track_key)
@@ -650,6 +673,8 @@ class FaceCollection:
                     db.flush()
                 if worst is not None:
                     replaced_key = worst.material_key
+                    if not track.reference_seen:
+                        self._mark_incomplete(db, (track.id,), self.clock())
                     db.delete(worst)
                 db.add(FaceCollectionSample(id=str(uuid4()), group_id=group.id, seq=sample.seq,
                     captured_at=sample.captured_at, camera_name=sample.camera_name, native_width=sample.native_width,
@@ -697,6 +722,9 @@ class FaceCollection:
         if track is not None:
             if row.role == "EVALUATION" and track.reference_seen:
                 raise _Discard("REFERENCE_TRACK")
+            if (row.role == "REFERENCE" and not track.reference_seen
+                    and db.get(FaceCollectionRequest, _lineage_id(track.id)) is not None):
+                raise _Discard("REFERENCE_LINEAGE_INCOMPLETE")
             group = db.scalar(select(FaceCollectionGroup).where(FaceCollectionGroup.session_id == row.id,
                               FaceCollectionGroup.camera_id == slot.camera_id,
                               FaceCollectionGroup.track_key_id == track.id))
@@ -717,6 +745,38 @@ class FaceCollection:
     def _check_policy(self, policy: dict, margin: float) -> None:
         if policy != face_baseline.capture_policy(self.config) or margin != self.config.live_face_margin:
             raise _Discard("POLICY_CHANGED")
+
+    @staticmethod
+    def _retain_track_crops(db: Session, pilot_id: str, track_id: str) -> None:
+        """On the first reference observation, keep the hashes already collected for this exact track."""
+        digests = set(db.scalars(
+            select(FaceCollectionSample.crop_sha256).select_from(FaceCollectionSample)
+            .join(FaceCollectionGroup, FaceCollectionGroup.id == FaceCollectionSample.group_id)
+            .where(FaceCollectionGroup.track_key_id == track_id)))
+        digests.difference_update(db.scalars(select(FaceCollectionReferenceCrop.crop_sha256).where(
+            FaceCollectionReferenceCrop.pilot_id == pilot_id,
+            FaceCollectionReferenceCrop.crop_sha256.in_(sorted(digests)))))
+        db.add_all(FaceCollectionReferenceCrop(pilot_id=pilot_id, crop_sha256=digest) for digest in sorted(digests))
+
+    @staticmethod
+    def _record_incomplete_tracks(db: Session, sample_filter, now: datetime) -> None:
+        """Call before removing samples: only unreferenced tracks need a durable incomplete-history bit."""
+        track_ids = db.scalars(
+            select(FaceCollectionGroup.track_key_id).distinct().select_from(FaceCollectionSample)
+            .join(FaceCollectionGroup, FaceCollectionGroup.id == FaceCollectionSample.group_id)
+            .join(FaceCollectionTrack, FaceCollectionTrack.id == FaceCollectionGroup.track_key_id)
+            .where(sample_filter, FaceCollectionTrack.reference_seen.is_(False))).all()
+        FaceCollection._mark_incomplete(db, track_ids, now)
+
+    @staticmethod
+    def _mark_incomplete(db: Session, track_ids, now: datetime) -> None:
+        keys = sorted({_lineage_id(track_id) for track_id in track_ids})
+        for offset in range(0, len(keys), _IN_CHUNK):
+            chunk = keys[offset:offset + _IN_CHUNK]
+            known = set(db.scalars(select(FaceCollectionRequest.id).where(FaceCollectionRequest.id.in_(chunk))))
+            db.add_all(FaceCollectionRequest(
+                id=key, operation=_LINEAGE_OPERATION, payload_sha256=sha256(key.encode()).hexdigest(),
+                result={"incomplete": True}, created_at=now) for key in chunk if key not in known)
 
     @staticmethod
     def _candidates(db: Session, pilot_id: str, sample: CaptureSample) -> dict:
@@ -807,6 +867,7 @@ class FaceCollection:
         for offset in range(0, len(missing), _CLEANUP_BATCH):
             batch = missing[offset:offset + _CLEANUP_BATCH]
             with immediate_session(self.engine) as db:
+                self._record_incomplete_tracks(db, FaceCollectionSample.material_key.in_(batch), self.clock())
                 db.execute(delete(FaceCollectionSample).where(FaceCollectionSample.material_key.in_(batch)))
             self._delete_files(batch)
 
@@ -826,7 +887,9 @@ class FaceCollection:
                                  .order_by(FaceCollectionSample.expires_at, FaceCollectionSample.id)
                                  .limit(_CLEANUP_BATCH)).all()
             if expired:
-                db.execute(delete(FaceCollectionSample).where(FaceCollectionSample.id.in_([row.id for row in expired])))
+                expired_ids = [row.id for row in expired]
+                self._record_incomplete_tracks(db, FaceCollectionSample.id.in_(expired_ids), now)
+                db.execute(delete(FaceCollectionSample).where(FaceCollectionSample.id.in_(expired_ids)))
         with self._condition:
             for camera_id, token in tuple(self._tokens.items()):
                 if (token.session_id, camera_id) not in live:

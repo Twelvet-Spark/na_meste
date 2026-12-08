@@ -102,6 +102,29 @@
 .face-queue .pagination:has(> button:not([hidden])) { margin-block-start: var(--space-3); }
 .face-queue .pagination { margin-block-start: 0; }
 .face-labels .modal p { overflow-wrap: anywhere; }
+#face-evaluation { min-inline-size: 0; scroll-margin-block-start: var(--space-3); }
+#face-evaluation select { min-inline-size: 0; }
+.face-report-note { max-inline-size: 75ch; }
+.face-report-state {
+  display: flex; flex-wrap: wrap; gap: var(--space-2);
+  margin-block: var(--space-3);
+}
+.face-report-table {
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--radius-control);
+}
+.face-report-table :is(th, td) { white-space: nowrap; }
+.face-report-table tbody th { background: transparent; }
+.face-report-table tr:nth-child(2n) td { border-bottom-color: var(--md-outline); }
+.face-report-table thead th { vertical-align: bottom; }
+.face-report-details { margin-block-start: var(--space-3); }
+.face-report-details summary {
+  min-block-size: var(--control-height);
+  padding-block: var(--space-2);
+  color: var(--md-primary);
+  font-weight: 600;
+  cursor: pointer;
+}
 @media (max-width: 800px) {
   .face-queue { grid-template-columns: minmax(0, 1fr); }
   #face-group-detail {

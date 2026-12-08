@@ -28,6 +28,7 @@ from app.api.camera_groups import router as camera_groups_router
 from app.api.cameras import router as cameras_router
 from app.api.employees import router as employees_router
 from app.api.face_collection import router as face_collection_router
+from app.api.face_evaluation import router as face_evaluation_router
 from app.api.face_labels import router as face_labels_router
 from app.api.face_references import router as face_references_router
 from app.api.workplaces import router as workplaces_router
@@ -293,6 +294,7 @@ app.include_router(cameras_router)
 app.include_router(camera_groups_router)
 app.include_router(employees_router)
 app.include_router(face_collection_router)
+app.include_router(face_evaluation_router)
 app.include_router(face_labels_router)
 app.include_router(face_references_router)
 app.include_router(workplaces_router)

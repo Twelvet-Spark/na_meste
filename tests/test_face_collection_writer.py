@@ -1,5 +1,6 @@
 """Collection writer contracts with a temporary DB, local synthetic crops and no cameras."""
 import sys
+import json
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -15,19 +16,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cv2
 import numpy as np
+from fastapi import FastAPI
 from sqlalchemy import event, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.face_collection import router as collection_router
 from app.database.attendance_schema import initialize_attendance_schema
 from app.database.database import immediate_session, read_snapshot
 from app.database.face_collection_schema import ROOT_BOUND_ID
 from app.database.models import (
-    Camera, CameraProfile, FaceCollectionReport, FaceCollectionReportInput, FaceCollectionSample,
+    Camera, CameraProfile, Employee, EmployeeFace, FaceCollectionGroup, FaceCollectionOrigin,
+    FaceCollectionReport, FaceCollectionReportInput, FaceCollectionRequest, FaceCollectionSample,
     FaceCollectionSessionCamera,
 )
 from app.services import face_collection
 from app.services.face_collection import CaptureSample, FaceCollection, FaceCollectionError
+from app.services.face_evaluation import create_report
+from app.services.face_labels import save_labels
 from app.services.face_material import MaterialUnavailable, _Root
+from operator_test_support import Client
 from test_operator_storage import database
 
 MODEL = "a" * 64
@@ -585,27 +592,204 @@ def test_reference_track_and_crop_cannot_enter_holdout_after_session_deletion():
         assert state["losses"] == {"REFERENCE_TRACK": 1, "REFERENCE_CROP": 1}
 
 
-def test_report_attachment_blocks_explicit_session_deletion():
+def test_intact_eval_to_reference_transition_excludes_cross_camera_copy_after_purge():
+    with collection() as (service, engine, _root, _settings, clock, incarnation):
+        with immediate_session(engine) as db:
+            db.add(Camera(id=2, name="Second camera", nvr_host="unused.example", username="test",
+                          password="test", channel=2))
+            db.flush()
+            db.add(CameraProfile(camera_id=2, ai_enabled=True, time_tracking=False))
+        with engine.connect() as connection:
+            second = connection.exec_driver_sql(
+                "SELECT incarnation FROM operator_camera_incarnations WHERE camera_id=2").scalar_one()
+        first = start(service, incarnation, role="EVALUATION")
+        copy = start(service, incarnation, role="EVALUATION", pilot_id=first["pilot_id"],
+                     cameras=[dict(camera_id=2, incarnation=second, source_revision=1)])
+        for camera in (1, 2):
+            token = service.capture_token(camera, 1)
+            assert service.submit(token, capture(token, clock, camera, level=33))
+        observed(lambda: len(samples(engine)) == 2)
+        source, duplicated = samples(engine)
+        assert source.crop_sha256 == duplicated.crop_sha256
+        label = {"request_id": str(uuid4()), "group_id": duplicated.group_id, "decision": "NON_EMPLOYEE",
+                 "employee_id": None, "employee_created_at": None,
+                 "samples": [{"id": duplicated.id, "label_revision": 0}]}
+        assert save_labels(service, label) == {"changed": 1}
+        clock.now += timedelta(seconds=1)
+        service.stop_session(first["session_id"])
+        service.stop_session(copy["session_id"])
+        reference = start(service, incarnation, pilot_id=first["pilot_id"])
+        token = service.capture_token(1, 1)
+        assert service.submit(token, capture(token, clock, 3))
+        observed(lambda: any(row.seq == 3 for row in samples(engine)))
+        clock.now += timedelta(seconds=1)
+        service.stop_session(reference["session_id"])
+        service.delete_session(first["session_id"])
+        assert [row.seq for row in samples(engine)] == [2, 3]
+        report = create_report(service, str(uuid4()), first["pilot_id"])
+        assert report["aggregate"]["site"]["exclusions"]["reference_overlap"] == 1
+
+
+def check_purged_evaluation_track_does_not_turn_into_reference(purge):
+    with collection(face_collection_top_n=1, face_collection_unlabeled_days=1) as (
+        service, engine, _root, _settings, clock, incarnation,
+    ):
+        evaluation = start(service, incarnation, role="EVALUATION")
+        token = service.capture_token(1, 1)
+        assert service.submit(token, capture(token, clock, 1))
+        original, = observed(lambda: samples(engine))
+        if purge == "top_n":
+            assert service.submit(token, capture(token, clock, 2, width=99))
+            observed(lambda: any(row.seq == 2 for row in samples(engine)))
+            service.stop_session(evaluation["session_id"])
+        elif purge == "expiry":
+            clock.now += timedelta(days=1)
+            with service.storage_guard():
+                service._maintain()
+        elif purge == "reconcile":
+            service.close()
+            service.material.delete(original.material_key)
+            service.startup()
+        else:
+            label = {"request_id": str(uuid4()), "group_id": original.group_id, "decision": "NON_EMPLOYEE",
+                     "employee_id": None, "employee_created_at": None,
+                     "samples": [{"id": original.id, "label_revision": 0}]}
+            assert save_labels(service, label) == {"changed": 1}
+            service.delete_session(evaluation["session_id"])
+            assert save_labels(service, label) == {"changed": 1}  # Replay does not resurrect private material.
+        assert all(row.id != original.id for row in samples(engine))
+        receipt, = read_snapshot(engine, lambda db: db.scalars(select(FaceCollectionRequest).where(
+            FaceCollectionRequest.operation == "TRACK_LINEAGE_INCOMPLETE")).all())
+        assert receipt.id.startswith("tl:") and receipt.result == {"incomplete": True}
+        assert original.crop_sha256 not in json.dumps([receipt.id, receipt.payload_sha256, receipt.result])
+
+        clock.now += timedelta(seconds=1)
+        reference = start(service, incarnation, pilot_id=evaluation["pilot_id"])
+        token = service.capture_token(1, 1)
+        assert service.submit(token, capture(token, clock, 3))
+        assert service.submit(token, replace(capture(token, clock, 4), track_id=2))
+        observed(lambda: any(row.seq == 4 for row in samples(engine)))
+        assert all(row.seq != 3 for row in samples(engine))
+        current = next(row for row in service.list_sessions() if row["session_id"] == reference["session_id"])
+        assert current["losses"] == {"REFERENCE_LINEAGE_INCOMPLETE": 1}
+
+
+def test_top_n_replacement_closes_only_the_affected_track_to_future_reference():
+    check_purged_evaluation_track_does_not_turn_into_reference("top_n")
+
+
+def test_expiry_closes_only_the_affected_track_to_future_reference():
+    check_purged_evaluation_track_does_not_turn_into_reference("expiry")
+
+
+def test_startup_reconcile_closes_only_the_affected_track_to_future_reference():
+    check_purged_evaluation_track_does_not_turn_into_reference("reconcile")
+
+
+def test_session_deletion_closes_only_the_affected_track_to_future_reference():
+    check_purged_evaluation_track_does_not_turn_into_reference("delete")
+
+
+def test_report_attachment_requires_explicit_http_acknowledgment_before_purge():
     with collection() as (service, engine, _root, _settings, clock, incarnation):
         session = start(service, incarnation, role="EVALUATION")
         token = service.capture_token(1, 1)
         assert service.submit(token, capture(token, clock, 1))
         original, = observed(lambda: samples(engine))
+        report_id = str(uuid4())
+        totals = {"site": {"samples": 1}}
         with immediate_session(engine) as db:
-            report_id = str(uuid4())
             db.add(FaceCollectionReport(id=report_id, pilot_id=session["pilot_id"], input_sha256="a" * 64,
-                                        input_manifest={}, aggregates={}, created_at=clock()))
+                                        input_manifest={}, aggregates=totals, created_at=clock()))
             db.flush()
             db.add(FaceCollectionReportInput(report_id=report_id, sample_id=original.id, label_revision=0))
-        try:
-            service.delete_session(session["session_id"])
-        except FaceCollectionError as error:
-            assert error.code == "REPORT_DEPENDENCY"
-        else:
-            raise AssertionError("removed a session still used by a report")
+        app = FastAPI()
+        app.include_router(collection_router)
+        app.state.face_collection = service
+        client = Client(app)
+        url = f"/api/face-collection/sessions/{session['session_id']}"
+        purge = url + "?acknowledge_report_loss=true"
+        client.json("DELETE", purge, status=403, operator=False)
+        detail = client.json("DELETE", url, status=409)["detail"]
+        assert set(detail) == {"code", "message"} and detail["code"] == "REPORT_DEPENDENCY"
+        assert original.material_key not in detail["message"]
+        assert client.json("DELETE", url + "?acknowledge_report_loss=false", status=409)["detail"]["code"] == (
+            "REPORT_DEPENDENCY"
+        )
         assert service.capture_token(1, 1) is token
         assert [row.id for row in samples(engine)] == [original.id]
         assert service.material.read_jpeg(original.material_key) == jpeg(33)
+        assert client.json("DELETE", purge, status=204) is None
+        assert service.capture_token(1, 1) is None and not service.list_sessions()
+        assert not samples(engine) and service.material.used_bytes == 0
+        report = read_snapshot(engine, lambda db: db.get(FaceCollectionReport, report_id))
+        assert report.aggregates == totals and not report.is_current and not report.reproducible
+        assert read_snapshot(engine, lambda db: db.get(FaceCollectionReportInput, (report_id, original.id))) is not None
+
+
+def test_purge_invalidates_exact_report_window_without_losing_accepted_origin_or_totals():
+    with collection() as (service, engine, _root, _settings, clock, incarnation):
+        with immediate_session(engine) as db:
+            db.add(Employee(id=1, name="Synthetic owner"))
+        reference = start(service, incarnation)
+        token = service.capture_token(1, 1)
+        jpg = jpeg(33)
+        assert service.submit(token, capture(token, clock, 1))
+        sample, = observed(lambda: samples(engine))
+        clock.now += timedelta(seconds=1)
+        stopped = service.stop_session(reference["session_id"])
+        holdout = start(service, incarnation, role="EVALUATION", pilot_id=reference["pilot_id"])
+        clock.now += timedelta(seconds=1)
+        service.stop_session(holdout["session_id"])
+        session_id, pilot_id = reference["session_id"], reference["pilot_id"]
+        report_id, unrelated_id = str(uuid4()), str(uuid4())
+        totals = {"site": {"samples": 0}}
+        with immediate_session(engine) as db:
+            labeled = db.get(FaceCollectionSample, sample.id)
+            labeled.decision, labeled.labeled_employee_id, labeled.label_revision = "EMPLOYEE", 1, 1
+            labeled.labeled_at = clock()
+            db.add(EmployeeFace(id=1, employee_id=1, embedding=VECTOR, thumbnail=jpg))
+            db.flush()
+            track_id = db.get(FaceCollectionGroup, sample.group_id).track_key_id
+            db.add(FaceCollectionOrigin(face_id=1, employee_id=1, origin_key=str(uuid4()), pilot_id=pilot_id,
+                                        source_sample_id=sample.id, source_track_id=track_id,
+                                        crop_sha256=sample.crop_sha256, camera_name=sample.camera_name))
+            db.add_all(FaceCollectionReport(id=identifier, pilot_id=pilot_id, input_sha256="a" * 64,
+                                           input_manifest={"periods": [period]}, aggregates=totals, created_at=clock())
+                       for identifier, period in (
+                           (report_id, {"session_id": session_id, "role": "REFERENCE",
+                                        "start_utc": stopped["start_utc"], "end_utc": stopped["stopped_at"]}),
+                           (unrelated_id, {"session_id": holdout["session_id"], "role": "EVALUATION"}),
+                       ))
+
+        try:
+            service.delete_session(session_id)
+        except FaceCollectionError as error:
+            assert error.code == "REPORT_DEPENDENCY"
+        else:
+            raise AssertionError("removed a report window without considering manifest periods")
+        service.delete_session(session_id, acknowledge_report_loss=True)
+        assert not samples(engine) and service.material.used_bytes == 0
+        with immediate_session(engine) as db:
+            report = db.get(FaceCollectionReport, report_id)
+            assert report.aggregates == totals and not report.is_current and not report.reproducible
+            other = db.get(FaceCollectionReport, unrelated_id)
+            assert other.aggregates == totals and other.is_current and other.reproducible
+            assert db.get(EmployeeFace, 1).thumbnail == jpg
+            assert db.get(FaceCollectionOrigin, 1).source_sample_id == sample.id
+
+        # This second window had no samples at all, but its period is still report input.
+        empty_id = holdout["session_id"]
+        try:
+            service.delete_session(empty_id)
+        except FaceCollectionError as error:
+            assert error.code == "REPORT_DEPENDENCY"
+        else:
+            raise AssertionError("removed a report window with no samples without acknowledgment")
+        service.delete_session(empty_id, acknowledge_report_loss=True)
+        other = read_snapshot(engine, lambda db: db.get(FaceCollectionReport, unrelated_id))
+        assert other.aggregates == totals and not other.is_current and not other.reproducible
+        assert not service.list_sessions()
 
 
 def test_recovery_removes_broken_rows_without_removing_foreign_files():

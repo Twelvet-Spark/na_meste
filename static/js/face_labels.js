@@ -38,6 +38,8 @@ const promoteApply = $('promote-confirm-apply');
 const promoteResume = $('promote-resume');
 const deleteDialog = $('session-delete');
 const deleteApply = $('session-delete-apply');
+const deleteReportLoss = $('session-delete-report-loss');
+const deleteReportAck = $('session-delete-report-ack');
 
 let sessions = [], cameras = [], completedExpanded = false, cameraBusy = false, sessionsRefreshQueued = false;
 let startAttempt, deleting, deleteBusy = false;
@@ -84,6 +86,7 @@ function replaceOptions(select, options) {
 }
 function errorMessage(error) { return error.detail?.message || error.message; }
 function showError(target, prefix, error) { ui.message(target, `${prefix} ${errorMessage(error)}`, 'error'); }
+const reportInputsChanged = (detail = 'report') => document.dispatchEvent(new CustomEvent('face-collection-changed', { detail }));
 function post(route, data) {
   return ui.api(`${apiRoot}${route}`, { method: 'POST', ...(data && {
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
@@ -248,6 +251,7 @@ async function startSession(event) {
     startAttempt = null;
     cameraSelection.clear();
     ui.message($('session-message'), 'Сеанс начат.', 'ok');
+    reportInputsChanged('catalog');
     await loadSessions();
   } catch (error) {
     refreshCameras = ['SOURCE_CHANGED', 'CAMERA_DISABLED', 'CAMERA_AI_DISABLED'].includes(error.detail?.code);
@@ -273,6 +277,7 @@ async function stopSession(session, action) {
     stopping.delete(id);
     renderSessions();
     ui.message($('sessions-status'), 'Сбор остановлен.', 'ok');
+    reportInputsChanged();
   } catch (error) {
     const button = sessionList.querySelector(`[data-session-action="${CSS.escape(id)}"]`);
     if (button) {
@@ -285,20 +290,33 @@ async function stopSession(session, action) {
     flushSessionRefresh();
   }
 }
+function updateSessionRemoval() {
+  deleteApply.disabled = !deleteReportLoss.hidden && !deleteReportAck.checked;
+}
+function resetSessionRemoval() {
+  deleteReportLoss.hidden = true;
+  deleteReportAck.checked = false;
+  deleteApply.textContent = 'Удалить сеанс';
+  updateSessionRemoval();
+}
 function openSessionRemoval(session, opener) {
   deleting = session;
+  resetSessionRemoval();
   $('session-delete-text').textContent = `${sessionLabel(session)}. Собранные образцы и их метки будут удалены. Это действие нельзя отменить.`;
   ui.message($('session-delete-status'), '');
   removalDialog.open(opener);
 }
 async function removeSession() {
-  if (deleteBusy || !deleting) return;
+  if (deleteBusy || !deleting || deleteApply.disabled) return;
   const { session_id: id } = deleting;
+  const acknowledged = !deleteReportLoss.hidden && deleteReportAck.checked;
+  const query = acknowledged ? '?acknowledge_report_loss=true' : '';
   deleteBusy = true;
   interruptSessionRead();
   ui.setBusy(deleteDialog, true);
+  let needsAcknowledgement = false;
   try {
-    await ui.api(`${apiRoot}/sessions/${pathId(id)}`, { method: 'DELETE' });
+    await ui.api(`${apiRoot}/sessions/${pathId(id)}${query}`, { method: 'DELETE' });
     deleteBusy = false;
     removalDialog.close();
     sessions = sessions.filter((session) => session.session_id !== id);
@@ -306,12 +324,23 @@ async function removeSession() {
     renderSessions();
     filtersChanged(true);
     $('sessions-refresh').focus();
+    reportInputsChanged('catalog');
     ui.message($('sessions-status'), 'Сеанс удалён.', 'ok');
   } catch (error) {
-    showError($('session-delete-status'), 'Удаление не подтверждено. Закройте окно и обновите сеансы, чтобы проверить результат.', error);
+    if (error.status === 409 && error.detail?.code === 'REPORT_DEPENDENCY') {
+      needsAcknowledgement = true;
+      deleteReportLoss.hidden = false;
+      deleteReportAck.checked = false;
+      deleteApply.textContent = 'Подтвердить удаление';
+      ui.message($('session-delete-status'), 'Сеанс не удалён. Требуется повторное подтверждение.');
+    } else {
+      showError($('session-delete-status'), 'Удаление не подтверждено. Закройте окно и обновите сеансы, чтобы проверить результат.', error);
+    }
   } finally {
     deleteBusy = false;
     ui.setBusy(deleteDialog, false);
+    updateSessionRemoval();
+    if (needsAcknowledgement) deleteReportAck.focus();
     flushSessionRefresh();
   }
 }
@@ -640,6 +669,7 @@ async function applyLabel() {
   let reload, feedback;
   try {
     const { changed } = await post('/labels', payload);
+    if (changed) reportInputsChanged();
     reload = true;
     feedback = [changed ? `Сохранено. Изменено образцов: ${changed}.` : 'У всех выбранных образцов уже была эта метка.', 'ok'];
   } catch (error) {
@@ -748,6 +778,7 @@ async function applyPromotion() {
       syncPromotionActions();
       if (outcome.result && !review.committed) {
         review.committed = true;
+        reportInputsChanged();
         await refreshGroups({ reopen: review.groupId });
       }
     }
@@ -762,6 +793,7 @@ async function applyPromotion() {
     const link = error.detail?.code === 'CAMERA_REFERENCE_LIMIT';
     await finishPromotion(review, `Эталон не добавлен этим запросом; разметка не менялась. ${errorMessage(error)}`, 'error', { reload, link });
   } else {
+    if (!review.committed) reportInputsChanged();
     await finishPromotion(review, 'Эталон добавлен. Обычные фотографии и сохранённые часы не изменены.', 'ok');
   }
 }
@@ -774,6 +806,12 @@ $('camera-search').addEventListener('keydown', (event) => { if (event.key === 'E
 cameraList.addEventListener('change', updateCameraChoices);
 sessionForm.addEventListener('submit', startSession);
 deleteApply.addEventListener('click', removeSession);
+deleteReportAck.addEventListener('change', updateSessionRemoval);
+deleteDialog.addEventListener('close', () => {
+  if (deleteDialog.open) return;
+  deleting = null;
+  resetSessionRemoval();
+});
 $('filters').addEventListener('submit', (event) => event.preventDefault());
 $('filters').addEventListener('change', (event) => filtersChanged(event.target === cameraFilter || event.target === sessionFilter));
 $('candidate-retry').addEventListener('click', loadCandidates);

@@ -629,6 +629,14 @@ class FaceMaterialStore:
         except OSError:
             raise MaterialUnavailable("Face material read failed") from None
 
+    def require_available(self) -> None:
+        """Verify the bound directory and ownership marker without touching any object."""
+        try:
+            with self._lock, self._folder():
+                pass
+        except OSError:
+            raise MaterialUnavailable("Face material directory unavailable") from None
+
     def metadata(self, key: str, *, expected_bytes: int | None = None) -> MaterialInfo:
         """Read only the validated header; payload checksums are checked on read."""
         with self._read_object(key, expected_bytes) as (_, jpeg_size, crop_hash, _, _):

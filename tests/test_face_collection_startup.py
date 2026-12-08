@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 async def isolated_lifespan(root):
     import main
     from app.database.models import FaceCollectionSession
-    from app.services.setup_transfer_service import _empty
+    from app.services.setup_transfer_service import _destination_blocker
     from operator_test_support import Client
 
     assert main.settings.face_collection_root == root / 'face-collection'
@@ -30,7 +30,7 @@ async def isolated_lifespan(root):
                         assert code == (200 if enabled else 503), code
                         with main.SessionLocal() as db:
                             assert not db.query(FaceCollectionSession.id).first()
-                            assert _empty(db.connection()), "Private folder binding blocked import on empty installation"
+                            assert _destination_blocker(db.connection()) is None, "Private folder binding blocked import on empty installation"
             private = main.settings.face_collection_root
             saved = private.with_name('temporarily-offline')
             private.rename(saved)
