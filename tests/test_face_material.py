@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 import numpy as np
 from PIL import Image
@@ -61,6 +62,23 @@ class MaterialTests(unittest.TestCase):
         path, = self.files(root)
         return path
 
+    def markers(self, root):
+        return sorted(path.name for path in root.iterdir() if path.name.startswith("nmcrop-owner-"))
+
+    def snapshot(self, root):
+        return sorted((path.name, path.is_dir(), None if path.is_dir() else path.read_bytes())
+                      for path in root.iterdir())
+
+    def restored(self, source, name="restored"):
+        destination = self.root / name
+        shutil.copytree(source, destination)
+        return destination
+
+    @staticmethod
+    def marker_for(root, owner=_OWNER):
+        st = root.lstat()
+        return f"nmcrop-owner-v1-{UUID(owner).hex}-{st.st_dev:x}-{st.st_ino:x}"
+
     def link(self, link, target, *, directory=False):
         try:
             link.symlink_to(target, target_is_directory=directory)
@@ -106,15 +124,109 @@ class MaterialTests(unittest.TestCase):
             wrong.reconcile({})
         assert self.store(original_root).read_jpeg(record.key) == self.crop
 
-    def test_copied_marker_does_not_authorize_replacement_directory(self):
+    def test_restored_copy_with_same_database_marker_is_adopted_and_reconciled(self):
+        original = self.root / "original"
+        store = self.store(original)
+        kept, orphan = self.put(store), self.put(store)
+        restored = self.restored(original)
+        (restored / ("nmcrop-" + "b" * 32 + ".tmp")).write_bytes(b"interrupted")
+        moved = self.unbound(restored)
+        moved.bind(_OWNER)
+        assert self.markers(restored) == [self.marker_for(restored)]
+        assert self.markers(restored) != self.markers(original)
+        result = moved.reconcile(_refs(kept))
+        assert not result.missing_keys and result.failed_deletions == 0
+        assert [path.name for path in self.files(restored)] == [f"nmcrop-{kept.key}.fcm"]
+        assert moved.read_jpeg(kept.key, expected_bytes=kept.size_bytes) == self.crop
+        assert self.put(moved).size_bytes == kept.size_bytes
+        assert moved.delete(kept.key) and moved.used_bytes == kept.size_bytes
+        # The original directory and its separately bound manager remain independent.
+        assert store.read_jpeg(orphan.key) == self.crop and len(self.markers(original)) == 1
+
+    def test_restore_adoption_refuses_missing_foreign_or_ambiguous_ownership(self):
+        original = self.root / "original"
+        self.put(self.store(original))
+        (self.root / "empty").mkdir()
+        owner = UUID(_OWNER).hex
+        other = UUID(_OTHER_OWNER).hex
+
+        def second_marker(root):
+            (root / f"nmcrop-owner-v1-{owner}-1-2").mkdir()
+
+        def foreign_marker(root):
+            (root / f"nmcrop-owner-v1-{other}-1-2").mkdir()
+
+        def no_marker(root):
+            (root / self.markers(root)[0]).rmdir()
+
+        def marker_is_file(root):
+            marker = root / self.markers(root)[0]
+            marker.rmdir()
+            marker.write_bytes(b"not an ownership directory")
+
+        def malformed_tail(root):
+            marker = root / self.markers(root)[0]
+            marker.rename(root / f"{marker.name}-extra")
+
+        cases = [("different database", None, _OTHER_OWNER), ("two markers", second_marker, _OWNER),
+                 ("same and foreign marker", foreign_marker, _OWNER), ("no marker", no_marker, _OWNER),
+                 ("marker file", marker_is_file, _OWNER), ("malformed marker", malformed_tail, _OWNER)]
+        for number, (name, damage, owner_id) in enumerate(cases):
+            with self.subTest(name=name):
+                restored = self.restored(original, f"restored-{number}")
+                if damage is not None:
+                    damage(restored)
+                before = self.snapshot(restored)
+                store = self.unbound(restored)
+                with self.assertRaises(material.MaterialUnavailable):
+                    store.bind(owner_id)
+                with self.assertRaises(material.MaterialUnavailable):
+                    store.put(self.crop, self.vector)
+                assert self.snapshot(restored) == before
+        with self.subTest(name="allow_create is only a fresh claim"):
+            restored = self.restored(original, "restored-create")
+            before = self.snapshot(restored)
+            with self.assertRaises(material.MaterialUnavailable):
+                self.unbound(restored).bind(_OWNER, allow_create=True)
+            assert self.snapshot(restored) == before
+        with self.subTest(name="empty directory of an initialized database"):
+            with self.assertRaises(material.MaterialUnavailable):
+                self.unbound(self.root / "empty").bind(_OWNER)
+            assert not list((self.root / "empty").iterdir())
+
+    def test_runtime_swap_to_copied_same_database_folder_is_not_readopted(self):
         original = self.root / "original"
         store = self.store(original)
         record = self.put(store)
-        replacement = self.root / "replacement"
-        shutil.copytree(original, replacement)
-        with self.assertRaises(material.MaterialUnavailable):
-            self.unbound(replacement).bind(_OWNER)
-        assert len(self.files(replacement)) == 1 and store.read_jpeg(record.key) == self.crop
+        copy = self.restored(original)
+        holding = self.root / "holding"
+        original.rename(holding)
+        copy.rename(original)
+        for call in (lambda: self.put(store), lambda: store.read_jpeg(record.key),
+                     lambda: store.reconcile(_refs(record)), lambda: store.bind(_OWNER),
+                     lambda: store.check_capacity(record.size_bytes)):
+            with self.assertRaises(material.MaterialUnavailable):
+                call()
+        assert not store.delete(record.key)
+        assert len(self.files(original)) == len(self.files(holding)) == 1
+        assert self.markers(original) == [self.marker_for(holding)]  # Stale name was never rewritten.
+
+    def test_interrupted_restore_adoption_never_leaves_two_markers(self):
+        original = self.root / "original"
+        record = self.put(self.store(original))
+        restored = self.restored(original)
+        stale = self.markers(restored)
+        with patch.object(material._Root, "rename_marker", side_effect=OSError("busy")):
+            with self.assertRaises(material.MaterialUnavailable):
+                self.unbound(restored).bind(_OWNER)
+        assert self.markers(restored) == stale
+        with patch.object(material._Root, "sync", side_effect=OSError("interrupted")):
+            with self.assertRaises(material.MaterialUnavailable):
+                self.unbound(restored).bind(_OWNER)
+        assert self.markers(restored) == [self.marker_for(restored)]
+        recovered = self.unbound(restored)
+        recovered.bind(_OWNER)
+        assert recovered.read_jpeg(record.key) == self.crop
 
     def test_cannot_claim_nonempty_root_or_reconcile_without_marker(self):
         root = self.root / "foreign"

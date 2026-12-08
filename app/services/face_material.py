@@ -214,6 +214,14 @@ class _Root:
             os.mkdir(name, mode=0o700, dir_fd=self.fd)
         self.sync()
 
+    def rename_marker(self, old: str, new: str) -> None:
+        # One atomic rename: an interruption can never leave two ownership markers.
+        if self.fd is None:
+            os.rename(self.path / old, self.path / new)
+        else:
+            os.rename(old, new, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        self.sync()
+
     def identity(self) -> tuple[int, int]:
         st = os.fstat(self.fd) if self.fd is not None else self.path.lstat()
         return st.st_dev, st.st_ino
@@ -390,7 +398,10 @@ class FaceMaterialStore:
 
         The caller persists the UUID before first binding. Directory creation
         is atomic, so an interrupted initial bind can reopen the same marker.
-        An existing database must not recreate a missing marker.
+        An existing database never recreates a missing marker. If the folder was
+        copied or restored (new device/inode), it is accepted only when its sole
+        ownership marker is this database's: that marker is renamed atomically
+        to the current identity. Reconcile still verifies every referenced object.
         """
         try:
             database_uuid = UUID(database_id)
@@ -410,18 +421,30 @@ class FaceMaterialStore:
                 try:
                     folder.require_marker(marker)
                 except FileNotFoundError:
-                    if not allow_create or self._binding is not None:
+                    if self._binding is not None:
                         raise
-                    with closing(folder.names()) as names:
-                        if next(names, None) is not None:
-                            raise _UnsafePath("Face material directory is not empty")
-                    folder.make_marker(marker)
+                    if allow_create:
+                        with closing(folder.names()) as names:
+                            if next(names, None) is not None:
+                                raise _UnsafePath("Face material directory is not empty")
+                        folder.make_marker(marker)
+                    else:
+                        self._adopt_restored(folder, database_uuid.hex, marker)
                 sizes = self._scan(folder, marker=marker)
                 self._sizes = sizes
                 self._used = sum(sizes.values())
                 self._binding = binding
         except OSError:
             raise MaterialUnavailable("Face material directory is unavailable or belongs to a different database") from None
+
+    @staticmethod
+    def _adopt_restored(folder: _Root, owner: str, marker: str) -> None:
+        owned = re.compile(rf"{re.escape(_MARKER_PREFIX)}{owner}-[0-9a-f]+-[0-9a-f]+\Z")
+        markers = [name for name in folder.names() if name.startswith(_MARKER_PREFIX)]
+        if len(markers) != 1 or not owned.fullmatch(markers[0]):
+            raise _UnsafePath("Face material ownership is missing, foreign or ambiguous")
+        folder.require_marker(markers[0])  # A real, canonical, non-link directory.
+        folder.rename_marker(markers[0], marker)
 
     @contextmanager
     def _folder(self):

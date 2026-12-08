@@ -74,7 +74,7 @@ Changing host, RTSP port, credentials, channel or stream stops active recording.
 
 - Supply first name and surname (each 1–74 trimmed characters), optional external ID/workplace labels, and **1–15 photos**. Selecting files only builds a draft. Creation and final photo-set replacement are atomic: one rejected photo saves nothing.
 - Accepted files are still JPEG/PNG, ≤15 MiB and ≤20 million pixels each. Exactly one face is required; smaller face-box dimension ≥`max(80, FACE_MIN_SIZE)` px, detector confidence ≥0.80, valid aligned 112×112 face and Laplacian variance ≥20. Bad alignment, blur, low confidence and a confident match to another active employee **reject**, not merely warn.
-- The detail page has **Данные**, **Фотографии** and **Часы за 30 дней** (the last 30 local calendar days, with **Открыть отчёт**), explicit photo save/cancel and conflict recovery. Edit metadata/photo sets using the revision from the latest response. On 409, reload the current version, inspect the retained draft, then explicitly reapply it.
+- The detail page has **Данные**, **Обычные фотографии**, **Эталоны с камер** and **Часы за 30 дней** (the last 30 local calendar days, with **Открыть отчёт**), explicit photo save/cancel and conflict recovery. Edit metadata/photo sets using the revision from the latest response. On 409, reload the current version, inspect the retained draft, then explicitly reapply it. Camera references (section 11) are listed separately, do not count towards the 1–15 ordinary photos and are never removed by an ordinary photo save. An employee who still has camera references or labels cannot be deleted (409): revoke them first.
 - Only embeddings/aligned thumbnails are retained, not original uploads. Old incomplete records can be repaired without changing their ID/history. Employee deletion is blocked when history exists; deactivate instead.
 - Pending journal identifications also block employee deletion, including commands already taken by the writer. A later lost, closed or conflicted visit still preserves the former employee through its durable identification history; clearing live identity does not permit deleting that history.
 - Gallery startup retains valid matching model/alignment vectors unchanged, including samples without thumbnails. Other samples are re-embedded only from valid stored 112×112 aligned JPEGs. Unconvertible samples remain stored but cannot match. Changed owners advance their employee revision once with the gallery revision; a compatible restart writes nothing. Stored/usable counts describe provenance; readiness separately reflects face-engine and gallery availability.
@@ -94,7 +94,7 @@ Work time uses only face-confirmed presence segments. Legacy appearance-only seg
 
 **Upgrade warning:** the current schema is attendance-v4 / operator-v12. An upgrade from before operator-v9 removes retired feature data after a verified `data/backups/pre-attendance-<UTC>.db` backup, including committed WAL data. Employees, enrollment samples, cameras, camera source revisions, journal visits and events, presence segments and local recordings are retained. The v9 → v10 upgrade retains camera groups and assignments; v10 → v11 adds a camera-row marker and a presence index. The v11 → v12 upgrade adds empty face-collection tables without starting collection or changing the gallery. See [the migration details](ATTENDANCE.md#хранение-и-обновление-схемы).
 
-**Camera-face collection is off by default.** A migration does not start a session. Set `FACE_COLLECTION_ENABLED=true` only for an authorized, access-controlled deployment. The operator request header is not authentication. Keep `FACE_COLLECTION_ROOT` private, outside `static/`, on storage dedicated to this installation; do not share it between databases. A session selects cameras without enabling their AI, attendance or recording. Restart interrupts collection rather than resuming it. Disabling operator access does not suspend cleanup of previously stored material while the application is running. A stopped application cannot enforce expiry, and deleting an active copy does not erase backups.
+**Camera-face collection is off by default.** A migration does not start a session. Set `FACE_COLLECTION_ENABLED=true` only for an authorized, access-controlled deployment. The operator request header is not authentication. Keep `FACE_COLLECTION_ROOT` private, outside `static/`, on storage dedicated to this installation; do not share it between databases. A session selects cameras without enabling their AI, attendance or recording. Restart interrupts collection rather than resuming it. Disabling operator access does not suspend cleanup of previously stored material while the application is running. A stopped application cannot enforce expiry, and deleting an active copy does not erase backups. Collection, labels and the threshold report never rewrite existing attendance segments, journal visits or hours. A camera reference that an operator explicitly adds changes the gallery at once, so it affects **future** recognition and therefore future segments and hours; revoking it does not rewrite the past either. Procedure: section 11.
 
 `PresenceFlusher` writes memory observations every second and retries database failures, exposed as `PERSISTENCE_ERROR`. Unsaved memory is not crash-durable. There are no review queues, coverage blockers, admission checks or attendance evidence-retention setting.
 
@@ -134,6 +134,8 @@ The default file is `data/operator-settings.json`; `OPERATOR_SETTINGS_PATH` can 
 
 The page leads with a summary of seven subsystems (cameras, AI, face recognition, journal, recording, disk, Telegram); problem cameras are listed first and the others expand, and technical details are collapsed.
 
+**Per-camera recognition-attempt statistics** (`/debug`, panel «Попытки распознавания лиц»; `cameras[].face_statistics` in `GET /api/debug/status`) cover **all fresh attempts on AI cameras in the last 15 minutes** (one-minute buckets in memory; no images, names or per-frame database writes), not the faces saved by collection, and do not need collection to be enabled. A restart, a model/policy change or a replaced camera opens a new window with a new start mark; old numbers are never shown under a new camera. Per camera: window start/length, frames processed, frames without usable recognition, deferred attempts and attempts, then six mutually exclusive outcomes over the attempts denominator (no face / rejected by quality or association / no candidate / below threshold / awaiting confirmation / confirmed). Reason details (e.g. small, blurry) overlap and have no total. An attempt is not a person: 12 confirmed attempts are not 12 people. Three states must not be confused: **«Камера без AI»** (not counted), **«Нет свежего измерения»** (worker not reporting, source changed, every frame of the window without recognition, or no frames yet; not a zero) and **«Измеренный ноль»** (frames processed, no attempts). `start_server.bat probe N` keeps its own one-minute format but uses the same classification.
+
 Read-only endpoints:
 
 ```http
@@ -168,6 +170,10 @@ Use current bodies/revisions/UUID request IDs from `/docs` and [reference exampl
 | No automatic work time | `/api/attendance/status`: camera enabled/AI/time-tracking switches, live worker, model/gallery availability and recorder errors; then inspect real detections. |
 | Recording/playback unavailable | `/debug`: containment, storage ownership, quota/free space and FFmpeg/ffprobe/libx264. |
 | Config edit appears ignored | Compare active/pending values and precedence; restart. Do not reconnect every camera manually. |
+| Collection start refused | `GET /api/face-collection/sessions` and the error `code`: `AI_DISABLED`, `CAMERA_DISABLED`, `CAMERA_AI_DISABLED`, `CAMERA_BUSY`, `SOURCE_CHANGED` (reselect cameras), `BASELINE_CHANGED` (gallery, owners, model or rules changed since the pilot's first start), `PILOT_WINDOW_CONFLICT`. |
+| Session paused | The session `reason`: AI off, camera off/offline, gallery or policy changed (does not clear: stop it and start a new pilot), `MATERIAL_FULL` (quota/disk reserve; clears when space is freed), `MATERIAL_UNAVAILABLE`. |
+| `/face-labels` says collection is disabled / API 503 `FACE_COLLECTION_UNAVAILABLE` | `FACE_COLLECTION_ENABLED` in `.env` and a restart; `FACE_COLLECTION_STORAGE_UNAVAILABLE` in the server log means the material folder is missing, empty/foreign or not bound to this database. |
+| Setup import blocked | 409 `TRANSFER_FACE_COLLECTION_CLEANUP_REQUIRED`: the destination database already has collection data. Use a new empty installation (section 9). |
 
 ## 8. Backup and history protection
 
@@ -176,6 +182,10 @@ Stop **all application processes** (including `run_server_task.bat`) before a fi
 Back up the actual `DATABASE_URL` location, `data/`, `.env`, the operator-settings file (including an external override path), and `models/`. For a restore including video, also copy the complete `RECORDING_ROOT`, even if outside `data/`; a DB/index cannot recreate missing media. Schema-migration snapshots are not a full installation backup. Verify restoration on a separate installation.
 
 SQLite contains camera credentials, face embeddings/thumbnails, attendance history, human visits, retired learning/global tables kept for history, and recording metadata. Raw video/cache live under the media root. Protect all of them and backups with OS access controls. Employee/camera history or pending journal work prevents deletion (409): deactivate/disable instead. Workplace archiving preserves assignments. Video and visit-image retention are separate policies; the legacy/global archive is not automatically purged by age.
+
+Face-collection material lives in `FACE_COLLECTION_ROOT` (default `data/face-collection`), bound to its database: an empty folder, a folder for another database or one without this database's owner marker is refused, and collection/cleanup then stay unavailable. Keep the folder with the database it belongs to. Backups contain the faces that were present when they were made; deleting a session, material or a camera reference in the application does not erase older backups, so agree their retention separately.
+
+**Restoring.** Restoring the database together with a copy of its material folder works: if the copied folder (new location, new device/inode) carries the ownership marker of **the same database**, the marker is re-bound to the new location at startup and every referenced object is verified again. A folder belonging to another database, without a marker or with several markers is refused.
 
 ## 9. Encrypted setup transfer — local only, no video
 
@@ -189,9 +199,11 @@ Use the same application/dependency version (`cryptography>=46` is retained) and
 4. If the response is lost, retry confirmation using the unchanged form/file/password; do not clear it and invent a different request.
 5. Restart normally. Enabled camera readers restore and scheduled recording follows the imported camera profile; manual recording is not resumed, and a manual start for an imported camera is refused (409 `CAMERA_RESTART_REQUIRED`) until that restart. Check model readiness, camera AI/time-tracking switches and network reachability; there is no separate attendance commissioning step.
 
-Included: camera connections and credentials, camera profiles (AI, time tracking, visibility and 24/7 recording settings), camera groups and weekly recording intervals, workplaces/assignments, employee records and saved face thumbnails/embeddings with model/alignment provenance.
+Included: camera connections and credentials, camera profiles (AI, time tracking, visibility and 24/7 recording settings), camera groups and weekly recording intervals, workplaces/assignments, employee records and saved face thumbnails/embeddings with model/alignment provenance. Camera references stay camera references after import: they are listed separately on the employee card, count towards their own limit (not the 1–15 ordinary photos) and can be revoked by `owner_token`; they carry their camera name and date as provenance, have no local pilot or source session and work without one.
 
-Excluded: video, recording metadata/cache, attendance and journal history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing. Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v7; imports v1–v6 remain supported, ignoring retired archive, calibration, scene and camera-zone settings.
+Excluded: video, recording metadata/cache, attendance and journal history, app/operator settings, `.env`/Telegram, models, Cloudflare/WARP/VPN and routing, and all face-collection data (sessions, samples, labels, pilots, reports). Reconfigure network access separately. **This is setup migration, not a full backup.** Current export is v8; imports v1–v7 remain supported (v1–v6 ignore retired archive, calibration, scene and camera-zone settings); v1–v7 faces all become ordinary photos. Export refuses a damaged camera reference (`TRANSFER_CAMERA_REFERENCE_REPAIR_REQUIRED`) or more than 15 ordinary photos on one employee (`TRANSFER_STANDARD_FACE_REMEDIATION_REQUIRED`); import refuses a file with more camera references per employee than the local `FACE_COLLECTION_CAMERA_REFERENCE_LIMIT` (`TRANSFER_CAMERA_REFERENCE_LIMIT`).
+
+**Cleanup-required import blocker.** If the destination database already contains any face-collection data (sessions, samples, labels, pilots, reports, camera references or `REFERENCE_LINEAGE_INCOMPLETE` marks), the transfer status and file preview report `destination_blocker: TRANSFER_FACE_COLLECTION_CLEANUP_REQUIRED` and the import is refused (409, same code); any other non-empty database gives `TRANSFER_DESTINATION_NOT_EMPTY`. Import never deletes or merges. Do not empty a working database by hand. To keep the journal or hours, import into a **separate new installation** with an empty database and its own `RECORDING_ROOT` and `FACE_COLLECTION_ROOT`. If the old installation is no longer needed, stop it, archive its database with `-wal`, material and settings in a protected place, verify the restore, then start the new one. «Удалить сеанс» removes a session's material but does not make a database with history empty.
 
 ## 10. Private offline evaluation
 
@@ -235,3 +247,99 @@ The corrected 900s/10-camera replay used revision `e7b3bf1267bf145a5083ef4b612cd
 **Not deployment accepted.** All camera FPS and anonymous quality gates failed; 30 cameras were not attempted. No OOM/runtime errors, persistent journal growth, gaps, orphan/duplicate/missing visits or unresolved shutdown work were observed. Seated/occluded/distant recall was 23.35%/23.19%/1.21%; sparse analysis left 6,424 annotated opportunities without nearby inference. Journaling every observed track does not mean every visible person was detected.
 
 Remaining measured stage costs include per-camera person p95 about 37–38ms, combined face p95 109–130ms. Preview throughput, employee identity accuracy, eligible concurrent enrollment and target-GPU capacity were not established.
+
+## 11. Camera-face collection and threshold report (stage 2)
+
+Optional. For a limited time the app saves aligned faces that live recognition could not confidently name; an operator labels them; confirmed employee faces can be **explicitly** added to the gallery as camera references; a separate report compares the gallery before and after on an independent labeled set. Nothing is switched automatically: not the threshold, the gallery, the journal or hours.
+
+**Acceptance meaning.** Stage 2 task S8 is accepted as «the functions work on the stand»: temporary database, synthetic faces/vectors, no real cameras, models or Telegram. It does **not** mean recognition accuracy improved; that was not measured on real cameras. The real pilot (S9) on working cameras, faces and gallery needs **separate permission** from the site owner.
+
+### Enable
+
+Deployment settings in `.env`, read at startup (not in `/settings`; changing them needs a restart). Off by default.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FACE_COLLECTION_ENABLED` | `false` | Enables `/face-labels` and the API. Disabled: the page says collection is off, the API returns 503 `FACE_COLLECTION_UNAVAILABLE`, references cannot be added (revoking one still works). |
+| `FACE_COLLECTION_ROOT` | `data/face-collection` | Private material folder; a path inside `static/` is rejected. |
+| `FACE_COLLECTION_MAX_BYTES` | 512 MiB | Material quota (1 byte – 16 GiB). |
+| `FACE_COLLECTION_MIN_FREE_BYTES` | 2000000000 | Disk free-space reserve, separate from the quota. |
+| `FACE_COLLECTION_TOP_N` | 3 | Best samples kept per local track (1–10). |
+| `FACE_COLLECTION_CAMERA_REFERENCE_LIMIT` | 5 | Camera references per employee (1–5). |
+| `FACE_COLLECTION_UNLABELED_DAYS` | 7 | Retention for unlabeled/«Пропустить» samples (1–30). |
+| `FACE_COLLECTION_LABELED_DAYS` | 30 | Retention for samples labeled «Сотрудник»/«Не сотрудник» (1–90). |
+
+Retention is stamped on a sample at capture and at every label change; lowering a setting does not shorten samples already stored. **Access control:** there is no authentication and `X-Operator-Request` identifies nobody. Enable only if an ordinary visitor of the site/network cannot reach `/face-labels` or the API (localhost, or a firewall-restricted trusted LAN/VPN), and the site owner has fixed the allowed cameras, legal basis, operators, retention and deletion procedure. If the database was ever used for collection, expiry cleanup continues while the app runs even with the flag off; a stopped app enforces nothing.
+
+### Run a session
+
+`/face-labels` (button **Разметка лиц** on the camera catalog, link in Diagnostics) → **Новый сеанс**: choose a **role**, duration (1–480 min, default 30), cameras (up to 200) and a pilot (new or existing). Start is refused when collection or AI is off, the model/gallery is not ready, a camera is disabled, has AI off or is already in another active session. Starting never turns on AI, time tracking or recording. If a camera was replaced or its source changed since the list was loaded, start fails as a whole (`SOURCE_CHANGED`); refresh and reselect.
+
+- **«Для эталонов» (`REFERENCE`)**: samples are shown with the model's hint (a hint is not a label) and a face labeled «Сотрудник» can be confirmed as a reference.
+- **«Для проверки» (`EVALUATION`)**: no hints; labels only, never references. These faces are the independent set for the report.
+
+A **pilot** ties the two roles together. On its first start it freezes baseline gallery **G0** (IDs and hashes of compatible vectors, active employees, model, alignment, margin, capture rules). Later sessions of the pilot start only if all of that is unchanged (409 `BASELINE_CHANGED`); the two roles' windows must not overlap (`PILOT_WINDOW_CONFLICT`). **Collect both windows before adding the first reference.** During a pilot do not edit employee photos or the set of employees, and do not change the recognition threshold or minimum face size (the only capture settings editable in `/settings`) nor the margin, confirmation count and retry/window intervals (deployment settings in `.env` or the operator JSON, applied only by a restart): a running session pauses («Галерея изменилась» / «Условия сбора изменились»), a later session of the same pilot is refused (`BASELINE_CHANGED`), and a gallery pause never clears: stop it and begin a new pilot.
+
+**Stop:** **Остановить сбор** ends intake at once, including the write queue (idempotent); saved samples stay. A session also ends on its own: deadline («Срок истёк»), server stop/restart («Прерван», never resumed), or a camera's source change/deletion (the camera leaves the session for good). Pauses: AI off, camera off or without AI, camera offline, gallery/policy changed, quota/disk reserve reached, material storage unavailable; all but the gallery/policy change resume by themselves. `GET /sessions` shows remaining time and `losses` (queue full, no space, …) with `losses_status` `COMPLETE`/`PARTIAL`/`UNKNOWN` (in-memory, `UNKNOWN` after restart).
+
+**What is saved:** only the aligned 112×112 face (JPEG ≤32 KiB) and its vector, from the same attempt that live recognition already ran; never full frames, video or RTSP URLs. A face qualifies when its native smaller side is ≥ `max(48, LIVE_FACE_MIN_SIZE)`, detector ≥0.80, sharpness ≥20, the face-to-person association is unambiguous and the match is **weak or unknown**: best score below the live threshold or in `[threshold; 0.65)`, insufficient margin to the second employee, or an empty gallery. Confident matches are not saved. The best N per local track are ranked by size, sharpness, then detector score; once a label is saved the group is closed to new samples. The write queue is bounded (64 items, 8 MiB); on overflow or disk error the material is dropped, never visit events or hours.
+
+### Label
+
+**Очередь разметки** filters by camera, session, status and candidate (candidates exist only for `REFERENCE` sessions). A group is one local track of one camera. Select the faces that belong together (a track can mix people: deselect others), then choose **«Сотрудник»** (active employee list), **«Не сотрудник»** or **«Пропустить»**. If unsure, skip: skipping is not «not an employee». Outside input fields keys 1/2/3 choose the decision. The page shows how many faces change and asks to confirm. A group is accepted whole or returns 409 `LABEL_CONFLICT`; replaying the same UUID is safe. Correcting a label raises its revision; a sample already turned into a reference is locked until the reference is revoked (`SAMPLE_PROMOTED`).
+
+### Label versus camera reference
+
+| | Label | Camera reference |
+|---|---|---|
+| What it is | A record in the labeling queue. | A vector + thumbnail in the employee's gallery under **Эталоны с камер**. |
+| How it appears | **Сохранить метку**. | Separate **Подтвердить эталон** on a sample labeled «Сотрудник» in a `REFERENCE` session, plus an explicit confirmation. Bulk labeling never creates references. |
+| Changes the gallery | **Never.** | Yes: employee and gallery revisions advance and the live gallery is republished, so it affects **future** recognition (and the future segments and hours that follow from it); existing segments, visits and hours are never rewritten. `published: false` means committed but not yet live: repeat the same request or press **Обновить распознавание**. |
+| Minimum face | `max(48, LIVE_FACE_MIN_SIZE)` px, with `LIVE_FACE_MIN_SIZE` as it was when the pilot started (not a fixed 48 px) | The same pilot value, `max(48, LIVE_FACE_MIN_SIZE at pilot start)` px, versus **80 px** for ordinary photos (`max(80, FACE_MIN_SIZE)`). |
+| Limit | none | **5** per employee (`FACE_COLLECTION_CAMERA_REFERENCE_LIMIT`, at most 5), on top of 1–15 ordinary photos. A sixth is refused (`CAMERA_REFERENCE_LIMIT`); there is no automatic replacement: revoke one explicitly. |
+| Revoke | Relabel (while not a reference). | **Удалить эталон** on the employee card, or `DELETE` with `owner_token`: removes only that vector; ordinary photos stay; the sample's label becomes editable again. |
+| Lifetime | The sample's retention. | Independent of the material: survives its deletion until revoked. |
+
+A refusal never loses the label. Other promotion refusals: employee revision conflict, inactive employee, label revision conflict, not a `REFERENCE` session, not labeled «Сотрудник», already a reference, sample unavailable/damaged, quality (`CAMERA_REFERENCE_QUALITY`), model/alignment changed (`FACE_MODEL_CONFLICT`), face matches another active employee (`CAMERA_REFERENCE_IDENTITY_CONFLICT`).
+
+### Stop and delete material
+
+- **Stop** only ends intake. Samples and labels stay until the samples expire; reports stay indefinitely.
+- **Удалить сеанс** (button on a finished session; `DELETE /api/face-collection/sessions/{id}`) removes the session, its groups, samples with labels and the files. If saved reports depend on it, an explicit acknowledgement is required (`acknowledge_report_loss=true`, otherwise 409 `REPORT_DEPENDENCY`): the numbers stay but the report stops being current and reproducible. If a file could not be removed at once (503 `MATERIAL_DELETE_PENDING`) the session is already deleted and cleanup is retried.
+- **Expiry** runs every few seconds while the app runs (also with AI off): 7 days unlabeled/skipped, 30 days labeled, by default. Only samples have an expiry.
+- **Quota and reserve.** Material (face, vector, overhead, temporary files) is capped by `FACE_COLLECTION_MAX_BYTES` and a write must leave `FACE_COLLECTION_MIN_FREE_BYTES` free on disk. The database, backups, accepted references and video are not part of the quota and are never evicted. When a new sample does not fit, running sessions pause («Не хватает места для образцов») and resume by themselves once space is freed.
+
+**What survives** stop, expiry and deletion: accepted references (vector and thumbnail on the employee card) with their provenance record; the identity of the track a reference came from and the hashes of its faces (so those frames can never enter evaluation); `REFERENCE_LINEAGE_INCOMPLETE` marks, an opaque «track history is incomplete» bit left when a not-yet-referenced track's material is removed (expiry, deletion, replacement by a better sample, lost file) — later faces of that track are refused in `REFERENCE` sessions because the deleted frames can no longer be checked against evaluation; the aggregates of saved reports (counts, periods, composition, revisions, input hash; no images or vectors), the pilot's G0 snapshot and request receipts. **Only samples carry an expiry:** reports, pilots with their G0 snapshot, request receipts, `REFERENCE_LINEAGE_INCOMPLETE` marks and reference-crop hashes are kept indefinitely and the application never deletes them, so «the retention period removes everything» is wrong. Ordinary photos, the journal, hours and video are untouched. **Backups keep their own copies** of faces made before deletion.
+
+### Threshold report
+
+**Отчёты по порогам** → choose a pilot → **Рассчитать отчёт** (an explicit command, never on page load; replaying the same UUID is safe). Preconditions: all pilot sessions finished, windows of both roles without overlap, baseline photos and active employees unchanged (`BASELINE_CHANGED`), the pilot's accepted references intact. The report reads stored vectors and **never changes the threshold, the gallery or any setting**; choosing a threshold stays an operator decision.
+
+- **Unit = one aligned face attempt that an operator labeled**, not a visit, a person or a confirmed track. Distinct tracks and distinct employees are shown too; unique employees are not added across cameras as different people.
+- **G0 vs G1.** G0 is the gallery frozen at the pilot's first start; G1 is G0 plus only this pilot's accepted references. Both are scored on the **same** faces and stored vectors: a new reference can change the leader and the runner-up.
+- **Four thresholds:** 0.50 / 0.55 / 0.60 / 0.65. A name is given when the employee's best score (maximum over that employee's photos) reaches the threshold and the gap to the second employee is at least the pilot's `LIVE_FACE_MARGIN`. Multi-frame confirmation is not reproduced.
+- **Employees and outsiders are separate, with numerators and denominators.** Employee faces: correct name / wrong name / no decision (they sum to all employee faces). «Не сотрудник» faces: false name / rejected (they sum to all outsiders). Plus how many distinct employees got at least one correct name. A wrong employee name is not mixed with a false acceptance of an outsider. A zero denominator is shown as «нет данных», not 0 %.
+- **Exclusions** (before scoring, per camera and in total): unlabeled or skipped; reference track or reference copy; duplicate in the evaluation set; conflicting labels on identical crops; damaged or incompatible; employee outside the comparable roster. Only labeled faces of `EVALUATION` sessions count.
+- **No outsiders in the set means false acceptance of outsiders was not measured** (outsider columns read «нет данных»), not «no errors».
+- **Selection bias:** only weak and unknown faces are saved, not the whole stream; detector misses and multi-frame voting are not measured. A change of 0 → 1 on a small set is an observation, not proof for the whole site.
+- A label correction, a deleted session or an expired sample marks the report not current/not reproducible; the stored numbers are never rewritten.
+
+### Return to the original gallery
+
+1. Stop the pilot's sessions.
+2. Before the pilot, note each affected employee's camera-reference count. At promotion time **record the `face_id` (and `owner_token`) returned by the promote response**: the employee card and `GET /api/employees/{id}` show only «Эталон №id», creation time, thumbnail and `owner_token` per reference, not which pilot it belongs to. Revoke exactly the recorded ids: employee card → **Эталоны с камер** → **Удалить эталон**, or `DELETE /api/employees/{id}/camera-faces/{face_id}` with `request_id`, `expected_employee_revision` and the `owner_token` from `GET /api/employees/{id}`. Only these references are removed; ordinary photos are untouched and existing journal and hours are not rewritten. It works with collection disabled. The gallery revision advances; it does not go back to its old number.
+3. Verify: the recorded ids are gone from `camera_faces`, the employee's reference count equals the count before the pilot (**not necessarily zero**: references from other pilots or imported ones stay; the card says «Эталонов с камер пока нет. Лимит: N.» only when none remain) and the ordinary photo count (`faces_count`) is the original. A new report for the pilot shows identical G0 and G1 rows; if the original photos changed it refuses to build (`BASELINE_CHANGED`).
+4. Delete the pilot's sessions (or wait for sample expiry) to erase material and labels; reports, the pilot snapshot and the other records listed above stay. If you changed the threshold by hand, restore it in `/settings`: the report did not.
+5. Earlier backups still hold pilot data until they are deleted.
+
+### API summary
+
+Mutations need `X-Operator-Request: 1`; label/report responses are `no-store`; errors are `{"detail":{"code","message"}}`. Full parameters: [REFERENCE](docs/REFERENCE.md#api-этапа-2).
+
+- `POST /api/face-collection/sessions` — `request_id`, optional `pilot_id`, `role` (`REFERENCE`/`EVALUATION`), `duration_minutes` 1–480, `cameras` 1–200 × `{camera_id, incarnation, source_revision}` (from `GET /api/cameras?include_hidden=true`: `incarnation`, `attendance.source_revision`) → 201 `{session_id, pilot_id}`.
+- `GET /api/face-collection/sessions`; `POST …/sessions/{id}/stop`; `DELETE …/sessions/{id}?acknowledge_report_loss=true|false` → 204.
+- `GET …/groups` — `camera_id`, `session_id`, `group_id`, `status`, `candidate_id`, `cursor`, `limit` 1–100; `GET …/candidates`; `GET …/employees`; `GET …/groups/{id}/samples`; `GET …/samples/{id}/image` (`image/jpeg`).
+- `POST …/labels` — `request_id`, `group_id`, `samples` 1–100 × `{id, label_revision}`, `decision`, and for `EMPLOYEE` `employee_id` + `employee_created_at` → `{changed}`.
+- `POST …/samples/{id}/promote` — `request_id`, `expected_label_revision`, `expected_employee_revision`; `DELETE /api/employees/{employee_id}/camera-faces/{face_id}` — `request_id`, `expected_employee_revision`, `owner_token`.
+- `POST …/reports` — `request_id`, `pilot_id` → 201; `GET …/reports?pilot_id=`; `GET …/reports/{id}`.
+- `GET /api/debug/status` → `cameras[].face_statistics`.
