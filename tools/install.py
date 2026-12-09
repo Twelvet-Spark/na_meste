@@ -92,10 +92,27 @@ def fetch_ffmpeg(directory):
     raise InstallError("Не удалось скачать FFmpeg. Проверьте интернет и запустите install.bat снова.")
 
 
+def configured_ffmpeg():
+    """FFMPEG_PATH из существующего .env (как у приложения): сам .env не меняется."""
+    try:
+        lines = (ROOT / ".env").read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return False
+    value = None
+    for line in lines:
+        key, separator, text = line.partition("=")
+        if separator and key.strip() == "FFMPEG_PATH":
+            value = text.strip().strip("\"'")
+    if not value:
+        return False
+    ffmpeg = Path(value)
+    return ffmpeg.is_file() and (ffmpeg.parent / "ffprobe.exe").is_file()
+
+
 def install_ffmpeg():
     step("FFmpeg")
-    have = all((ROOT / "bin" / f"{name}.exe").is_file() or shutil.which(name)
-               for name in ("ffmpeg", "ffprobe"))
+    have = configured_ffmpeg() or all((ROOT / "bin" / f"{name}.exe").is_file() or shutil.which(name)
+                                      for name in ("ffmpeg", "ffprobe"))
     if have:
         print("Уже установлен.")
         return
@@ -137,6 +154,12 @@ def create_env():
     print("Создан .env (доступ только с этого компьютера; для сети укажите APP_HOST=0.0.0.0).")
 
 
+def steps(profile):
+    return (("Окружение .venv и библиотеки", lambda: install_dependencies(profile)),
+            ("FFmpeg", lambda: install_ffmpeg()), ("Модели", lambda: install_models()),
+            ("Настройки .env", lambda: create_env()))
+
+
 def main(argv):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -147,13 +170,18 @@ def main(argv):
         print("Нужен 64-разрядный Python 3.12 для Windows.")
         return 1
     profile = argv[0] if argv else ("nvidia" if shutil.which("nvidia-smi") else "cpu")
-    try:
-        install_dependencies(profile)
-        install_ffmpeg()
-        install_models()
-        create_env()
-    except (InstallError, OSError, zipfile.BadZipFile) as error:
-        print(f"\nОШИБКА: {error}\nИсправьте причину и запустите install.bat снова: готовое будет пропущено.")
+    # Шаги независимы: ошибка одного (например, нет интернета для FFmpeg) не отменяет остальные,
+    # поэтому повторный запуск на старой установке достраивает всё, что возможно.
+    failed = []
+    for title, action in steps(profile):
+        try:
+            action()
+        except (InstallError, OSError, zipfile.BadZipFile) as error:
+            print(f"\nОШИБКА ({title}): {error}", flush=True)
+            failed.append(title)
+    if failed:
+        print("\nНЕ ЗАВЕРШЕНО: " + ", ".join(failed)
+              + ".\nИсправьте причину и запустите install.bat снова: готовое будет пропущено.")
         return 1
     print("\nГотово. Запустите start_server.bat и откройте http://localhost:8000")
     return 0
